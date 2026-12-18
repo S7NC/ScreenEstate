@@ -1,0 +1,38 @@
+{
+  "name": "screen-estate",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "dev": "vite --host 127.0.0.1 --port 1420 --strictPort",
+    "check": "vue-tsc --noEmit",
+    "build": "npm run check && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "tauri": "tauri",
+    "test": "vitest run",
+    "test:offline": "node scripts/test-offline.mjs",
+    "test:e2e": "playwright test"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "2.11.1",
+    "vue": "3.5.47"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0",
+    "@tauri-apps/cli": "2.13.1",
+    "@vitejs/plugin-vue": "6.1.1",
+    "@vue/test-utils": "2.4.6",
+    "jsdom": "26.1.0",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vitest": "4.1.12",
+    "vue-tsc": "3.4.2"
+  },
+  "overrides": {
+    "glob": "14.0.6",
+    "minimatch": "11.0.10"
+  }
+}

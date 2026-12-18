@@ -1,0 +1,162 @@
+name: Unsigned Desktop Builds
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: ${{ matrix.name }} (unsigned)
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            bundles: app,dmg
+          - name: macos-intel
+            os: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: app,dmg
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+          - name: linux-x64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb
+    defaults:
+      run:
+        shell: bash
+    env:
+      # No certificate or notarization secrets are used. macOS may be ad-hoc signed.
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+          cache: npm
+      - name: Install Linux native dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y libwebkit2gtk-4.1-dev build-essential pkg-config libssl-dev librsvg2-dev patchelf libdbus-1-dev
+      - name: Install pinned Rust toolchain and target
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup show active-toolchain
+          rustup target add ${{ matrix.target }}
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+      - name: Check application versions and optional release tag
+        env:
+          RELEASE_TAG: ${{ github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import { execFileSync } from 'node:child_process';
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const config = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+          const metadata = JSON.parse(execFileSync('cargo', ['metadata', '--manifest-path', 'src-tauri/Cargo.toml', '--locked', '--no-deps', '--format-version', '1'], { encoding: 'utf8' }));
+          const cargo = metadata.packages.find(p => p.name === pkg.name);
+          for (const [file, version] of [['package.json', pkg.version], ['src-tauri/Cargo.toml', cargo?.version], ['src-tauri/tauri.conf.json', config.version]]) {
+            if (!version || version !== pkg.version) throw new Error(`${file} version (${version}) must match package.json (${pkg.version})`);
+          }
+          if (process.env.RELEASE_TAG && process.env.RELEASE_TAG !== `v${pkg.version}`) throw new Error(`Tag must match application version (${pkg.version})`);
+          NODE
+      - name: Build frontend for desktop tests
+        run: npm run build
+      - name: Test desktop-enabled Rust on the native target
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target ${{ matrix.target }}
+      - name: Build unsigned desktop bundles
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2, verified against GitHub
+        with:
+          tauriScript: npm run tauri
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --no-sign -- --locked
+          includeUpdaterJson: false
+      - name: Archive macOS app preserving permissions and symlinks
+        if: runner.os == 'macOS'
+        run: tar -czf "src-tauri/target/${{ matrix.target }}/release/bundle/macos/Screen-Estate-${{ matrix.name }}.app.tar.gz" -C "src-tauri/target/${{ matrix.target }}/release/bundle/macos" "Screen Estate.app"
+      - name: Upload all targeted bundles
+        uses: actions/upload-artifact@v4
+        with:
+          name: screen-estate-${{ matrix.name }}-unsigned
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/Screen-Estate-${{ matrix.name }}.app.tar.gz
+            src-tauri/target/${{ matrix.target }}/release/bundle/nsis/*-setup.exe
+            src-tauri/target/${{ matrix.target }}/release/bundle/appimage/*.AppImage
+            src-tauri/target/${{ matrix.target }}/release/bundle/deb/*.deb
+      - name: Report signing status
+        if: always()
+        run: |
+          printf '%s\n' '### Unsigned development artifacts' 'No developer signing certificates, Windows signing, Apple Developer ID signing, notarization, or signed updater metadata are configured. macOS apps may be ad-hoc signed. OS security warnings are expected. These builds are not a production-readiness claim.' >> "$GITHUB_STEP_SUMMARY"
+
+  draft-release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: screen-estate-*-unsigned
+          path: artifacts
+      - name: Generate basename-only release checksums
+        run: |
+          python3 <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          files = sorted(path for path in Path('artifacts').rglob('*') if path.is_file())
+          if not files:
+              raise SystemExit('No release artifacts found')
+          names = [path.name for path in files]
+          if len(names) != len(set(names)):
+              raise SystemExit('Release asset basenames must be globally unique')
+          with open('SHA256SUMS', 'w', encoding='utf-8', newline='\n') as manifest:
+              for path in files:
+                  digest = hashlib.sha256()
+                  with path.open('rb') as asset:
+                      for chunk in iter(lambda: asset.read(1024 * 1024), b''):
+                          digest.update(chunk)
+                  manifest.write(f'{digest.hexdigest()}  {path.name}\n')
+          PY
+      - name: Create or update draft release only
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
+            test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true || { printf '%s\n' 'Refusing to modify a published release.'; exit 1; }
+          else
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Screen Estate $RELEASE_TAG (unsigned)" --notes 'Unsigned development builds. No Apple Developer ID signing or notarization, Windows signing, or signed updater metadata is configured. macOS apps may be ad-hoc signed. OS security warnings are expected. These artifacts are not a production-readiness claim. Review and test every platform before manually publishing this draft.'
+          fi
+          shopt -s globstar nullglob
+          files=(artifacts/**/*.dmg artifacts/**/*.app.tar.gz artifacts/**/*-setup.exe artifacts/**/*.AppImage artifacts/**/*.deb)
+          test "${#files[@]}" -gt 0
+          gh release upload "$RELEASE_TAG" "${files[@]}" SHA256SUMS --clobber

@@ -1,0 +1,2036 @@
+use crate::{
+    fail,
+    media::hash,
+    net::{Fetch, BODY_LIMIT},
+    Fact, Listing, Price, Result, ScanError, ScanPhase, ScanProgress, ScanReport,
+};
+use quick_xml::{events::Event as XmlEvent, Reader};
+use scraper::{ElementRef, Html, Selector};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet, VecDeque},
+    io::Read,
+};
+use url::Url;
+
+const MAX_PAGES: usize = 4096;
+const MAX_SITEMAPS: usize = 512;
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub listings: Vec<Listing>,
+    pub report: ScanReport,
+    pub translations: BTreeMap<String, Vec<Vec<String>>>,
+}
+#[derive(Default)]
+struct ParsedPage {
+    listing: Option<Listing>,
+    links: Vec<String>,
+    issue: Option<&'static str>,
+}
+#[derive(Default, Debug)]
+struct Sitemap {
+    indexes: Vec<String>,
+    pages: Vec<String>,
+}
+fn sitemap(bytes: &[u8]) -> Result<Sitemap> {
+    if bytes.len() > BODY_LIMIT {
+        return Err(fail("Sitemap exceeds 8 MiB; scan is incomplete"));
+    }
+    let mut expanded = Vec::new();
+    let bytes = if bytes.starts_with(&[0x1f, 0x8b]) {
+        flate2::read::MultiGzDecoder::new(bytes)
+            .take(BODY_LIMIT as u64 + 1)
+            .read_to_end(&mut expanded)
+            .map_err(|_| fail("Invalid gzip sitemap"))?;
+        if expanded.len() > BODY_LIMIT {
+            return Err(fail("Expanded sitemap exceeds 8 MiB; scan is incomplete"));
+        }
+        expanded.as_slice()
+    } else {
+        bytes
+    };
+    let mut reader = Reader::from_reader(bytes);
+    reader.config_mut().trim_text(true);
+    let mut result = Sitemap::default();
+    let mut stack: Vec<Vec<u8>> = Vec::new();
+    let mut root = false;
+    let mut loc = String::new();
+    loop {
+        match reader
+            .read_event()
+            .map_err(|_| fail("Malformed or truncated XML sitemap"))?
+        {
+            XmlEvent::DocType(_) => {
+                return Err(fail("XML DTDs and external entities are forbidden"))
+            }
+            XmlEvent::Empty(e)
+                if stack.is_empty()
+                    && [b"urlset".as_slice(), b"sitemapindex".as_slice()]
+                        .contains(&e.local_name().as_ref()) =>
+            {
+                if root {
+                    return Err(fail("Multiple XML sitemap roots"));
+                }
+                root = true;
+            }
+            XmlEvent::Start(e) => {
+                let name = e.local_name().as_ref().to_vec();
+                if stack.is_empty() {
+                    if root {
+                        return Err(fail("Multiple XML sitemap roots"));
+                    }
+                    if name != b"sitemapindex" && name != b"urlset" {
+                        return Err(fail("Not an XML sitemap"));
+                    }
+                    root = true;
+                }
+                if name == b"loc" {
+                    loc.clear();
+                }
+                if name == b"link" {
+                    alternate(&e, &reader, &mut result)?;
+                }
+                stack.push(name);
+                if stack.len() > 128 {
+                    return Err(fail(
+                        "XML sitemap nesting limit reached; scan is incomplete",
+                    ));
+                }
+            }
+            XmlEvent::Empty(e) if e.local_name().as_ref() == b"link" => {
+                alternate(&e, &reader, &mut result)?
+            }
+            XmlEvent::Text(e) if stack.last().is_some_and(|s| s == b"loc") => {
+                let text = e.decode().map_err(|_| fail("Invalid sitemap encoding"))?;
+                loc.push_str(
+                    &quick_xml::escape::unescape(&text).map_err(|_| fail("Unknown XML entity"))?,
+                );
+            }
+            XmlEvent::CData(e) if stack.last().is_some_and(|s| s == b"loc") => {
+                loc.push_str(&e.decode().map_err(|_| fail("Invalid sitemap encoding"))?)
+            }
+            XmlEvent::GeneralRef(e) if stack.last().is_some_and(|s| s == b"loc") => {
+                let entity = format!(
+                    "&{};",
+                    e.decode().map_err(|_| fail("Invalid XML reference"))?
+                );
+                loc.push_str(
+                    &quick_xml::escape::unescape(&entity)
+                        .map_err(|_| fail("Unknown XML entity"))?,
+                );
+            }
+            XmlEvent::End(e) => {
+                if e.local_name().as_ref() == b"loc" && !loc.trim().is_empty() {
+                    if stack.iter().any(|s| s == b"sitemap") {
+                        result.indexes.push(loc.trim().to_owned());
+                    } else {
+                        result.pages.push(loc.trim().to_owned());
+                    }
+                }
+                stack.pop();
+            }
+            XmlEvent::Eof => break,
+            _ => (),
+        }
+    }
+    if !root || !stack.is_empty() {
+        return Err(fail("Empty or truncated sitemap"));
+    }
+    Ok(result)
+}
+fn alternate(
+    e: &quick_xml::events::BytesStart<'_>,
+    reader: &Reader<&[u8]>,
+    result: &mut Sitemap,
+) -> Result<()> {
+    let mut href = None;
+    let mut rel = None;
+    for attr in e.attributes() {
+        let attr = attr.map_err(|_| fail("Invalid sitemap link attribute"))?;
+        let value = attr
+            .decode_and_unescape_value(reader.decoder())
+            .map_err(|_| fail("Invalid sitemap link"))?
+            .into_owned();
+        if attr.key.local_name().as_ref() == b"href" {
+            href = Some(value.clone());
+        }
+        if attr.key.local_name().as_ref() == b"rel" {
+            rel = Some(value);
+        }
+    }
+    if rel.as_deref() == Some("alternate") {
+        if let Some(href) = href {
+            result.pages.push(href);
+        }
+    }
+    Ok(())
+}
+fn error(scan: &mut Scan, url: &str, message: impl Into<String>) {
+    scan.report.complete = false;
+    scan.report.errors.push(ScanError {
+        url: url.into(),
+        message: message.into(),
+    });
+}
+fn same_origin(base: &Url, value: &str) -> Result<Url> {
+    let mut url = base
+        .join(value)
+        .map_err(|_| fail("Invalid discovered URL"))?;
+    url.set_fragment(None);
+    crate::net::https_url(url.as_str())?;
+    if url.origin() != base.origin() {
+        return Err(fail("Discovered page is outside the approved HTTPS origin"));
+    }
+    Ok(url)
+}
+#[cfg(test)]
+pub(crate) fn scan(fetch: &mut dyn Fetch, source: &Url, preferred: &str) -> Result<Scan> {
+    scan_with_progress(
+        fetch,
+        source,
+        preferred,
+        &mut ScanProgress::default(),
+        &mut |_| {},
+    )
+}
+
+pub(crate) fn scan_with_progress(
+    fetch: &mut dyn Fetch,
+    source: &Url,
+    preferred: &str,
+    progress: &mut ScanProgress,
+    callback: &mut dyn FnMut(ScanProgress),
+) -> Result<Scan> {
+    let mut scan = Scan {
+        report: ScanReport {
+            complete: true,
+            pages_discovered: 1,
+            ..ScanReport::default()
+        },
+        ..Scan::default()
+    };
+    let mut indexes = VecDeque::new();
+    let robots_url = source.join("/robots.txt").expect("HTTPS origin");
+    progress.source(
+        &scan.report,
+        ScanPhase::Robots,
+        Some(robots_url.as_str()),
+        "Reading robots rules",
+        callback,
+    );
+    match fetch.robots(source) {
+        Ok(robots) => {
+            progress.source(
+                &scan.report,
+                ScanPhase::Robots,
+                Some(robots_url.as_str()),
+                "Robots rules received; discovering sitemaps",
+                callback,
+            );
+            for line in robots.lines() {
+                if let Some((key, value)) = line.split_once(':') {
+                    if key.trim().eq_ignore_ascii_case("sitemap") {
+                        indexes.push_back((value.trim().to_owned(), true));
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            error(&mut scan, source.as_str(), e.to_string());
+            progress.complete = Some(false);
+            progress.source(
+                &scan.report,
+                ScanPhase::Robots,
+                Some(robots_url.as_str()),
+                "Robots rules could not be read",
+                callback,
+            );
+            return Ok(scan);
+        }
+    }
+    for path in ["/sitemap.xml", "/sitemap_index.xml"] {
+        indexes.push_back((source.join(path).unwrap().to_string(), false));
+    }
+    progress.source(
+        &scan.report,
+        ScanPhase::Robots,
+        Some(robots_url.as_str()),
+        "Sitemap discovery finished",
+        callback,
+    );
+    let mut sitemap_seen = HashSet::new();
+    let mut pages = VecDeque::from([source.clone()]);
+    let mut discovered = HashSet::from([source.to_string()]);
+    let mut found_sitemap = false;
+    while let Some((value, required)) = indexes.pop_front() {
+        let url = match same_origin(source, &value) {
+            Ok(u) => u,
+            Err(e) => {
+                error(&mut scan, &value, e.to_string());
+                progress.source(
+                    &scan.report,
+                    ScanPhase::Sitemap,
+                    Some(&value),
+                    "Discovered sitemap URL was refused",
+                    callback,
+                );
+                continue;
+            }
+        };
+        if !sitemap_seen.insert(url.to_string()) {
+            continue;
+        }
+        if sitemap_seen.len() > MAX_SITEMAPS {
+            error(&mut scan, &value, "Sitemap recursion limit reached");
+            progress.source(
+                &scan.report,
+                ScanPhase::Sitemap,
+                Some(&value),
+                "Sitemap discovery limit reached",
+                callback,
+            );
+            break;
+        }
+        progress.source(
+            &scan.report,
+            ScanPhase::Sitemap,
+            Some(url.as_str()),
+            "Reading sitemap",
+            callback,
+        );
+        match fetch.get(&url, BODY_LIMIT) {
+            Ok(reply) => {
+                progress.sitemaps_read += 1;
+                progress.source(
+                    &scan.report,
+                    ScanPhase::Sitemap,
+                    Some(url.as_str()),
+                    "Sitemap body received; discovering pages",
+                    callback,
+                );
+                let map = match sitemap(&reply.body) {
+                    Ok(map) => map,
+                    Err(e) => {
+                        error(&mut scan, &value, e.to_string());
+                        progress.source(
+                            &scan.report,
+                            ScanPhase::Sitemap,
+                            Some(url.as_str()),
+                            "Sitemap could not be parsed",
+                            callback,
+                        );
+                        continue;
+                    }
+                };
+                found_sitemap = true;
+                indexes.extend(map.indexes.into_iter().map(|u| (u, true)));
+                for page in map.pages {
+                    match same_origin(source, &page) {
+                        Ok(url) => {
+                            if discovered.insert(url.to_string()) {
+                                pages.push_back(url);
+                            }
+                        }
+                        Err(e) => {
+                            error(&mut scan, &page, e.to_string());
+                            progress.source(
+                                &scan.report,
+                                ScanPhase::Sitemap,
+                                Some(&page),
+                                "Discovered page URL was refused",
+                                callback,
+                            );
+                        }
+                    }
+                    scan.report.pages_discovered = discovered.len();
+                }
+            }
+            Err(e) => {
+                if required || !(e.to_string().contains("404") || e.to_string().contains("410")) {
+                    error(&mut scan, &value, e.to_string());
+                }
+                progress.source(
+                    &scan.report,
+                    ScanPhase::Sitemap,
+                    Some(url.as_str()),
+                    "Sitemap could not be read; continuing discovery",
+                    callback,
+                );
+                continue;
+            }
+        }
+        progress.source(
+            &scan.report,
+            ScanPhase::Sitemap,
+            Some(url.as_str()),
+            "Sitemap attempt finished",
+            callback,
+        );
+    }
+    if !found_sitemap {
+        error(
+            &mut scan,
+            source.as_str(),
+            "No readable sitemap found; linked static pages are a partial discovery only",
+        );
+        progress.source(
+            &scan.report,
+            ScanPhase::Sitemap,
+            Some(source.as_str()),
+            "No readable sitemap found; discovery is partial",
+            callback,
+        );
+    }
+    let mut candidates = Vec::new();
+    while let Some(url) = pages.pop_front() {
+        if scan.report.pages_scanned >= MAX_PAGES {
+            error(
+                &mut scan,
+                url.as_str(),
+                "Page limit reached; remaining discovered pages were not scanned",
+            );
+            progress.source(
+                &scan.report,
+                ScanPhase::Page,
+                Some(url.as_str()),
+                "Page scan limit reached",
+                callback,
+            );
+            break;
+        }
+        progress.source(
+            &scan.report,
+            ScanPhase::Page,
+            Some(url.as_str()),
+            "Reading page",
+            callback,
+        );
+        match fetch.get(&url, BODY_LIMIT) {
+            Ok(reply) => {
+                scan.report.pages_scanned += 1;
+                progress.source(
+                    &scan.report,
+                    ScanPhase::Page,
+                    Some(url.as_str()),
+                    "Page body received; parsing listing and links",
+                    callback,
+                );
+                match page(&reply.body, &reply.url, preferred) {
+                    Ok(page) => {
+                        if let Some(issue) = page.issue {
+                            error(&mut scan, url.as_str(), issue);
+                        }
+                        if let Some(listing) = page.listing {
+                            scan.report.listing_pages += 1;
+                            candidates.push(listing);
+                        }
+                        discover(source, page.links, &mut discovered, &mut pages, &mut scan);
+                    }
+                    Err(e) => {
+                        error(&mut scan, url.as_str(), e.to_string());
+                        progress.source(
+                            &scan.report,
+                            ScanPhase::Page,
+                            Some(url.as_str()),
+                            "Page could not be parsed; continuing scan",
+                            callback,
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                scan.report.pages_scanned += 1;
+                error(&mut scan, url.as_str(), e.to_string());
+                progress.source(
+                    &scan.report,
+                    ScanPhase::Page,
+                    Some(url.as_str()),
+                    "Page could not be read; continuing scan",
+                    callback,
+                );
+            }
+        }
+        scan.report.pages_discovered = discovered.len();
+        progress.source(
+            &scan.report,
+            ScanPhase::Page,
+            Some(url.as_str()),
+            "Page attempt and link discovery finished",
+            callback,
+        );
+    }
+    scan.report.pages_discovered = discovered.len();
+    if scan.report.listing_pages == 0 {
+        error(&mut scan, source.as_str(), "No static listing detail pages could be resolved; JavaScript-only sites need manual input");
+    }
+    progress.source(
+        &scan.report,
+        ScanPhase::Page,
+        None,
+        "Merging listing language variants",
+        callback,
+    );
+    merge(candidates, preferred, &mut scan);
+    progress.unique_listings = scan.listings.len();
+    progress.complete = Some(scan.report.complete);
+    progress.source(
+        &scan.report,
+        ScanPhase::Page,
+        None,
+        "Listing language variants merged",
+        callback,
+    );
+    Ok(scan)
+}
+fn discover(
+    source: &Url,
+    links: Vec<String>,
+    seen: &mut HashSet<String>,
+    pages: &mut VecDeque<Url>,
+    scan: &mut Scan,
+) {
+    for link in links {
+        if let Ok(url) = same_origin(source, &link) {
+            if seen.insert(url.to_string()) {
+                if seen.len() <= MAX_PAGES * 4 {
+                    pages.push_back(url);
+                } else {
+                    error(
+                        scan,
+                        url.as_str(),
+                        "Discovered URL limit reached; scan is incomplete",
+                    );
+                }
+            }
+        }
+    }
+}
+fn select(value: &str) -> Selector {
+    Selector::parse(value).expect("constant selector")
+}
+fn text(element: ElementRef<'_>) -> String {
+    element
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn plain(value: &str) -> String {
+    let html = Html::parse_fragment(value);
+    html.root_element()
+        .text()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+fn value(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Object(o) => o.get("value").and_then(self::value),
+        _ => None,
+    }
+}
+fn types(node: &Value) -> Vec<String> {
+    match &node["@type"] {
+        Value::String(s) => vec![s.rsplit('/').next().unwrap_or(s).to_lowercase()],
+        Value::Array(a) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_lowercase)
+            .collect(),
+        _ => vec![],
+    }
+}
+fn nodes<'a>(v: &'a Value, out: &mut Vec<&'a Value>) {
+    match v {
+        Value::Object(o) => {
+            out.push(v);
+            for v in o.values() {
+                nodes(v, out);
+            }
+        }
+        Value::Array(a) => {
+            for v in a {
+                nodes(v, out);
+            }
+        }
+        _ => (),
+    }
+}
+fn property_type(node: &Value) -> bool {
+    types(node).iter().any(|t| {
+        [
+            "house",
+            "apartment",
+            "singlefamilyresidence",
+            "residence",
+            "accommodation",
+            "landform",
+            "place",
+            "commercialproperty",
+        ]
+        .contains(&t.as_str())
+    })
+}
+fn fact(listing: &mut Listing, key: &str, v: impl Into<String>) {
+    let v = v.into();
+    if v.trim().is_empty() {
+        return;
+    }
+    match listing.facts.get_mut(key) {
+        None => {
+            listing.facts.insert(key.into(), Fact::One(v));
+        }
+        Some(Fact::One(old)) if old != &v => {
+            let old = old.clone();
+            listing.facts.insert(key.into(), Fact::Many(vec![old, v]));
+            listing
+                .warnings
+                .push(format!("Conflicting source values: {key}"));
+        }
+        Some(Fact::Many(old)) if !old.contains(&v) => {
+            old.push(v);
+        }
+        _ => (),
+    }
+}
+pub(crate) fn amount(input: &str, lang: &str) -> Option<String> {
+    let input = input.replace(['\u{00a0}', '\u{202f}'], " ");
+    let first_digit = input.find(|c: char| c.is_ascii_digit())?;
+    if input[..first_digit].trim_end().ends_with('-') {
+        return None;
+    }
+    if input.as_bytes().windows(3).any(|w| {
+        w[0].is_ascii_digit()
+            && b"eE".contains(&w[1])
+            && (w[2].is_ascii_digit() || b"+-".contains(&w[2]))
+    }) {
+        return None;
+    }
+    let token = input
+        .trim()
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split(|c: char| !c.is_ascii_digit() && !['.', ',', ' ', '\''].contains(&c))
+        .next()?;
+    let token = token.trim().replace([' ', '\''], "");
+    if token.is_empty() {
+        return None;
+    }
+    let comma = token.rfind(',');
+    let dot = token.rfind('.');
+    let decimal_separator = match (comma, dot) {
+        (Some(c), Some(d)) => Some(if c > d { ',' } else { '.' }),
+        (Some(c), None) => {
+            if lang.starts_with("en") && token.len() - c - 1 == 3 {
+                None
+            } else {
+                Some(',')
+            }
+        }
+        (None, Some(d)) => {
+            if !lang.starts_with("en") && token.len() - d - 1 == 3 {
+                None
+            } else {
+                Some('.')
+            }
+        }
+        _ => None,
+    };
+    let mut result = String::new();
+    for c in token.chars() {
+        if c.is_ascii_digit() {
+            result.push(c);
+        } else if Some(c) == decimal_separator {
+            result.push('.');
+        }
+    }
+    let (a, b) = result.split_once('.').unwrap_or((&result, ""));
+    let a = a.trim_start_matches('0');
+    let a = if a.is_empty() { "0" } else { a };
+    let b = b.trim_end_matches('0');
+    let normalized = if b.is_empty() {
+        a.into()
+    } else {
+        format!("{a}.{b}")
+    };
+    crate::nostr::decimal(&normalized).then_some(normalized)
+}
+fn frequency(input: &str) -> Option<String> {
+    let v = input.to_lowercase();
+    for (period, words) in [
+        (
+            "month",
+            &["month", "maand", "mois", "monat", "/mnd", "/mo"][..],
+        ),
+        ("year", &["year", "jaar", "/an", "jähr", "jahr"][..]),
+        ("week", &["week", "semaine", "woche"][..]),
+        ("day", &["day", "dag", "jour", "tag"][..]),
+        ("hour", &["hour", "uur", "heure", "stunde"][..]),
+    ] {
+        if words.iter().any(|word| v.contains(word)) {
+            return Some(period.into());
+        }
+    }
+    None
+}
+fn price(listing: &mut Listing, input: &str, currency: Option<&str>, period: Option<&str>) {
+    let lower = input.to_lowercase();
+    let units = format!("{lower} {}", period.unwrap_or_default().to_lowercase());
+    if ["/m2", "/m²", "per m2", "per m²", "/sqm", "per sqm"]
+        .iter()
+        .any(|s| units.contains(s))
+        || period.is_some_and(|p| ["m2", "m²", "sqm"].contains(&p.to_lowercase().as_str()))
+    {
+        fact(listing, "source_price_terms", input);
+        listing.warnings.push("Unresolved asking price: an area rate is not the total; confirm the offered scope and total".into());
+        return;
+    }
+    if ["vanaf", "à partir", "starting from", "from ", "ab "]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        fact(listing, "source_price_terms", input);
+        listing.warnings.push(
+            "Unresolved asking price: confirm from-price limitations and offered scope".into(),
+        );
+        return;
+    }
+    if input.split_once('-').is_some_and(|(a, b)| {
+        a.bytes().any(|c| c.is_ascii_digit()) && b.bytes().any(|c| c.is_ascii_digit())
+    }) {
+        fact(listing, "source_price_terms", input);
+        listing
+            .warnings
+            .push("Unresolved asking price: a price range is not one asking total".into());
+        return;
+    }
+    if ["op aanvraag", "sur demande", "on request", "auf anfrage"]
+        .iter()
+        .any(|s| lower.contains(s))
+    {
+        fact(listing, "price_mode", "on-request");
+        return;
+    }
+    let Some(amount) = amount(input, &listing.language) else {
+        listing.warnings.push("Unresolved asking price".into());
+        return;
+    };
+    let currency = currency
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            if input.contains('€') || lower.contains("eur") {
+                Some("EUR".into())
+            } else {
+                None
+            }
+        });
+    let Some(currency) = currency else {
+        listing
+            .warnings
+            .push("Price currency needs review; not inferred from country".into());
+        return;
+    };
+    let p = Price {
+        amount,
+        currency,
+        frequency: period.and_then(frequency).or_else(|| frequency(input)),
+    };
+    if listing.price.as_ref().is_some_and(|old| old != &p) {
+        listing
+            .warnings
+            .push("Conflicting asking prices require review".into());
+    } else {
+        listing.price = Some(p);
+        fact(listing, "price_basis", "total");
+    }
+}
+fn availability(listing: &mut Listing, input: &str) {
+    fact(listing, "source_availability", input);
+    let normalized = input
+        .rsplit(['/', '#'])
+        .next()
+        .unwrap_or(input)
+        .trim()
+        .to_lowercase();
+    let mapped = match normalized.as_str() {
+        "available" | "beschikbaar" | "disponible" | "verfügbar" | "instock" => "available",
+        "under-offer" | "under offer" | "onder bod" | "sous offre" => "under-offer",
+        "reserved" | "gereserveerd" | "réservé" | "reserviert" => "reserved",
+        "sold" | "verkocht" | "vendu" | "verkauft" => "sold",
+        "let" | "rented" | "verhuurd" | "loué" | "vermietet" => "let",
+        "withdrawn" | "ingetrokken" | "retiré" | "zurückgezogen" => "withdrawn",
+        _ => {
+            listing
+                .warnings
+                .push("Unresolved availability: confirm the explicit source status".into());
+            return;
+        }
+    };
+    fact(listing, "availability", mapped);
+    let status = crate::nostr::availability_status(mapped).map(str::to_owned);
+    if listing.status.is_some() && listing.status != status {
+        listing
+            .warnings
+            .push("Conflicting source values: availability".into());
+    } else {
+        listing.status = status;
+    }
+}
+fn label(listing: &mut Listing, name: &str, input: &str) {
+    let name = name.to_lowercase().trim().trim_end_matches(':').to_owned();
+    let v = plain(input);
+    let key = match name.as_str() {
+        "summary" | "samenvatting" | "résumé" | "zusammenfassung" => {
+            listing.summary = Some(v);
+            return;
+        }
+        "transaction" | "transactie" | "transaction type" | "transaktionsart" => {
+            let transaction = match v.to_lowercase().as_str() {
+                "sale" | "for sale" | "te koop" | "vente" | "à vendre" | "verkauf" => "sale",
+                "rent" | "for rent" | "te huur" | "location" | "à louer" | "miete" => "rent",
+                _ => {
+                    listing
+                        .warnings
+                        .push("Unresolved transaction: confirm the explicit source value".into());
+                    return;
+                }
+            };
+            fact(listing, "transaction", transaction);
+            return;
+        }
+        "reference" | "referentie" | "référence" | "referenz" | "ref" | "ref." => {
+            listing.reference = Some(v.clone());
+            "reference"
+        }
+        "has_building"
+        | "has building"
+        | "existing building"
+        | "bestaand gebouw"
+        | "gebouw aanwezig"
+        | "bâtiment existant"
+        | "bestehendes gebäude" => {
+            let answer = match v.to_lowercase().as_str() {
+                "true" | "yes" | "ja" | "oui" => "true",
+                "false" | "no" | "nee" | "non" | "nein" => "false",
+                _ => return,
+            };
+            fact(listing, "has_building", answer);
+            return;
+        }
+        "bedrooms" | "slaapkamers" | "chambres" | "schlafzimmer" => "bedrooms",
+        "bathrooms" | "badkamers" | "salles de bains" | "badezimmer" => "bathrooms",
+        "living area"
+        | "woonoppervlakte"
+        | "bewoonbare oppervlakte"
+        | "surface habitable"
+        | "wohnfläche" => "living_area",
+        "plot area" | "grondoppervlakte" | "surface du terrain" | "grundstücksfläche" => {
+            "plot_area"
+        }
+        "usable area" | "gebruiksoppervlakte" | "surface utile" | "nutzfläche" => "usable_area",
+        "gross area" | "bruto oppervlakte" | "surface brute" | "bruttofläche" => "gross_area",
+        "year built" | "bouwjaar" | "année de construction" | "baujahr" => "construction_year",
+        "epc" | "epb" | "peb" | "energy score" | "epc score" | "energiekennwert" => "energy_score",
+        "energy label" | "energielabel" | "epc label" | "classe énergétique" | "energieklasse" => {
+            "energy_label"
+        }
+        "charges" | "kosten" | "servicekosten" | "charges communes" | "nebenkosten" => {
+            fact(listing, "charges_description", &v);
+            if let Some(p) = frequency(&v) {
+                fact(listing, "charges_frequency", p);
+            }
+            return;
+        }
+        "price" | "prijs" | "prix" | "preis" | "asking price" | "huurprijs" | "loyer" | "miete" => {
+            price(listing, &v, None, None);
+            return;
+        }
+        "country" | "land" | "pays" => "country",
+        "jurisdiction" | "jurisdictie" => "jurisdiction",
+        "address" | "adres" | "adresse" | "location" | "ligging" | "localisation" | "standort" => {
+            if listing.location.is_empty() {
+                listing.location = v;
+            }
+            return;
+        }
+        "availability" | "status" | "beschikbaarheid" | "disponibilité" | "verfügbarkeit" => {
+            availability(listing, &v);
+            return;
+        }
+        _ => return,
+    };
+    let v = if [
+        "bedrooms",
+        "bathrooms",
+        "living_area",
+        "plot_area",
+        "usable_area",
+        "gross_area",
+        "construction_year",
+        "energy_score",
+    ]
+    .contains(&key)
+    {
+        match amount(&v, &listing.language) {
+            Some(v) => v,
+            None => {
+                listing.warnings.push(format!("Unresolved {key}: {v}"));
+                return;
+            }
+        }
+    } else {
+        v
+    };
+    fact(listing, key, v);
+}
+fn images(node: &Value, out: &mut Vec<String>) {
+    match node {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(a) => {
+            for v in a {
+                images(v, out);
+            }
+        }
+        Value::Object(o) => {
+            if let Some(v) = o.get("contentUrl").or_else(|| o.get("url")) {
+                images(v, out);
+            }
+        }
+        _ => (),
+    }
+}
+fn structured(listing: &mut Listing, node: &Value) {
+    let property = node
+        .get("itemOffered")
+        .or_else(|| node.get("about"))
+        .or_else(|| node.get("mainEntity"))
+        .filter(|v| v.is_object())
+        .unwrap_or(node);
+    let t = types(property);
+    if t.iter().any(|t| {
+        [
+            "house",
+            "apartment",
+            "singlefamilyresidence",
+            "residence",
+            "accommodation",
+        ]
+        .contains(&t.as_str())
+    }) {
+        fact(listing, "category", "residential");
+        if let Some(t) = t.first() {
+            fact(listing, "subtype", t);
+        }
+    }
+    if let Some(answer) = property
+        .get("hasBuilding")
+        .or_else(|| property.get("has_building"))
+    {
+        if let Some(answer) = answer.as_bool() {
+            fact(
+                listing,
+                "has_building",
+                if answer { "true" } else { "false" },
+            );
+        } else if let Some(answer) = answer.as_str() {
+            label(listing, "has_building", answer);
+        }
+    }
+    if let Some(title) = node
+        .get("name")
+        .or_else(|| property.get("name"))
+        .and_then(value)
+    {
+        listing.title = plain(&title);
+    }
+    if let Some(description) = node
+        .get("description")
+        .or_else(|| property.get("description"))
+        .and_then(value)
+    {
+        listing.description = plain(&description);
+    }
+    if let Some(summary) = node
+        .get("summary")
+        .or_else(|| node.get("abstract"))
+        .or_else(|| property.get("summary"))
+        .or_else(|| property.get("abstract"))
+        .and_then(value)
+    {
+        listing.summary = Some(plain(&summary));
+    }
+    if let Some(state) = node
+        .get("availability")
+        .or_else(|| property.get("availability"))
+        .and_then(Value::as_str)
+    {
+        availability(listing, state);
+    }
+    if let Some(state) = node
+        .get("status")
+        .or_else(|| property.get("status"))
+        .and_then(Value::as_str)
+    {
+        listing.status = Some(state.into());
+    }
+    for key in ["sku", "productID", "identifier"] {
+        if let Some(reference) = node.get(key).or_else(|| property.get(key)).and_then(value) {
+            listing.reference = Some(reference.clone());
+            fact(listing, "reference", reference);
+            break;
+        }
+    }
+    if let Some(lang) = node
+        .get("inLanguage")
+        .or_else(|| property.get("inLanguage"))
+        .and_then(value)
+    {
+        listing.language = lang;
+    }
+    let address = &property["address"];
+    if let Some(s) = address.as_str() {
+        listing.location = s.into();
+    } else if address.is_object() {
+        listing.location = [
+            "streetAddress",
+            "postalCode",
+            "addressLocality",
+            "addressRegion",
+        ]
+        .iter()
+        .filter_map(|k| address.get(k).and_then(value))
+        .collect::<Vec<_>>()
+        .join(", ");
+        if let Some(country) = address
+            .get("addressCountry")
+            .and_then(|v| value(v).or_else(|| v.get("name").and_then(value)))
+        {
+            fact(listing, "country", country);
+        }
+        for (src, key) in [
+            ("postalCode", "postal_code"),
+            ("addressLocality", "municipality"),
+            ("streetAddress", "street"),
+        ] {
+            if let Some(v) = address.get(src).and_then(value) {
+                fact(listing, key, v);
+            }
+        }
+    }
+    for (src, key) in [
+        ("numberOfBedrooms", "bedrooms"),
+        ("numberOfBathroomsTotal", "bathrooms"),
+        ("yearBuilt", "construction_year"),
+    ] {
+        if let Some(v) = property.get(src).and_then(value) {
+            fact(listing, key, v);
+        }
+    }
+    if let Some(area) = property.get("floorSize").and_then(value) {
+        // Schema.org floorSize does not say living/usable/gross; do not merge definitions.
+        listing.warnings.push(format!(
+            "Unscoped floorSize {area}: confirm the area definition"
+        ));
+    }
+    let mut offers = Vec::new();
+    if types(node).iter().any(|t| t == "offer") {
+        offers.push(node);
+    } else {
+        match node
+            .get("offers")
+            .or_else(|| property.get("offers"))
+            .unwrap_or(&Value::Null)
+        {
+            Value::Array(a) => offers.extend(a.iter()),
+            v @ Value::Object(_) => offers.push(v),
+            _ => (),
+        }
+    }
+    for offer in offers {
+        let function = offer["businessFunction"]
+            .as_str()
+            .unwrap_or("")
+            .to_lowercase();
+        if function.contains("lease") || function.contains("rent") {
+            fact(listing, "transaction", "rent");
+        } else if function.contains("sell") {
+            fact(listing, "transaction", "sale");
+        }
+        let specification = &offer["priceSpecification"];
+        if let Some(p) = offer
+            .get("price")
+            .or_else(|| specification.get("price"))
+            .and_then(value)
+        {
+            let currency = offer
+                .get("priceCurrency")
+                .or_else(|| specification.get("priceCurrency"))
+                .and_then(Value::as_str);
+            let period = specification
+                .get("unitText")
+                .or_else(|| offer.get("unitText"))
+                .and_then(Value::as_str);
+            // JSON numbers are already canonical decimal strings, independent of page locale.
+            let raw_price = offer.get("price").or_else(|| specification.get("price"));
+            let lang = listing.language.clone();
+            if raw_price.is_some_and(|p| p.is_number()) {
+                listing.language = "en".into();
+            }
+            price(listing, &p, currency, period);
+            listing.language = lang;
+        }
+        if let Some(state) = offer["availability"].as_str() {
+            availability(listing, state);
+        }
+    }
+    images(&node["image"], &mut listing.images);
+    if property != node {
+        images(&property["image"], &mut listing.images);
+    }
+    if let Some(props) = property["additionalProperty"].as_array() {
+        for property in props {
+            if let (Some(name), Some(v)) = (
+                property.get("name").and_then(value),
+                property.get("value").and_then(value),
+            ) {
+                label(listing, &name, &v);
+            }
+        }
+    }
+}
+fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
+    let html = std::str::from_utf8(bytes)
+        .map_err(|_| fail("Page is not UTF-8; static parser cannot safely interpret it"))?;
+    let document = Html::parse_document(html);
+    let lang = document
+        .select(&select("html[lang]"))
+        .next()
+        .and_then(|e| e.value().attr("lang"))
+        .unwrap_or_default();
+    let mut listing = Listing {
+        source_url: Some(url.to_string()),
+        language: lang.into(),
+        ..Listing::default()
+    };
+    let mut metadata = BTreeMap::new();
+    for e in document.select(&select("meta[property], meta[name]")) {
+        if let (Some(key), Some(content)) = (
+            e.value()
+                .attr("property")
+                .or_else(|| e.value().attr("name")),
+            e.value().attr("content"),
+        ) {
+            metadata.insert(key.to_lowercase(), content.to_owned());
+        }
+    }
+    listing.title = metadata
+        .get("og:title")
+        .cloned()
+        .or_else(|| document.select(&select("h1")).next().map(text))
+        .unwrap_or_default();
+    listing.description = metadata
+        .get("og:description")
+        .or_else(|| metadata.get("description"))
+        .cloned()
+        .unwrap_or_default();
+    listing.summary = metadata
+        .get("og:description")
+        .or_else(|| metadata.get("description"))
+        .filter(|s| !s.trim().is_empty())
+        .cloned();
+    let mut structured_data = Vec::new();
+    for e in document.select(&select("script[type='application/ld+json']")) {
+        match serde_json::from_str::<Value>(&e.inner_html()) {
+            Ok(v) => structured_data.push(v),
+            Err(_) => listing
+                .warnings
+                .push("Malformed JSON-LD needs review".into()),
+        }
+    }
+    let mut all = Vec::new();
+    for v in &structured_data {
+        nodes(v, &mut all);
+    }
+    let mut candidates: Vec<_> = all
+        .iter()
+        .copied()
+        .filter(|n| types(n).iter().any(|t| t == "realestatelisting"))
+        .collect();
+    if candidates.is_empty() {
+        candidates = all
+            .iter()
+            .copied()
+            .filter(|n| {
+                types(n).iter().any(|t| t == "product")
+                    && (property_type(n)
+                        || property_type(&n["itemOffered"])
+                        || property_type(&n["offers"]["itemOffered"]))
+            })
+            .collect();
+    }
+    if candidates.is_empty() {
+        candidates = all
+            .iter()
+            .copied()
+            .filter(|n| types(n).iter().any(|t| t == "offer") && property_type(&n["itemOffered"]))
+            .collect();
+    }
+    if candidates.is_empty() {
+        candidates = all
+            .iter()
+            .copied()
+            .filter(|n| property_type(n) && n.get("offers").is_some())
+            .collect();
+    }
+    let mut links = Vec::new();
+    for e in document.select(&select(
+        "a[href], link[rel='alternate'][href], link[rel='next'][href]",
+    )) {
+        let Some(href) = e.value().attr("href") else {
+            continue;
+        };
+        let rel = e.value().attr("rel").unwrap_or("");
+        let class = e.value().attr("class").unwrap_or("");
+        if rel.contains("next")
+            || rel.contains("alternate")
+            || class.contains("pagin")
+            || candidates.is_empty()
+        {
+            links.push(href.into());
+        }
+    }
+    for node in &all {
+        if types(node).iter().any(|t| t == "listitem") {
+            if let Some(url) = node["url"]
+                .as_str()
+                .or_else(|| node["item"]["url"].as_str())
+            {
+                links.push(url.into());
+            }
+        }
+    }
+    if candidates.len() > 1 {
+        let detail_urls: Vec<_> = candidates
+            .iter()
+            .filter_map(|node| node["url"].as_str())
+            .filter_map(|href| same_origin(url, href).ok())
+            .filter(|detail| detail != url)
+            .collect();
+        if detail_urls.len() == candidates.len() {
+            links.extend(detail_urls.into_iter().map(|u| u.to_string()));
+            return Ok(ParsedPage {
+                links,
+                ..Default::default()
+            });
+        }
+    }
+    if candidates.len() > 1 {
+        listing
+            .warnings
+            .push("Multiple listing objects on one page; ambiguous source requires review".into());
+    }
+    if let Some(node) = candidates.first() {
+        structured(&mut listing, node);
+    }
+    let mut labels_found = 0;
+    for row in document.select(&select("tr")) {
+        let cells = row.select(&select("th, td")).map(text).collect::<Vec<_>>();
+        if cells.len() >= 2 {
+            label(&mut listing, &cells[0], &cells[1]);
+            labels_found += 1;
+        }
+    }
+    for dl in document.select(&select("dl")) {
+        let mut name = None;
+        for child in dl.children().filter_map(ElementRef::wrap) {
+            if child.value().name() == "dt" {
+                name = Some(text(child));
+            }
+            if child.value().name() == "dd" {
+                if let Some(name) = name.take() {
+                    label(&mut listing, &name, &text(child));
+                    labels_found += 1;
+                }
+            }
+        }
+    }
+    let body = document
+        .select(&select("body"))
+        .next()
+        .map(|body| {
+            body.descendants()
+                .filter_map(|node| {
+                    let value = node.value().as_text()?;
+                    if node.ancestors().any(|parent| {
+                        parent.value().as_element().is_some_and(|e| {
+                            ["script", "style", "noscript", "template"].contains(&e.name())
+                        })
+                    }) {
+                        return None;
+                    }
+                    Some(value.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+    let lower = format!("{} {}", listing.title, url.path()).to_lowercase();
+    for (key, needles, val) in [
+        (
+            "transaction",
+            &[
+                "te koop",
+                "for sale",
+                "à vendre",
+                "a-vendre",
+                "zu verkaufen",
+            ][..],
+            "sale",
+        ),
+        (
+            "transaction",
+            &["te huur", "for rent", "à louer", "a-louer", "zu vermieten"][..],
+            "rent",
+        ),
+    ] {
+        if needles.iter().any(|s| lower.contains(s)) && !listing.facts.contains_key(key) {
+            listing.warnings.push(format!(
+                "Inferred transaction {val} from title/URL; confirm transaction explicitly"
+            ));
+        }
+    }
+    if candidates.is_empty()
+        && (labels_found < 2
+            || (listing.reference.is_none() && !listing.facts.contains_key("transaction")))
+    {
+        let empty_mount = document
+            .select(&select(
+                "#app, #root, #__next, #__nuxt, #___gatsby, [ng-app]",
+            ))
+            .any(|e| {
+                let content = text(e).to_lowercase();
+                content.is_empty()
+                    || [
+                        "loading",
+                        "loading...",
+                        "laden",
+                        "laden...",
+                        "chargement",
+                        "chargement...",
+                    ]
+                    .contains(&content.trim())
+            });
+        let scripts = document
+            .select(&select("script[src], script[type='module']"))
+            .next()
+            .is_some();
+        let noscript = document
+            .select(&select("noscript"))
+            .map(text)
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        let requires_js = [
+            "enable javascript",
+            "javascript is required",
+            "javascript required",
+            "javascript in",
+            "activez javascript",
+            "javascript aktivieren",
+        ]
+        .iter()
+        .any(|s| noscript.contains(s) || body.to_lowercase().contains(s));
+        if requires_js || (scripts && (empty_mount || body.trim().is_empty())) {
+            return Ok(ParsedPage { links, issue:Some("Unresolved JavaScript-rendered page; static discovery cannot establish listing completeness"), ..Default::default() });
+        }
+        if listing.reference.is_some()
+            || listing.facts.contains_key("transaction")
+            || !listing.warnings.is_empty()
+        {
+            return Ok(ParsedPage { links, issue:Some("Unresolved possible listing page; static extraction is insufficient and needs review"), ..Default::default() });
+        }
+        return Ok(ParsedPage {
+            links,
+            ..Default::default()
+        });
+    }
+    if candidates.is_empty() {
+        listing
+            .warnings
+            .push("HTML fallback extraction: confirm listing facts and completeness".into());
+    }
+    if let Some(description) = document
+        .select(&select(
+            "[itemprop='description'], .property-description, .listing-description, #description",
+        ))
+        .next()
+    {
+        listing.description = text(description);
+    }
+    if listing.description.is_empty() && !body.is_empty() {
+        listing
+            .warnings
+            .push("Description was not found; static rendering may be unsupported".into());
+    }
+    for e in document.select(&select("[itemprop='image'], .gallery img, .gallery a[href], [class*='gallery'] img, [class*='carousel'] img, [class*='slider'] img, [data-fancybox][href]")) {
+        for attr in ["data-full", "data-large", "data-src", "href", "src"] {
+            if let Some(v) = e.value().attr(attr) { listing.images.push(v.to_owned()); break; }
+        }
+        if let Some(srcset) = e.value().attr("data-srcset").or_else(|| e.value().attr("srcset")) {
+            if let Some(v) = srcset.split(',').next_back().and_then(|v| v.split_whitespace().next()) { listing.images.push(v.into()); }
+        }
+    }
+    // Structured/explicit gallery order is authoritative; an extra OG cover is last.
+    if let Some(image) = metadata.get("og:image") {
+        listing.images.push(image.clone());
+    }
+    let mut gallery = Vec::new();
+    for image in &listing.images {
+        match crate::net::resolve_url(url, image) {
+            Ok(image) => {
+                let image = image.to_string();
+                if !gallery.contains(&image) {
+                    gallery.push(image);
+                }
+            }
+            Err(_) => listing.warnings.push(format!(
+                "Unsafe/unsupported gallery URL omitted: {}",
+                image.chars().take(160).collect::<String>()
+            )),
+        }
+    }
+    listing.images = gallery;
+    if listing.images.is_empty() {
+        listing
+            .warnings
+            .push("No public gallery images found".into());
+    }
+    listing.id = format!(
+        "web-{}",
+        &hash(
+            format!(
+                "{}:{}",
+                url.origin().ascii_serialization(),
+                listing.reference.as_deref().unwrap_or(url.as_str())
+            )
+            .as_bytes()
+        )[..32]
+    );
+    Ok(ParsedPage {
+        listing: Some(listing),
+        links,
+        issue: None,
+    })
+}
+fn merge(candidates: Vec<Listing>, preferred: &str, scan: &mut Scan) {
+    let mut groups = BTreeMap::<String, Vec<Listing>>::new();
+    for listing in candidates {
+        groups.entry(listing.id.clone()).or_default().push(listing);
+    }
+    for (id, mut variants) in groups {
+        variants.sort_by_key(|l| {
+            (
+                !l.language.to_lowercase().starts_with(preferred),
+                l.source_url.clone(),
+            )
+        });
+        let mut listing = variants.remove(0);
+        let mut languages = HashSet::from([listing.language.to_lowercase()]);
+        let mut translations = Vec::new();
+        for alternate in variants {
+            for image in &alternate.images {
+                if !listing.images.contains(image) {
+                    listing.images.push(image.clone());
+                }
+            }
+            if !languages.insert(alternate.language.to_lowercase()) {
+                listing.warnings.push("Equivalent/duplicate source pages for the same reference and language require review".into());
+                continue;
+            }
+            if listing.price != alternate.price || listing.facts != alternate.facts {
+                listing.warnings.push(format!(
+                    "Language variant {} disagrees on price or facts; confirm source values",
+                    alternate.language
+                ));
+            }
+            translations.push(vec![
+                "vastgoed-i18n".into(),
+                alternate.language,
+                alternate.title,
+                String::new(),
+                alternate.description,
+            ]);
+        }
+        if !listing.language.to_lowercase().starts_with(preferred) {
+            listing.warnings.push(format!(
+                "Preferred language unavailable; using {}",
+                listing.language
+            ));
+        }
+        if !translations.is_empty() {
+            scan.translations.insert(id, translations);
+        }
+        scan.listings.push(listing);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::Reply;
+    use std::io::Write;
+    struct Mock(BTreeMap<String, Vec<u8>>);
+    impl Fetch for Mock {
+        fn get(&mut self, u: &Url, _: usize) -> Result<Reply> {
+            self.0
+                .get(u.path())
+                .cloned()
+                .map(|body| Reply {
+                    url: u.clone(),
+                    body,
+                })
+                .ok_or_else(|| fail("HTTP 404"))
+        }
+        fn robots(&mut self, _: &Url) -> Result<String> {
+            Ok("Sitemap: https://agency.be/root.xml".into())
+        }
+    }
+    #[test]
+    fn nested_namespaced_gz_sitemaps_and_partial_errors() {
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz.write_all(br#"<s:urlset xmlns:s="urn:sm" xmlns:xhtml="http://www.w3.org/1999/xhtml"><s:url><s:loc>https://agency.be/a</s:loc><xhtml:link rel="alternate" hreflang="fr" href="https://agency.be/fr/a"/></s:url></s:urlset>"#).unwrap();
+        let mut fetch = Mock(BTreeMap::from([
+            ("/root.xml".into(), br#"<sitemapindex><sitemap><loc>https://agency.be/nested.xml.gz</loc></sitemap></sitemapindex>"#.to_vec()),
+            ("/nested.xml.gz".into(), gz.finish().unwrap()),
+            ("/".into(), b"<html><body>Home</body></html>".to_vec()),
+            ("/a".into(), html_fixture("nl", "REF", "Prijs", "EUR 1.250,50").into_bytes()),
+        ]));
+        let scan = scan(&mut fetch, &Url::parse("https://agency.be/").unwrap(), "nl").unwrap();
+        assert_eq!(scan.report.pages_discovered, 3);
+        assert_eq!(scan.report.pages_scanned, 3);
+        assert!(!scan.report.complete);
+        assert_eq!(scan.listings[0].price.as_ref().unwrap().amount, "1250.5");
+    }
+    fn html_fixture(lang: &str, reference: &str, label: &str, price: &str) -> String {
+        format!("<html lang='{lang}'><head><meta property='og:title' content='House for sale'/></head><body><dl><dt>Reference</dt><dd>{reference}</dd><dt>{label}</dt><dd>{price}</dd><dt>Bedrooms</dt><dd>3</dd></dl><div class='listing-description'>Full description</div><div class='gallery'><img src='/1.jpg'/><img src='https://cdn.agency.be/2.webp'/></div></body></html>")
+    }
+    #[test]
+    fn progress_precedes_fetches_tracks_dynamic_discovery_and_counts_only_merged_listings() {
+        use std::{cell::RefCell, rc::Rc};
+        struct CheckedFetch {
+            inner: Mock,
+            updates: Rc<RefCell<Vec<ScanProgress>>>,
+        }
+        impl Fetch for CheckedFetch {
+            fn robots(&mut self, url: &Url) -> Result<String> {
+                assert_eq!(
+                    self.updates.borrow().last().unwrap().phase,
+                    ScanPhase::Robots
+                );
+                self.inner.robots(url)
+            }
+            fn get(&mut self, url: &Url, limit: usize) -> Result<Reply> {
+                let updates = self.updates.borrow();
+                let before = updates.last().unwrap();
+                assert_eq!(
+                    before.current_url.as_deref(),
+                    Some(format!("https://agency.be{}", url.path()).as_str())
+                );
+                assert_eq!(
+                    before.phase,
+                    if url.path().ends_with(".xml") {
+                        ScanPhase::Sitemap
+                    } else {
+                        ScanPhase::Page
+                    }
+                );
+                self.inner.get(url, limit)
+            }
+        }
+        let updates = Rc::new(RefCell::new(Vec::new()));
+        let mut fetch = CheckedFetch {
+            inner: Mock(BTreeMap::from([
+                ("/root.xml".into(), br#"<sitemapindex><sitemap><loc>https://agency.be/nested.xml?token=nsec1SITEMAP</loc></sitemap></sitemapindex>"#.to_vec()),
+                ("/nested.xml".into(), br#"<urlset><url><loc>https://agency.be/a?token=nsec1PAGE</loc></url><url><loc>https://agency.be/fr/a</loc></url></urlset>"#.to_vec()),
+                ("/".into(), b"<html><a href='/b?token=nsec1LINK'>Next listing</a></html>".to_vec()),
+                ("/a".into(), html_fixture("nl", "REF", "Prijs", "EUR 100").into_bytes()),
+                ("/fr/a".into(), html_fixture("fr", "REF", "Prix", "EUR 100").into_bytes()),
+                ("/b".into(), html_fixture("nl", "OTHER", "Prijs", "EUR 200").into_bytes()),
+            ])),
+            updates: updates.clone(),
+        };
+        let mut progress = ScanProgress::default();
+        let result = scan_with_progress(
+            &mut fetch,
+            &Url::parse("https://agency.be/?token=nsec1SOURCE").unwrap(),
+            "nl",
+            &mut progress,
+            &mut |p| updates.borrow_mut().push(p),
+        )
+        .unwrap();
+        let updates = updates.borrow();
+        let last = updates.last().unwrap();
+        assert_eq!(
+            (
+                last.sitemaps_read,
+                last.pages_discovered,
+                last.pages_scanned,
+                last.listing_pages,
+                last.unique_listings,
+                last.errors
+            ),
+            (2, 4, 4, 3, 2, 0)
+        );
+        assert_eq!(last.complete, Some(true));
+        assert_eq!(result.listings.len(), 2);
+        assert_eq!(result.translations.len(), 1);
+        assert!(updates.iter().any(|p| p.phase == ScanPhase::Page
+            && p.pages_discovered == 3
+            && p.pages_scanned == 0));
+        assert!(updates.iter().any(|p| p.phase == ScanPhase::Page
+            && p.pages_discovered == 4
+            && p.pages_scanned == 1));
+        assert!(updates
+            .iter()
+            .any(|p| p.listing_pages == 3 && p.unique_listings == 0));
+        for pair in updates.windows(2) {
+            assert!(pair[0].sitemaps_read <= pair[1].sitemaps_read);
+            assert!(pair[0].pages_discovered <= pair[1].pages_discovered);
+            assert!(pair[0].pages_scanned <= pair[1].pages_scanned);
+        }
+        assert!(!serde_json::to_string(&*updates).unwrap().contains("nsec"));
+    }
+    #[test]
+    fn progress_reports_malformed_received_sitemaps_and_source_errors_without_raw_error_text() {
+        struct UntrustedErrors(Mock);
+        impl Fetch for UntrustedErrors {
+            fn robots(&mut self, url: &Url) -> Result<String> {
+                self.0.robots(url)
+            }
+            fn get(&mut self, url: &Url, limit: usize) -> Result<Reply> {
+                if url.path() == "/missing" {
+                    return Err(fail("HTTP failed https://user:password@agency.be/missing?secret=nsec1ERROR#private <html>raw description</html>"));
+                }
+                self.0.get(url, limit)
+            }
+        }
+        let mut fetch = UntrustedErrors(Mock(BTreeMap::from([
+            ("/root.xml".into(), b"<html>not a sitemap</html>".to_vec()),
+            (
+                "/".into(),
+                b"<html><a href='/missing?secret=nsec1URL'>Missing</a></html>".to_vec(),
+            ),
+        ])));
+        let mut progress = ScanProgress::default();
+        let mut updates = Vec::new();
+        let result = scan_with_progress(
+            &mut fetch,
+            &Url::parse("https://agency.be/").unwrap(),
+            "nl",
+            &mut progress,
+            &mut |p| updates.push(p),
+        )
+        .unwrap();
+        assert!(!result.report.complete);
+        let last = updates.last().unwrap();
+        assert_eq!(
+            (
+                last.sitemaps_read,
+                last.pages_discovered,
+                last.pages_scanned,
+                last.listing_pages,
+                last.unique_listings,
+                last.errors
+            ),
+            (1, 2, 2, 0, 0, 4)
+        );
+        assert_eq!(last.complete, Some(false));
+        for count in 1..=4 {
+            assert!(updates
+                .iter()
+                .any(|p| p.errors == count && p.last_error.is_some()));
+        }
+        assert!(updates
+            .iter()
+            .all(|p| !matches!(p.phase, ScanPhase::Complete | ScanPhase::Failed)));
+        let json = serde_json::to_string(&updates).unwrap();
+        for secret in [
+            "user",
+            "password",
+            "secret",
+            "nsec",
+            "<html>",
+            "raw description",
+        ] {
+            assert!(!json.contains(secret));
+        }
+    }
+    #[test]
+    fn robots_failure_emits_the_actual_partial_snapshot_without_attempting_pages() {
+        struct Refused;
+        impl Fetch for Refused {
+            fn robots(&mut self, _: &Url) -> Result<String> {
+                Err(fail("nsec1PRIVATE robots denied"))
+            }
+            fn get(&mut self, _: &Url, _: usize) -> Result<Reply> {
+                panic!("Robots failure must stop source reads")
+            }
+        }
+        let mut progress = ScanProgress::default();
+        let mut updates = Vec::new();
+        let result = scan_with_progress(
+            &mut Refused,
+            &Url::parse("https://agency.be/").unwrap(),
+            "nl",
+            &mut progress,
+            &mut |p| updates.push(p),
+        )
+        .unwrap();
+        assert!(!result.report.complete);
+        assert_eq!(updates.len(), 2);
+        assert_eq!(progress.pages_discovered, 1);
+        assert_eq!(progress.pages_scanned, 0);
+        assert_eq!(progress.sitemaps_read, 0);
+        assert_eq!(progress.errors, 1);
+        assert_eq!(progress.complete, Some(false));
+        assert!(progress.last_error.is_some());
+        assert!(!serde_json::to_string(&updates).unwrap().contains("nsec"));
+    }
+    #[test]
+    fn twelve_localized_jsonld_and_html_fixtures() {
+        let url = Url::parse("https://agency.be/listing").unwrap();
+        for (lang, label, amount) in [
+            ("nl", "Prijs", "EUR 250.000,25"),
+            ("fr", "Prix", "250 000,25 €"),
+            ("de", "Preis", "250.000,25 EUR"),
+            ("en", "Price", "EUR 250,000.25"),
+        ] {
+            let html = html_fixture(lang, "REF-1", label, amount);
+            let listing = page(html.as_bytes(), &url, lang).unwrap().listing.unwrap();
+            assert_eq!(listing.price.as_ref().unwrap().amount, "250000.25");
+            assert_eq!(listing.images.len(), 2);
+            assert_eq!(listing.description, "Full description");
+            for kind in ["RealEstateListing", "Product"] {
+                let html = format!(
+                    r#"<html lang="{lang}"><script type="application/ld+json">{{"@type":"{kind}","name":"House","sku":"REF-1","description":"Description","image":["/1.jpg","/2.webp"],"offers":{{"@type":"Offer","price":"250000.25","priceCurrency":"EUR","businessFunction":"Sell"}},"itemOffered":{{"@type":"House","numberOfBedrooms":3,"address":{{"addressCountry":"BE","addressLocality":"Gent"}}}}}}</script></html>"#
+                );
+                let listing = page(html.as_bytes(), &url, lang).unwrap().listing.unwrap();
+                assert_eq!(listing.price.unwrap().amount, "250000.25");
+                assert_eq!(listing.images.len(), 2);
+                assert_eq!(listing.facts["category"].scalar(), Some("residential"));
+            }
+        }
+    }
+    #[test]
+    fn localized_jsonld_price_strings_keep_their_explicit_language_and_currency() {
+        let url = Url::parse("https://agency.be/listing").unwrap();
+        for (lang, amount) in [
+            ("nl", "250.000,25"),
+            ("fr", "250 000,25"),
+            ("de", "250.000,25"),
+            ("en", "250,000.25"),
+        ] {
+            let html = format!(
+                r#"<html lang="{lang}"><script type="application/ld+json">{{"@type":"RealEstateListing","name":"House","offers":{{"price":"{amount}","priceCurrency":"EUR"}},"itemOffered":{{"@type":"House"}}}}</script></html>"#
+            );
+            let listing = page(html.as_bytes(), &url, "en").unwrap().listing.unwrap();
+            assert_eq!(listing.price.as_ref().unwrap().amount, "250000.25");
+            assert_eq!(listing.price.as_ref().unwrap().currency, "EUR");
+            assert_eq!(listing.language, lang);
+            assert_eq!(listing.facts["category"].scalar(), Some("residential"));
+            assert_eq!(listing.facts["subtype"].scalar(), Some("house"));
+        }
+    }
+    #[test]
+    fn unknown_price_currency_language_summary_and_status_stay_missing() {
+        let url = Url::parse("https://agency.be/for-sale/house").unwrap();
+        let html = br#"<html><script type="application/ld+json">{"@type":"RealEstateListing","name":"House for sale","description":"Body","offers":{"price":"250000"},"itemOffered":{"@type":"House"}}</script></html>"#;
+        let listing = page(html, &url, "nl").unwrap().listing.unwrap();
+        assert!(listing.language.is_empty());
+        assert!(listing.summary.is_none() && listing.status.is_none() && listing.price.is_none());
+        assert!(!listing.facts.contains_key("transaction"));
+        assert!(!listing.facts.contains_key("price_mode"));
+        assert!(!listing.facts.contains_key("availability"));
+        assert!(!listing.facts.contains_key("has_building"));
+        assert!(listing
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Price currency needs review")));
+        assert!(listing
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Inferred transaction")));
+    }
+    #[test]
+    fn existing_building_requires_an_explicit_source_answer_not_a_property_type_guess() {
+        let url = Url::parse("https://agency.be/listing").unwrap();
+        for answer in [true, false] {
+            let html = format!(
+                r#"<html><script type="application/ld+json">{{"@type":"RealEstateListing","name":"House","itemOffered":{{"@type":"House","hasBuilding":{answer}}}}}</script></html>"#
+            );
+            let listing = page(html.as_bytes(), &url, "en").unwrap().listing.unwrap();
+            assert_eq!(
+                listing.facts["has_building"].scalar(),
+                Some(if answer { "true" } else { "false" })
+            );
+        }
+        for (caption, answer, expected) in [
+            ("Bestaand gebouw", "Ja", "true"),
+            ("Bâtiment existant", "Non", "false"),
+            ("Bestehendes Gebäude", "Nein", "false"),
+        ] {
+            let mut listing = Listing::default();
+            label(&mut listing, caption, answer);
+            assert_eq!(listing.facts["has_building"].scalar(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn explicit_public_summary_and_availability_match_web_statuses_without_deletion() {
+        let url = Url::parse("https://agency.be/listing").unwrap();
+        for (availability, status) in [
+            ("available", "active"),
+            ("under-offer", "active"),
+            ("reserved", "active"),
+            ("sold", "sold"),
+            ("let", "rented"),
+            ("withdrawn", "withdrawn"),
+        ] {
+            let html = format!(
+                r#"<html lang="en"><script type="application/ld+json">{{"@type":"RealEstateListing","summary":"Explicit short summary","description":"Different complete description","availability":"{availability}","itemOffered":{{"@type":"House"}}}}</script></html>"#
+            );
+            let listing = page(html.as_bytes(), &url, "en").unwrap().listing.unwrap();
+            assert_eq!(listing.summary.as_deref(), Some("Explicit short summary"));
+            assert_eq!(listing.description, "Different complete description");
+            assert_eq!(listing.status.as_deref(), Some(status));
+            assert_eq!(listing.facts["availability"].scalar(), Some(availability));
+            assert!(!listing
+                .warnings
+                .iter()
+                .any(|w| w.contains("not currently offered")));
+        }
+        for (label, text, availability, status) in [
+            ("Status", "Verkocht", "sold", "sold"),
+            ("Disponibilité", "Loué", "let", "rented"),
+            ("Verfügbarkeit", "Reserviert", "reserved", "active"),
+        ] {
+            let html = format!("<html lang='nl'><dl><dt>Reference</dt><dd>REF</dd><dt>{label}</dt><dd>{text}</dd><dt>Summary</dt><dd>Explicit summary</dd></dl></html>");
+            let listing = page(html.as_bytes(), &url, "en").unwrap().listing.unwrap();
+            assert_eq!(listing.facts["availability"].scalar(), Some(availability));
+            assert_eq!(listing.status.as_deref(), Some(status));
+            assert_eq!(listing.summary.as_deref(), Some("Explicit summary"));
+        }
+    }
+    #[test]
+    fn no_entities_truncated_or_zip_bombs() {
+        assert_eq!(
+            sitemap(br#"<urlset><url><loc>https://agency.be/a?x=1&amp;y=2</loc></url></urlset>"#)
+                .unwrap()
+                .pages,
+            vec!["https://agency.be/a?x=1&y=2"]
+        );
+        assert!(sitemap(b"<urlset/>").unwrap().pages.is_empty());
+        assert!(
+            sitemap(br#"<!DOCTYPE x [<!ENTITY x SYSTEM "file:///etc/passwd">]><urlset/>"#).is_err()
+        );
+        assert!(sitemap(b"<urlset><url>").is_err());
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&vec![b'a'; BODY_LIMIT + 1]).unwrap();
+        assert!(sitemap(&gz.finish().unwrap()).is_err());
+    }
+    #[test]
+    fn duplicate_reference_held_not_merged_by_address() {
+        let url = Url::parse("https://agency.be/a").unwrap();
+        let listing = page(
+            html_fixture("en", "same", "Price", "EUR 100").as_bytes(),
+            &url,
+            "en",
+        )
+        .unwrap()
+        .listing
+        .unwrap();
+        let mut scan = Scan::default();
+        merge(vec![listing.clone(), listing], "en", &mut scan);
+        assert_eq!(scan.listings.len(), 1);
+        assert!(scan.listings[0]
+            .warnings
+            .iter()
+            .any(|s| s.contains("duplicate")));
+    }
+    #[test]
+    fn rental_period_separate_charges_and_offer_with_house() {
+        let html = br#"<html lang="en"><script type="application/ld+json">{"@type":"Offer","name":"Home for rent","description":"All description text","price":"1200.05","priceCurrency":"EUR","businessFunction":"LeaseOut","priceSpecification":{"unitText":"month"},"itemOffered":{"@type":"House","identifier":"REF-1","image":["/1.jpg","/2.png"],"numberOfBathroomsTotal":2}}</script><dl><dt>Charges</dt><dd>EUR 150 / month, separate from base rent</dd><dt>Year built</dt><dd>2001</dd><dt>EPC score</dt><dd>123.5 kWh/m2</dd></dl></html>"#;
+        let listing = page(html, &Url::parse("https://agency.be/a").unwrap(), "en")
+            .unwrap()
+            .listing
+            .unwrap();
+        assert_eq!(listing.price.as_ref().unwrap().amount, "1200.05");
+        assert_eq!(
+            listing.price.as_ref().unwrap().frequency.as_deref(),
+            Some("month")
+        );
+        assert_eq!(listing.facts["transaction"].scalar(), Some("rent"));
+        assert_eq!(listing.facts["construction_year"].scalar(), Some("2001"));
+        assert_eq!(listing.facts["energy_score"].scalar(), Some("123.5"));
+        assert!(listing.facts["charges_description"]
+            .scalar()
+            .unwrap()
+            .contains("150"));
+        assert_eq!(listing.images.len(), 2);
+    }
+    #[test]
+    fn area_rates_are_not_invented_as_total_prices_and_indexes_discover_details() {
+        let mut listing = Listing {
+            language: "en".into(),
+            ..Default::default()
+        };
+        price(&mut listing, "EUR 10/m2/month", None, None);
+        assert!(listing.price.is_none());
+        assert!(listing.warnings.iter().any(|w| w.contains("area rate")));
+        let html = br#"<html><script type="application/ld+json">[{"@type":"RealEstateListing","url":"https://agency.be/a","name":"A"},{"@type":"RealEstateListing","url":"https://agency.be/b","name":"B"}]</script><a rel="next" href="/index?page=2">Next</a></html>"#;
+        let ParsedPage { listing, links, .. } =
+            page(html, &Url::parse("https://agency.be/index").unwrap(), "en").unwrap();
+        assert!(listing.is_none());
+        assert!(links.contains(&"https://agency.be/a".into()));
+        assert!(links.contains(&"https://agency.be/b".into()));
+        assert!(links.contains(&"/index?page=2".into()));
+    }
+    #[test]
+    fn optional_missing_sitemaps_do_not_hide_complete_nested_page_counts() {
+        let mut fetch = Mock(BTreeMap::from([
+            ("/root.xml".into(), br#"<sitemapindex><sitemap><loc>https://agency.be/one.xml</loc></sitemap><sitemap><loc>https://agency.be/two.xml</loc></sitemap></sitemapindex>"#.to_vec()),
+            ("/one.xml".into(), br#"<urlset><url><loc>https://agency.be/listing</loc></url><url><loc>https://agency.be/about</loc></url></urlset>"#.to_vec()),
+            ("/two.xml".into(), br#"<urlset><url><loc>https://agency.be/contact</loc></url><url><loc>https://agency.be/terms</loc></url></urlset>"#.to_vec()),
+            ("/".into(), b"<html><body>Static home</body></html>".to_vec()),
+            ("/listing".into(), html_fixture("en", "REF", "Price", "EUR 100").into_bytes()),
+            ("/about".into(), b"<html><body>About this agency</body></html>".to_vec()),
+            ("/contact".into(), b"<html><body>Agency contact</body></html>".to_vec()),
+            ("/terms".into(), b"<html><body>Agency terms</body></html>".to_vec()),
+        ]));
+        let result = scan(&mut fetch, &Url::parse("https://agency.be/").unwrap(), "en").unwrap();
+        assert!(result.report.complete);
+        assert_eq!(result.report.pages_discovered, 5);
+        assert_eq!(result.report.pages_scanned, 5);
+        assert_eq!(result.report.listing_pages, 1);
+        assert!(result.report.errors.is_empty());
+    }
+    #[test]
+    fn mixed_static_and_javascript_pages_cannot_claim_a_complete_inventory() {
+        for shell in [
+            "<html><body><div id='app'></div><script src='/app.js'></script></body></html>",
+            "<html><body><div id='root'>Loading...</div><script type='module'>load()</script></body></html>",
+            "<html><body><noscript>Enable JavaScript to view properties</noscript></body></html>",
+        ] {
+            let mut fetch = Mock(BTreeMap::from([
+                ("/root.xml".into(), br#"<urlset><url><loc>https://agency.be/listing</loc></url><url><loc>https://agency.be/hidden</loc></url></urlset>"#.to_vec()),
+                ("/".into(), b"<html><body>Home</body></html>".to_vec()),
+                ("/listing".into(), html_fixture("en", "REF", "Price", "EUR 100").into_bytes()),
+                ("/hidden".into(), shell.as_bytes().to_vec()),
+            ]));
+            let result = scan(&mut fetch, &Url::parse("https://agency.be/").unwrap(), "en").unwrap();
+            assert!(!result.report.complete); assert_eq!(result.report.pages_discovered, 3); assert_eq!(result.report.pages_scanned, 3); assert_eq!(result.report.listing_pages, 1);
+            assert!(result.report.errors.iter().any(|e| e.url.ends_with("/hidden") && e.message.contains("JavaScript")));
+        }
+    }
+    #[test]
+    fn unresolved_javascript_pages_keep_their_static_discovery_links() {
+        let mut fetch = Mock(BTreeMap::from([
+            ("/root.xml".into(), br#"<urlset><url><loc>https://agency.be/dynamic</loc></url></urlset>"#.to_vec()),
+            ("/".into(), b"<html><body>Home</body></html>".to_vec()),
+            ("/dynamic".into(), b"<html><body><div id='app'></div><script src='/app.js'></script><a href='/listing'>Static listing link</a></body></html>".to_vec()),
+            ("/listing".into(), html_fixture("en", "REF", "Price", "EUR 100").into_bytes()),
+        ]));
+        let result = scan(&mut fetch, &Url::parse("https://agency.be/").unwrap(), "en").unwrap();
+        assert!(!result.report.complete);
+        assert_eq!(result.report.pages_discovered, 3);
+        assert_eq!(result.report.pages_scanned, 3);
+        assert_eq!(result.report.listing_pages, 1);
+        assert_eq!(result.listings[0].reference.as_deref(), Some("REF"));
+        assert!(result
+            .report
+            .errors
+            .iter()
+            .any(|e| e.url.ends_with("/dynamic") && e.message.contains("JavaScript")));
+    }
+    #[test]
+    fn explicit_gallery_order_precedes_an_additional_og_cover_and_duplicate_photos_survive() {
+        let html = html_fixture("en", "REF", "Price", "EUR 100").replace(
+            "<head>",
+            "<head><meta property='og:image' content='/cover.jpg'/>",
+        );
+        let url = Url::parse("https://agency.be/listing").unwrap();
+        let listing = page(html.as_bytes(), &url, "en").unwrap().listing.unwrap();
+        assert_eq!(
+            listing.images,
+            [
+                "https://agency.be/1.jpg",
+                "https://cdn.agency.be/2.webp",
+                "https://agency.be/cover.jpg"
+            ]
+        );
+        let mut duplicate = listing.clone();
+        duplicate.images = vec!["https://agency.be/extra.jpg".into()];
+        let mut result = Scan::default();
+        merge(vec![listing, duplicate], "en", &mut result);
+        assert!(result.listings[0]
+            .warnings
+            .iter()
+            .any(|w| w.contains("duplicate")));
+        assert!(result.listings[0]
+            .images
+            .contains(&"https://agency.be/extra.jpg".into()));
+    }
+    #[test]
+    fn sitemap_depth_and_roots_are_bounded_and_page_limit_never_claims_completion() {
+        assert!(sitemap(b"<urlset/><urlset/>").is_err());
+        let deep = format!(
+            "<urlset>{}{}</urlset>",
+            "<x>".repeat(128),
+            "</x>".repeat(128)
+        );
+        assert!(sitemap(deep.as_bytes()).is_err());
+        let entries = (0..MAX_PAGES)
+            .map(|i| format!("<url><loc>https://agency.be/page-{i}</loc></url>"))
+            .collect::<String>();
+        let mut routes = BTreeMap::from([
+            (
+                "/root.xml".into(),
+                format!(
+                    "<urlset><url><loc>https://agency.be/listing</loc></url>{entries}</urlset>"
+                )
+                .into_bytes(),
+            ),
+            ("/".into(), b"<html><body>Home</body></html>".to_vec()),
+            (
+                "/listing".into(),
+                html_fixture("en", "REF", "Price", "EUR 100").into_bytes(),
+            ),
+        ]);
+        for i in 0..MAX_PAGES {
+            routes.insert(
+                format!("/page-{i}"),
+                b"<html><body>Static information page</body></html>".to_vec(),
+            );
+        }
+        let result = scan(
+            &mut Mock(routes),
+            &Url::parse("https://agency.be/").unwrap(),
+            "en",
+        )
+        .unwrap();
+        assert_eq!(result.report.pages_discovered, MAX_PAGES + 2);
+        assert_eq!(result.report.pages_scanned, MAX_PAGES);
+        assert!(!result.report.complete);
+        assert!(result
+            .report
+            .errors
+            .iter()
+            .any(|e| e.message.contains("Page limit")));
+    }
+}

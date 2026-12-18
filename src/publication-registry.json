@@ -1,0 +1,6755 @@
+{
+  "source": "https://vastgoed.org/specification/publication.json",
+  "sha256": "de94a1d8efc46aa7d4a5932e05a6b298457ff8e6c4d575bee1348975f6fe8bc6",
+  "version": "0.2.0-draft",
+  "verifiedOn": "2026-12-01",
+  "subtypeCatalogue": {
+    "vocabulary": "open",
+    "notice": "Suggested subtypes and potentially relevant registered fields, not an exhaustive legal checklist. Apply transaction, jurisdiction and fact conditions before authoring; null means unrestricted. Unknown subtypes remain readable and authorable.",
+    "categories": [
+      {
+        "category": "land",
+        "subtypes": [
+          "building-land",
+          "agricultural",
+          "industrial-land",
+          "woodland",
+          "recreational",
+          "allotment",
+          "equestrian-land",
+          "garage-box",
+          "indoor-space",
+          "outdoor-space",
+          "parking-building",
+          "other"
+        ]
+      },
+      {
+        "category": "residential",
+        "subtypes": [
+          "house",
+          "apartment",
+          "studio",
+          "villa",
+          "penthouse",
+          "duplex",
+          "bungalow",
+          "farmhouse",
+          "castle",
+          "chalet",
+          "static-caravan",
+          "student-room",
+          "service-flat",
+          "holiday-home",
+          "houseboat",
+          "apartment-block",
+          "other"
+        ]
+      },
+      {
+        "category": "commercial",
+        "subtypes": [
+          "office",
+          "retail",
+          "hospitality",
+          "practice",
+          "hotel",
+          "leisure",
+          "care",
+          "education",
+          "restaurant",
+          "cafe",
+          "showroom",
+          "other"
+        ]
+      },
+      {
+        "category": "industrial",
+        "subtypes": [
+          "warehouse",
+          "production",
+          "logistics",
+          "workshop",
+          "business-unit",
+          "outdoor-storage",
+          "cold-storage",
+          "data-centre",
+          "other"
+        ]
+      }
+    ]
+  },
+  "fields": [
+    {
+      "key": "category",
+      "label": "Property category",
+      "type": "select",
+      "group": "Identity",
+      "options": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "requirement": "Required by this publishing profile",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "land",
+      "wire": [
+        "vastgoed",
+        "category",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "category",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "vlg-rental-price",
+        "vlg-renovation-publicity-review",
+        "bru-wal-rental-base-price",
+        "nl-public-selection-policy"
+      ],
+      "requiredByProfile": true
+    },
+    {
+      "key": "subtype",
+      "label": "Property subtype",
+      "type": "text",
+      "group": "Identity",
+      "requirement": "Recommended; open vocabulary, see subtype examples",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "subtype",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "subtype",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "transaction",
+      "label": "Transaction",
+      "type": "select",
+      "group": "Identity",
+      "options": [
+        "sale",
+        "rent"
+      ],
+      "requirement": "Required by this publishing profile",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "sale",
+      "wire": [
+        "vastgoed",
+        "transaction",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "transaction",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "vlg-rental-price",
+        "energy-applicability-assessment",
+        "vlg-renovation-publicity-review",
+        "vlg-flood-parcel",
+        "vlg-flood-building",
+        "vlg-planning-publicity",
+        "vlg-asbestos-sale",
+        "bru-wal-rental-base-price",
+        "bru-planning-publicity",
+        "nl-public-selection-policy"
+      ],
+      "requiredByProfile": true
+    },
+    {
+      "key": "reference",
+      "label": "Publisher's internal public reference",
+      "type": "text",
+      "group": "Identity",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "reference",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "reference",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "availability",
+      "label": "Availability",
+      "type": "select",
+      "group": "Identity",
+      "options": [
+        "available",
+        "under-offer",
+        "reserved",
+        "sold",
+        "let",
+        "withdrawn"
+      ],
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "available",
+      "wire": [
+        "vastgoed",
+        "availability",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "availability",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "available_from",
+      "label": "Available from",
+      "type": "date",
+      "group": "Identity",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "available_from",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "available_from",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "acceptance",
+      "label": "Acceptance / handover terms",
+      "type": "text",
+      "group": "Identity",
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "acceptance",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "acceptance",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "country",
+      "label": "Country (ISO 3166-1 alpha-2)",
+      "type": "text",
+      "group": "Location",
+      "requirement": "Required by profile; uppercase two-letter code",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "BE",
+      "wire": [
+        "vastgoed",
+        "country",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "country",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": true
+    },
+    {
+      "key": "region",
+      "label": "region",
+      "type": "text",
+      "group": "Location",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "region",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "region",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "municipality",
+      "label": "municipality",
+      "type": "text",
+      "group": "Location",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "municipality",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "municipality",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "postal_code",
+      "label": "postal code",
+      "type": "text",
+      "group": "Location",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "postal_code",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "postal_code",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "street",
+      "label": "street",
+      "type": "text",
+      "group": "Location",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "street",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "street",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "house_number",
+      "label": "house number",
+      "type": "text",
+      "group": "Location",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "house_number",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "house_number",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "unit",
+      "label": "unit",
+      "type": "text",
+      "group": "Location",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "unit",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "unit",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "location_precision",
+      "label": "Published location precision",
+      "type": "select",
+      "group": "Location",
+      "options": [
+        "exact",
+        "street",
+        "neighbourhood",
+        "municipality"
+      ],
+      "requirement": "Required if publishing coordinates",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "exact",
+      "wire": [
+        "vastgoed",
+        "location_precision",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "location_precision",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "latitude",
+      "label": "Public latitude",
+      "type": "decimal",
+      "group": "Location",
+      "unit": "degrees WGS84, -90..90",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "-90",
+      "maximum": "90",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "latitude",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "latitude",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "longitude",
+      "label": "Public longitude",
+      "type": "decimal",
+      "group": "Location",
+      "unit": "degrees WGS84, -180..180",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "-180",
+      "maximum": "180",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "longitude",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "longitude",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "price_basis",
+      "label": "Basis of standard price",
+      "type": "select",
+      "group": "Price",
+      "options": [
+        "total"
+      ],
+      "requirement": "Standard price is always the total for the offered scope",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "total",
+      "wire": [
+        "vastgoed",
+        "price_basis",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "price_basis",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "price_mode",
+      "label": "Price presentation",
+      "type": "select",
+      "group": "Price",
+      "options": [
+        "fixed",
+        "from",
+        "offers-from",
+        "on-request",
+        "auction"
+      ],
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "fixed",
+      "wire": [
+        "vastgoed",
+        "price_mode",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "price_mode",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "rate_amount",
+      "label": "Additional area-based rate",
+      "type": "decimal",
+      "group": "Price",
+      "unit": "same currency as price; per m2",
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "rate_amount",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "rate_amount",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "rate_area",
+      "label": "Area used to compute total",
+      "type": "decimal",
+      "group": "Price",
+      "unit": "m2",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "rate_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "rate_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "vat",
+      "label": "VAT treatment",
+      "type": "select",
+      "group": "Price",
+      "options": [
+        "included",
+        "excluded",
+        "exempt",
+        "unknown"
+      ],
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "included",
+      "wire": [
+        "vastgoed",
+        "vat",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "vat",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "sale_costs",
+      "label": "Purchaser/vendor cost convention",
+      "type": "text",
+      "group": "Price",
+      "transaction": "sale",
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "sale_costs",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "sale_costs",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "deposit",
+      "label": "deposit",
+      "type": "decimal",
+      "group": "Price",
+      "unit": "listing currency",
+      "sourceIds": [],
+      "transaction": "rent",
+      "requirement": "Rental security deposit in listing currency; not a purchase security payment",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "deposit",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "deposit",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "service_charges",
+      "label": "service charges",
+      "type": "decimal",
+      "group": "Price",
+      "unit": "listing currency",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "service_charges",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "service_charges",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "vlg-rental-charges",
+        "nl-tenant-information-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "association_fees",
+      "label": "association fees",
+      "type": "decimal",
+      "group": "Price",
+      "unit": "listing currency",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "association_fees",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "association_fees",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "charges_frequency",
+      "label": "Recurring charges frequency",
+      "type": "select",
+      "group": "Price",
+      "options": [
+        "month",
+        "year"
+      ],
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "month",
+      "wire": [
+        "vastgoed",
+        "charges_frequency",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "charges_frequency",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "utilities_included",
+      "label": "Included utilities",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "repeat": true,
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "utilities_included",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "utilities_included",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "furnishing",
+      "label": "Furnishing",
+      "type": "select",
+      "group": "Rental",
+      "transaction": "rent",
+      "options": [
+        "unfurnished",
+        "part-furnished",
+        "furnished"
+      ],
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "unfurnished",
+      "wire": [
+        "vastgoed",
+        "furnishing",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "furnishing",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "minimum_lease_months",
+      "label": "Minimum lease duration",
+      "type": "integer",
+      "group": "Rental",
+      "transaction": "rent",
+      "unit": "months",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "minimum_lease_months",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "minimum_lease_months",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "lease_terms",
+      "label": "Lease terms",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "lease_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "lease_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "pets_policy",
+      "label": "Pets policy",
+      "type": "select",
+      "group": "Rental",
+      "transaction": "rent",
+      "options": [
+        "allowed",
+        "by-agreement",
+        "not-allowed",
+        "unknown"
+      ],
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "allowed",
+      "wire": [
+        "vastgoed",
+        "pets_policy",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "pets_policy",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "living_area",
+      "label": "living area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "living_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "living_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "usable_area",
+      "label": "usable area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "usable_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "usable_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "lettable_area",
+      "label": "lettable area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "lettable_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "lettable_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "gross_area",
+      "label": "gross area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "gross_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "gross_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "plot_area",
+      "label": "plot area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "plot_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "plot_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "terrace_area",
+      "label": "terrace area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "terrace_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "terrace_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "garden_area",
+      "label": "garden area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "garden_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "garden_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "measurement_standard",
+      "label": "Area measurement standard / source",
+      "type": "text",
+      "group": "Areas",
+      "requirement": "Recommended with area; do not equate BE living area and NL NEN 2580",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "measurement_standard",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "measurement_standard",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "rooms",
+      "label": "rooms",
+      "type": "integer",
+      "group": "Residential",
+      "sourceIds": [],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "rooms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "rooms",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "bedrooms",
+      "label": "bedrooms",
+      "type": "integer",
+      "group": "Residential",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "bedrooms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "bedrooms",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "bathrooms",
+      "label": "bathrooms",
+      "type": "integer",
+      "group": "Residential",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "bathrooms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "bathrooms",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "toilets",
+      "label": "toilets",
+      "type": "integer",
+      "group": "Residential",
+      "sourceIds": [],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "toilets",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "toilets",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "floor",
+      "label": "Unit floor",
+      "type": "integer",
+      "group": "Residential",
+      "unit": "ground=0; basements negative",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "-100",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "floor",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "floor",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "floors",
+      "label": "Number of building floors",
+      "type": "integer",
+      "group": "Building",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "floors",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "floors",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "construction_year",
+      "label": "Construction year",
+      "type": "integer",
+      "group": "Building",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "construction_year",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "construction_year",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "vlg-asbestos-sale"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "renovation_year",
+      "label": "Last renovation year",
+      "type": "integer",
+      "group": "Building",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "renovation_year",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "renovation_year",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "construction_stage",
+      "label": "Construction stage",
+      "type": "select",
+      "group": "Building",
+      "options": [
+        "existing",
+        "new-build",
+        "off-plan",
+        "under-construction"
+      ],
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "existing",
+      "wire": [
+        "vastgoed",
+        "construction_stage",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "construction_stage",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "condition",
+      "label": "Condition",
+      "type": "select",
+      "group": "Building",
+      "options": [
+        "new",
+        "good",
+        "renovation-needed",
+        "demolition",
+        "unknown"
+      ],
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": "new",
+      "wire": [
+        "vastgoed",
+        "condition",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "condition",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "garden",
+      "label": "garden",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "garden",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "garden",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "terrace",
+      "label": "terrace",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "terrace",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "terrace",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "balcony",
+      "label": "balcony",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "balcony",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "balcony",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "lift",
+      "label": "lift",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "lift",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "lift",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "wheelchair_access",
+      "label": "wheelchair access",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "wheelchair_access",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "wheelchair_access",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "pool",
+      "label": "pool",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "pool",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "pool",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "cellar",
+      "label": "cellar",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "cellar",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "cellar",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "attic",
+      "label": "attic",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "residential",
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "attic",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "attic",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "solar_panels",
+      "label": "solar panels",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "solar_panels",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "solar_panels",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "heat_pump",
+      "label": "heat pump",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "heat_pump",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "heat_pump",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "double_glazing",
+      "label": "double glazing",
+      "type": "boolean",
+      "group": "Amenities",
+      "sourceIds": [],
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "double_glazing",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "double_glazing",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "parking_spaces",
+      "label": "Parking spaces",
+      "type": "integer",
+      "group": "Amenities",
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "parking_spaces",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "parking_spaces",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "garage_spaces",
+      "label": "Garage spaces",
+      "type": "integer",
+      "group": "Amenities",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "garage_spaces",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "garage_spaces",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "heating",
+      "label": "Heating systems",
+      "type": "text",
+      "group": "Energy",
+      "repeat": true,
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "heating",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "heating",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_scheme",
+      "label": "Energy certificate jurisdiction / scheme",
+      "type": "text",
+      "group": "Energy",
+      "requirement": "Required with label or score; e.g. BE-VLG-EPC, BE-WAL-PEB, NL-energylabel",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "energy_scheme",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_scheme",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-epc-residential-knr-modern",
+        "vlg-epc-residential-knr-legacy",
+        "vlg-epc-nr",
+        "vlg-epc-scheme-review",
+        "nl-energy-numeric-indicator",
+        "nl-energy-legacy-review",
+        "certificate-validity-and-scope-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_label",
+      "label": "Energy label",
+      "type": "text",
+      "group": "Energy",
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "energy_label",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_label",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-epc-residential-knr-modern",
+        "vlg-epc-nr",
+        "vlg-epc-scheme-review",
+        "vlg-renovation-publicity-review",
+        "bru-residential-peb",
+        "wal-residential-peb",
+        "wal-peb-presentation-review",
+        "nl-energy-label",
+        "nl-energy-legacy-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_score",
+      "label": "Energy consumption score",
+      "type": "decimal",
+      "group": "Energy",
+      "unit": "kWh/m2/year",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "energy_score",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_score",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "vlg-epc-residential-knr-modern",
+        "vlg-epc-residential-knr-legacy",
+        "vlg-epc-nr",
+        "vlg-epc-scheme-review",
+        "bru-residential-peb",
+        "wal-residential-peb",
+        "wal-peb-presentation-review",
+        "nl-energy-numeric-indicator",
+        "nl-energy-legacy-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_reference",
+      "label": "Public certificate reference",
+      "type": "text",
+      "group": "Energy",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "energy_reference",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_reference",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-epc-identification",
+        "wal-residential-peb",
+        "wal-peb-presentation-review",
+        "certificate-validity-and-scope-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_valid_until",
+      "label": "Certificate valid until",
+      "type": "date",
+      "group": "Energy",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "energy_valid_until",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_valid_until",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [
+        "vlg-epc-scheme-review",
+        "nl-energy-legacy-review",
+        "certificate-validity-and-scope-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "office_area",
+      "label": "office area",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m2",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "office_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "office_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "retail_area",
+      "label": "retail area",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m2",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "retail_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "retail_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "storage_area",
+      "label": "storage area",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m2",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "storage_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "storage_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "production_area",
+      "label": "production area",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m2",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "production_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "production_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "warehouse_area",
+      "label": "warehouse area",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m2",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "warehouse_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "warehouse_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "yard_area",
+      "label": "yard area",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m2",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "yard_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "yard_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "frontage",
+      "label": "Street / shop frontage",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "land"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "frontage",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "frontage",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "permitted_use",
+      "label": "Permitted uses",
+      "type": "text",
+      "group": "Planning",
+      "repeat": true,
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "permitted_use",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "permitted_use",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "occupancy",
+      "label": "Occupancy",
+      "type": "select",
+      "group": "Business",
+      "options": [
+        "vacant",
+        "owner-occupied",
+        "tenanted",
+        "part-tenanted",
+        "unknown"
+      ],
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "building",
+      "example": "vacant",
+      "wire": [
+        "vastgoed",
+        "occupancy",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "occupancy",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "annual_rental_income",
+      "label": "Current annual rental income",
+      "type": "decimal",
+      "group": "Business",
+      "transaction": "sale",
+      "unit": "listing currency/year",
+      "sourceIds": [],
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "annual_rental_income",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "annual_rental_income",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "clear_height",
+      "label": "clear height",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "m",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "clear_height",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "clear_height",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "floor_load",
+      "label": "floor load",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "kg/m2",
+      "sourceIds": [],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "floor_load",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "floor_load",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "power_capacity",
+      "label": "power capacity",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "kVA",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "power_capacity",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "power_capacity",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "contracted_power",
+      "label": "contracted power",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "kW",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "contracted_power",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "contracted_power",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "crane_capacity",
+      "label": "crane capacity",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "kg",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "crane_capacity",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "crane_capacity",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "loading_docks",
+      "label": "loading docks",
+      "type": "integer",
+      "group": "Industrial",
+      "sourceIds": [],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "loading_docks",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "loading_docks",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "overhead_doors",
+      "label": "overhead doors",
+      "type": "integer",
+      "group": "Industrial",
+      "sourceIds": [],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "overhead_doors",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "overhead_doors",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "truck_access",
+      "label": "Truck access",
+      "type": "boolean",
+      "group": "Industrial",
+      "sourceIds": [],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "truck_access",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "truck_access",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "environmental_class",
+      "label": "Permitted environmental activity class",
+      "type": "text",
+      "group": "Industrial",
+      "sourceIds": [
+        "funda"
+      ],
+      "categories": [
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "environmental_class",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "environmental_class",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "zoning",
+      "label": "zoning",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "zoning",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "zoning",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-planning-publicity",
+        "vlg-planning-request-review",
+        "bru-planning-publicity",
+        "bru-planning-dossier-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "planning_authority",
+      "label": "planning authority",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "planning_authority",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "planning_authority",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "cadastral_reference",
+      "label": "cadastral reference",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "cadastral_reference",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "cadastral_reference",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "tenure",
+      "label": "tenure",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "tenure",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "tenure",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "easements",
+      "label": "easements",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "easements",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "easements",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "building_permit",
+      "label": "building permit",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "building_permit",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "building_permit",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-planning-publicity"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "subdivision_permit",
+      "label": "subdivision permit",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "subdivision_permit",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "subdivision_permit",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-planning-publicity"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "preemption_right",
+      "label": "preemption right",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "preemption_right",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "preemption_right",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-planning-publicity"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "heritage_status",
+      "label": "heritage status",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "heritage_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "heritage_status",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "soil_status",
+      "label": "soil status",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "soil_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "soil_status",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "flood_risk",
+      "label": "flood risk",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "flood_risk",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "flood_risk",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "flood_p_score",
+      "label": "flood p score",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "flood_p_score",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "flood_p_score",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-flood-parcel"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "flood_g_score",
+      "label": "flood g score",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "scope": "building",
+      "privacy": "public",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "flood_g_score",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "flood_g_score",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-flood-building"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "asbestos_status",
+      "label": "asbestos status",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "asbestos_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "asbestos_status",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-asbestos-sale"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "electrical_inspection",
+      "label": "electrical inspection",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "electrical_inspection",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "electrical_inspection",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "renovation_obligation",
+      "label": "renovation obligation",
+      "type": "text",
+      "group": "Regional disclosures",
+      "requirement": "Jurisdiction-dependent; verify local legal obligations, not a legal compliance guarantee",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "renovation_obligation",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "renovation_obligation",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-renovation-publicity-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "buildable_area",
+      "label": "buildable area",
+      "type": "decimal",
+      "group": "Plot",
+      "unit": "m2",
+      "sourceIds": [],
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "building-land",
+          "industrial-land"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "buildable_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "buildable_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "maximum_footprint",
+      "label": "maximum footprint",
+      "type": "decimal",
+      "group": "Plot",
+      "unit": "m2",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "building-land",
+          "industrial-land"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "maximum_footprint",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "maximum_footprint",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "plot_depth",
+      "label": "plot depth",
+      "type": "decimal",
+      "group": "Plot",
+      "unit": "m",
+      "sourceIds": [],
+      "categories": [
+        "land"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "plot_depth",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "plot_depth",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "building_depth",
+      "label": "building depth",
+      "type": "decimal",
+      "group": "Plot",
+      "unit": "m",
+      "sourceIds": [
+        "immoweb"
+      ],
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "building-land",
+          "industrial-land"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "building_depth",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "building_depth",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "maximum_height",
+      "label": "maximum height",
+      "type": "decimal",
+      "group": "Plot",
+      "unit": "m",
+      "sourceIds": [],
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "building-land",
+          "industrial-land"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "maximum_height",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "maximum_height",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "utilities",
+      "label": "Available utility connections",
+      "type": "text",
+      "group": "Plot",
+      "repeat": true,
+      "sourceIds": [],
+      "categories": [
+        "land"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "utilities",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "utilities",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "road_access",
+      "label": "Legal road access",
+      "type": "text",
+      "group": "Plot",
+      "sourceIds": [],
+      "categories": [
+        "land"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "road_access",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "road_access",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "floor_plan",
+      "label": "Public floor-plan URL",
+      "type": "url",
+      "group": "Media",
+      "repeat": true,
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "https://example.com/public/details"
+      ],
+      "wire": [
+        "vastgoed",
+        "floor_plan",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "floor_plan",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "video",
+      "label": "Public video URL",
+      "type": "url",
+      "group": "Media",
+      "repeat": true,
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "https://example.com/public/details"
+      ],
+      "wire": [
+        "vastgoed",
+        "video",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "video",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "virtual_tour",
+      "label": "Virtual / 360 tour URL",
+      "type": "url",
+      "group": "Media",
+      "repeat": true,
+      "sourceIds": [
+        "immoweb"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "https://example.com/public/details"
+      ],
+      "wire": [
+        "vastgoed",
+        "virtual_tour",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "virtual_tour",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "brochure",
+      "label": "Public brochure URL",
+      "type": "url",
+      "group": "Media",
+      "repeat": true,
+      "sourceIds": [
+        "funda"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "https://example.com/public/details"
+      ],
+      "wire": [
+        "vastgoed",
+        "brochure",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "brochure",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "contact_url",
+      "label": "Public publisher contact page",
+      "type": "url",
+      "group": "Contact",
+      "sourceIds": [],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "https://example.com/public/details",
+      "wire": [
+        "vastgoed",
+        "contact_url",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "contact_url",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "jurisdiction",
+      "label": "Publication jurisdiction",
+      "type": "select",
+      "group": "Location",
+      "options": [
+        "BE-VLG",
+        "BE-BRU",
+        "BE-WAL",
+        "NL"
+      ],
+      "requirement": "Required by the 0.2 authoring profile",
+      "scope": "listing",
+      "privacy": "public",
+      "example": "BE-VLG",
+      "wire": [
+        "vastgoed",
+        "jurisdiction",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "jurisdiction",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": true
+    },
+    {
+      "key": "offered_scope",
+      "label": "Offered scope",
+      "type": "select",
+      "group": "Identity",
+      "options": [
+        "unit",
+        "building",
+        "project",
+        "portfolio"
+      ],
+      "scope": "listing",
+      "privacy": "public",
+      "example": "unit",
+      "wire": [
+        "vastgoed",
+        "offered_scope",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "offered_scope",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "has_building",
+      "label": "Includes an existing building",
+      "type": "boolean",
+      "group": "Identity",
+      "requirement": "Required; bare plots and off-plan offers need an explicit answer",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "has_building",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "has_building",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [
+        "energy-applicability-assessment",
+        "energy-exemption-review",
+        "vlg-flood-building",
+        "vlg-asbestos-sale",
+        "nl-energy-label"
+      ],
+      "requiredByProfile": true
+    },
+    {
+      "key": "building_use",
+      "label": "Actual building functions",
+      "type": "select",
+      "group": "Building",
+      "repeat": true,
+      "options": [
+        "residential",
+        "office",
+        "retail",
+        "hospitality",
+        "industrial",
+        "storage",
+        "education",
+        "healthcare",
+        "sport",
+        "religious",
+        "parking",
+        "other"
+      ],
+      "scope": "building",
+      "privacy": "public",
+      "example": [
+        "residential"
+      ],
+      "wire": [
+        "vastgoed",
+        "building_use",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "building_use",
+        "<string value>"
+      ],
+      "inputControl": "multi-select",
+      "ruleIds": [
+        "vlg-rental-price",
+        "energy-applicability-assessment",
+        "energy-exemption-review",
+        "vlg-epc-scheme-review",
+        "vlg-renovation-publicity-review",
+        "bru-residential-peb",
+        "bru-rental-housing-information",
+        "bru-wal-rental-base-price",
+        "wal-residential-peb",
+        "nl-energy-label",
+        "nl-rental-points-calculation",
+        "nl-public-selection-policy",
+        "certificate-validity-and-scope-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "independent_dwelling",
+      "label": "Self-contained dwelling",
+      "type": "boolean",
+      "group": "Residential",
+      "categories": [
+        "residential"
+      ],
+      "scope": "building",
+      "privacy": "public",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "independent_dwelling",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "independent_dwelling",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "shared_facilities",
+      "label": "Shared room facilities",
+      "type": "text",
+      "repeat": true,
+      "group": "Residential",
+      "categories": [
+        "residential"
+      ],
+      "scope": "building",
+      "appliesWhen": {
+        "field": "independent_dwelling",
+        "op": "eq",
+        "value": "false"
+      },
+      "privacy": "public",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "shared_facilities",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "shared_facilities",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "building_attachment",
+      "label": "Building attachment",
+      "type": "select",
+      "group": "Building",
+      "options": [
+        "detached",
+        "semi-detached",
+        "terraced",
+        "end-terrace",
+        "other"
+      ],
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "detached",
+      "wire": [
+        "vastgoed",
+        "building_attachment",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "building_attachment",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "orientation",
+      "label": "Principal outdoor orientation",
+      "type": "select",
+      "group": "Amenities",
+      "options": [
+        "N",
+        "NE",
+        "E",
+        "SE",
+        "S",
+        "SW",
+        "W",
+        "NW"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "N",
+      "wire": [
+        "vastgoed",
+        "orientation",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "orientation",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "roof_type",
+      "label": "Roof type",
+      "type": "text",
+      "group": "Building",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "roof_type",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "roof_type",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "roof_condition",
+      "label": "Roof condition",
+      "type": "text",
+      "group": "Building",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "roof_condition",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "roof_condition",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "facade_width",
+      "label": "Facade width",
+      "type": "decimal",
+      "group": "Building",
+      "unit": "m",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "facade_width",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "facade_width",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "building_volume",
+      "label": "Building volume",
+      "type": "decimal",
+      "group": "Building",
+      "unit": "m3",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "building_volume",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "building_volume",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "habitable_area",
+      "label": "Jurisdiction-defined habitable area",
+      "type": "decimal",
+      "group": "Areas",
+      "unit": "m2",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "minimum": "0",
+      "privacy": "public",
+      "scope": "building",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "habitable_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "habitable_area",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "bru-rental-housing-information"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_applicability",
+      "label": "Assessed energy certificate applicability",
+      "type": "select",
+      "group": "Energy",
+      "options": [
+        "required",
+        "exempt",
+        "not-assessed"
+      ],
+      "scope": "building",
+      "requirement": "Required for built offers; an exemption always requires review",
+      "privacy": "public",
+      "example": "required",
+      "wire": [
+        "vastgoed",
+        "energy_applicability",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_applicability",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "energy-applicability-assessment",
+        "energy-exemption-review",
+        "vlg-epc-residential-knr-modern",
+        "bru-residential-peb",
+        "wal-residential-peb",
+        "nl-energy-label"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_exemption_reason",
+      "label": "Energy exemption legal/factual basis",
+      "type": "text",
+      "group": "Energy",
+      "scope": "building",
+      "privacy": "public",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "energy_exemption_reason",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_exemption_reason",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "energy-exemption-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_issued_on",
+      "label": "Energy certificate issue date",
+      "type": "date",
+      "group": "Energy",
+      "scope": "building",
+      "privacy": "public",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "energy_issued_on",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_issued_on",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [
+        "vlg-epc-residential-knr-modern",
+        "vlg-epc-residential-knr-legacy",
+        "vlg-epc-scheme-review",
+        "nl-energy-numeric-indicator",
+        "nl-energy-legacy-review",
+        "certificate-validity-and-scope-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_total_consumption",
+      "label": "Total theoretical primary energy consumption",
+      "type": "decimal",
+      "group": "Energy",
+      "unit": "kWh/year",
+      "scope": "building",
+      "sourceIds": [
+        "wal-peb"
+      ],
+      "privacy": "public",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "energy_total_consumption",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_total_consumption",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "wal-residential-peb",
+        "wal-peb-presentation-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_indicator_method",
+      "label": "Energy indicator method",
+      "type": "text",
+      "group": "Energy",
+      "scope": "building",
+      "requirement": "Identify regional certificate method; do not compare incompatible indicators as identical",
+      "privacy": "public",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "energy_indicator_method",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_indicator_method",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_certificate_status",
+      "label": "Energy certificate status",
+      "type": "select",
+      "group": "Energy",
+      "options": [
+        "registered",
+        "pending",
+        "expired",
+        "not-assessed"
+      ],
+      "scope": "building",
+      "privacy": "public",
+      "example": "registered",
+      "wire": [
+        "vastgoed",
+        "energy_certificate_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_certificate_status",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "energy_certificate_url",
+      "label": "Redacted public energy certificate",
+      "type": "url",
+      "group": "Energy",
+      "scope": "building",
+      "privacy": "public",
+      "example": "https://example.com/public/details",
+      "wire": [
+        "vastgoed",
+        "energy_certificate_url",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "energy_certificate_url",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "co2_emissions",
+      "label": "Certificate CO2 indicator",
+      "type": "decimal",
+      "group": "Energy",
+      "unit": "kgCO2/m2/year",
+      "scope": "building",
+      "privacy": "public",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "co2_emissions",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "co2_emissions",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "insulation",
+      "label": "Insulated building parts",
+      "type": "text",
+      "group": "Energy",
+      "repeat": true,
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "insulation",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "insulation",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "ventilation",
+      "label": "Ventilation system",
+      "type": "text",
+      "group": "Energy",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "ventilation",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "ventilation",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "cooling",
+      "label": "Cooling system",
+      "type": "text",
+      "group": "Energy",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "cooling",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "cooling",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "full_address_public",
+      "label": "Complete unit address is in the public advertisement",
+      "type": "boolean",
+      "group": "Location",
+      "requirement": "A declaration is checked against address facts; never a substitute for actually rendering the address",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "full_address_public",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "full_address_public",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [
+        "vlg-epc-identification",
+        "bru-rental-housing-information"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "lease_months",
+      "label": "Actual offered lease duration",
+      "type": "integer",
+      "group": "Rental",
+      "transaction": "rent",
+      "unit": "months",
+      "requirement": "Not minimum_lease_months; needed to determine over-nine-year duties",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "lease_months",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "lease_months",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "vlg-flood-parcel",
+        "vlg-flood-building",
+        "vlg-planning-publicity",
+        "bru-article238-rent-history-review",
+        "bru-planning-publicity"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "lease_type",
+      "label": "Lease regime/type",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "lease_type",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "lease_type",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "bru-rental-housing-information",
+        "bru-article238-rent-history-review",
+        "nl-tenant-information-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "indexation_terms",
+      "label": "indexation terms",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "requirement": "Optional offered rental terms; verify enforceability under the applicable lease regime",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "indexation_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "indexation_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "termination_terms",
+      "label": "termination terms",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "requirement": "Optional offered rental terms; verify enforceability under the applicable lease regime",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "termination_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "termination_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "renewal_terms",
+      "label": "renewal terms",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "requirement": "Optional offered rental terms; verify enforceability under the applicable lease regime",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "renewal_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "renewal_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "maintenance_terms",
+      "label": "maintenance terms",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "requirement": "Optional offered rental terms; verify enforceability under the applicable lease regime",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "maintenance_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "maintenance_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "fitout_terms",
+      "label": "fitout terms",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "requirement": "Optional offered rental terms; verify enforceability under the applicable lease regime",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "fitout_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "fitout_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "base_rent_excludes_charges",
+      "label": "Standard price is base rent excluding charges",
+      "type": "boolean",
+      "group": "Rental",
+      "transaction": "rent",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "base_rent_excludes_charges",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "base_rent_excludes_charges",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "reference_rent",
+      "label": "Applicable reference rent",
+      "type": "decimal",
+      "group": "Rental",
+      "unit": "listing currency/month",
+      "transaction": "rent",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "reference_rent",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "reference_rent",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "bru-rental-housing-information"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "previous_rent",
+      "label": "Last tenant's rent where disclosure applies",
+      "type": "decimal",
+      "group": "Rental",
+      "unit": "listing currency/month",
+      "transaction": "rent",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "previous_rent",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "previous_rent",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "bru-article238-rent-history-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "previous_rent_paid_on",
+      "label": "Date of last disclosed rent payment",
+      "type": "date",
+      "group": "Rental",
+      "transaction": "rent",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "previous_rent_paid_on",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "previous_rent_paid_on",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [
+        "bru-article238-rent-history-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "individual_meters",
+      "label": "Individual utility meters",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "individual_meters",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "individual_meters",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "bru-rental-housing-information"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "charges_details",
+      "label": "Nature and itemisation of charges",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "sourceIds": [
+        "bru-housing",
+        "wal-rental"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "charges_details",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "charges_details",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-rental-charges",
+        "bru-rental-charges",
+        "wal-rental-common-charges",
+        "wal-rental-fixed-private-charges",
+        "nl-tenant-information-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "charges_basis",
+      "label": "Overall charges basis",
+      "type": "select",
+      "group": "Rental",
+      "transaction": "rent",
+      "options": [
+        "actual",
+        "provision",
+        "fixed",
+        "mixed",
+        "none"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "actual",
+      "wire": [
+        "vastgoed",
+        "charges_basis",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "charges_basis",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "vlg-rental-charges",
+        "bru-rental-charges"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "charges_allocation",
+      "label": "Charges allocation / co-ownership shares",
+      "type": "text",
+      "group": "Rental",
+      "transaction": "rent",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "charges_allocation",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "charges_allocation",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "bru-rental-charges"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "common_charges",
+      "label": "Common charges",
+      "type": "decimal",
+      "group": "Rental",
+      "transaction": "rent",
+      "unit": "listing currency per charges_frequency",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "common_charges",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "common_charges",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "vlg-rental-charges",
+        "wal-rental-common-charges"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "private_charges",
+      "label": "Private charges",
+      "type": "decimal",
+      "group": "Rental",
+      "transaction": "rent",
+      "unit": "listing currency per charges_frequency",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "private_charges",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "private_charges",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "vlg-rental-charges",
+        "wal-rental-fixed-private-charges"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "common_charges_basis",
+      "label": "common charges basis",
+      "type": "select",
+      "group": "Rental",
+      "transaction": "rent",
+      "options": [
+        "fixed",
+        "provision",
+        "actual",
+        "none"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "fixed",
+      "wire": [
+        "vastgoed",
+        "common_charges_basis",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "common_charges_basis",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "wal-rental-common-charges"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "private_charges_basis",
+      "label": "private charges basis",
+      "type": "select",
+      "group": "Rental",
+      "transaction": "rent",
+      "options": [
+        "fixed",
+        "provision",
+        "actual",
+        "none"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "fixed",
+      "wire": [
+        "vastgoed",
+        "private_charges_basis",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "private_charges_basis",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "wal-rental-common-charges",
+        "wal-rental-fixed-private-charges"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "management_mode",
+      "label": "Building management mode",
+      "type": "text",
+      "group": "Rental",
+      "sourceIds": [
+        "bru-housing"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "management_mode",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "management_mode",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "bru-rental-housing-information"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "wws_system",
+      "label": "Dutch rental valuation system",
+      "type": "select",
+      "group": "Rental",
+      "transaction": "rent",
+      "jurisdictions": [
+        "NL"
+      ],
+      "options": [
+        "WWS",
+        "WWSO",
+        "not-assessed"
+      ],
+      "sourceIds": [
+        "nl-wws",
+        "nl-wwso"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "WWS",
+      "wire": [
+        "vastgoed",
+        "wws_system",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "wws_system",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "wws_points",
+      "label": "Validated rental valuation points",
+      "type": "decimal",
+      "group": "Rental",
+      "transaction": "rent",
+      "jurisdictions": [
+        "NL"
+      ],
+      "sourceIds": [
+        "nl-wws",
+        "nl-wwso"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "wws_points",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "wws_points",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [
+        "nl-rental-points-calculation"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "wws_calculated_on",
+      "label": "Valuation effective date",
+      "type": "date",
+      "group": "Rental",
+      "transaction": "rent",
+      "jurisdictions": [
+        "NL"
+      ],
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "wws_calculated_on",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "wws_calculated_on",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "wws_calculation_url",
+      "label": "Public redacted points calculation (optional public copy)",
+      "type": "url",
+      "group": "Rental",
+      "transaction": "rent",
+      "jurisdictions": [
+        "NL"
+      ],
+      "requirement": "Contract-stage delivery does not require making the private document public",
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "https://example.com/public/details",
+      "wire": [
+        "vastgoed",
+        "wws_calculation_url",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "wws_calculation_url",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [
+        "nl-rental-points-calculation"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "maximum_base_rent",
+      "label": "Validated maximum base rent",
+      "type": "decimal",
+      "group": "Rental",
+      "transaction": "rent",
+      "jurisdictions": [
+        "NL"
+      ],
+      "unit": "listing currency/month",
+      "requirement": "Use effective tables and lawful supplements; no fixed thresholds in the profile",
+      "categories": [
+        "residential"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "maximum_base_rent",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "maximum_base_rent",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "selection_policy_url",
+      "label": "Public tenant-selection policy",
+      "type": "url",
+      "group": "Contact",
+      "transaction": "rent",
+      "jurisdictions": [
+        "NL"
+      ],
+      "sourceIds": [
+        "nl-landlord"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "https://example.com/public/details",
+      "wire": [
+        "vastgoed",
+        "selection_policy_url",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "selection_policy_url",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [
+        "nl-public-selection-policy"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "local_rental_permit",
+      "label": "Local letting permit applicability/status",
+      "type": "text",
+      "group": "Regional disclosures",
+      "transaction": "rent",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "local_rental_permit",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "local_rental_permit",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "designated_flood_area",
+      "label": "Designated flood area",
+      "type": "boolean",
+      "group": "Regional disclosures",
+      "jurisdictions": [
+        "BE-VLG"
+      ],
+      "sourceIds": [
+        "vlg-flood"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "designated_flood_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "designated_flood_area",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [
+        "vlg-flood-parcel"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "designated_riparian_zone",
+      "label": "Designated riparian zone",
+      "type": "boolean",
+      "group": "Regional disclosures",
+      "jurisdictions": [
+        "BE-VLG"
+      ],
+      "sourceIds": [
+        "vlg-flood"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "designated_riparian_zone",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "designated_riparian_zone",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [
+        "vlg-flood-parcel"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "planning_enforcement",
+      "label": "Planning enforcement / proceedings",
+      "type": "text",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "vlg-planning"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "planning_enforcement",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "planning_enforcement",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-planning-publicity",
+        "vlg-planning-request-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "water_sensitive_area",
+      "label": "Water-sensitive open-space designation",
+      "type": "text",
+      "group": "Regional disclosures",
+      "jurisdictions": [
+        "BE-VLG"
+      ],
+      "sourceIds": [
+        "vlg-planning"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "water_sensitive_area",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "water_sensitive_area",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "vlg-planning-publicity"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "planning_extract_status",
+      "label": "Planning information workflow status",
+      "type": "select",
+      "group": "Regional disclosures",
+      "options": [
+        "available",
+        "requested",
+        "not-assessed"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "available",
+      "wire": [
+        "vastgoed",
+        "planning_extract_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "planning_extract_status",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [
+        "vlg-planning-publicity",
+        "vlg-planning-request-review",
+        "bru-planning-publicity",
+        "bru-planning-dossier-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "planning_requested_on",
+      "label": "Planning information request date",
+      "type": "date",
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "planning_requested_on",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "planning_requested_on",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [
+        "vlg-planning-publicity",
+        "vlg-planning-request-review",
+        "bru-planning-publicity",
+        "bru-planning-dossier-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "planning_information_url",
+      "label": "Complete public planning information",
+      "type": "url",
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "https://example.com/public/details",
+      "wire": [
+        "vastgoed",
+        "planning_information_url",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "planning_information_url",
+        "<string value>"
+      ],
+      "inputControl": "url",
+      "ruleIds": [
+        "bru-planning-publicity",
+        "bru-planning-dossier-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "planning_paper_copy_available",
+      "label": "Free paper planning information available",
+      "type": "boolean",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "bru-planning"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "planning_paper_copy_available",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "planning_paper_copy_available",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [
+        "bru-planning-publicity",
+        "bru-planning-dossier-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "lawful_use",
+      "label": "Precise lawful planning designation/use",
+      "type": "text",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "bru-planning"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "lawful_use",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "lawful_use",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "bru-planning-publicity",
+        "bru-planning-dossier-review"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "permit_advertised",
+      "label": "Advertisement concerns a permis d'urbanisation",
+      "type": "boolean",
+      "group": "Regional disclosures",
+      "jurisdictions": [
+        "BE-WAL"
+      ],
+      "sourceIds": [
+        "wal-codt"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "permit_advertised",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "permit_advertised",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [
+        "wal-advertised-urbanisation-permit"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "permit_municipality",
+      "label": "Advertised permit municipality",
+      "type": "text",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "wal-codt"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "permit_municipality",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "permit_municipality",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "wal-advertised-urbanisation-permit"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "permit_date",
+      "label": "Advertised permit issue date",
+      "type": "date",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "wal-codt"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "permit_date",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "permit_date",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [
+        "wal-advertised-urbanisation-permit"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "permit_reference",
+      "label": "Advertised permit number",
+      "type": "text",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "wal-codt"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "permit_reference",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "permit_reference",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [
+        "wal-advertised-urbanisation-permit"
+      ],
+      "requiredByProfile": false
+    },
+    {
+      "key": "soil_certificate_status",
+      "label": "Soil certificate availability and findings",
+      "type": "text",
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "soil_certificate_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "soil_certificate_status",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "soil_certificate_date",
+      "label": "Soil certificate date",
+      "type": "date",
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "soil_certificate_date",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "soil_certificate_date",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "asbestos_certificate_date",
+      "label": "Asbestos certificate date",
+      "type": "date",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "vlg-asbestos"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "asbestos_certificate_date",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "asbestos_certificate_date",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "asbestos_certificate_reference",
+      "label": "Public asbestos certificate reference",
+      "type": "text",
+      "group": "Regional disclosures",
+      "sourceIds": [
+        "vlg-asbestos"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "asbestos_certificate_reference",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "asbestos_certificate_reference",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "common_parts_asbestos_status",
+      "label": "Common-parts asbestos certificate status",
+      "type": "text",
+      "group": "Association",
+      "sourceIds": [
+        "vlg-asbestos"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "common_parts_asbestos_status",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "common_parts_asbestos_status",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "electrical_inspection_date",
+      "label": "Electrical inspection date",
+      "type": "date",
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "electrical_inspection_date",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "electrical_inspection_date",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "environmental_permit",
+      "label": "Environmental activity permit/status",
+      "type": "text",
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "environmental_permit",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "environmental_permit",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "public_use_restrictions",
+      "label": "Restrictions on occupation, letting or development",
+      "type": "text",
+      "repeat": true,
+      "group": "Regional disclosures",
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "public_use_restrictions",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "public_use_restrictions",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "tenure_type",
+      "label": "Structured tenure",
+      "type": "select",
+      "group": "Ownership",
+      "options": [
+        "freehold",
+        "leasehold",
+        "superficies",
+        "usufruct",
+        "bare-ownership",
+        "other",
+        "not-assessed"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "freehold",
+      "wire": [
+        "vastgoed",
+        "tenure_type",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "tenure_type",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "leasehold_payment",
+      "label": "Leasehold ground rent",
+      "type": "decimal",
+      "group": "Ownership",
+      "unit": "listing currency per leasehold_frequency",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "leasehold_payment",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "leasehold_payment",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "leasehold_frequency",
+      "label": "Ground-rent payment period",
+      "type": "select",
+      "group": "Ownership",
+      "options": [
+        "month",
+        "year"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "month",
+      "wire": [
+        "vastgoed",
+        "leasehold_frequency",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "leasehold_frequency",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "leasehold_bought_off_until",
+      "label": "Ground rent bought off until",
+      "type": "date",
+      "group": "Ownership",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "leasehold_bought_off_until",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "leasehold_bought_off_until",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "leasehold_ends_on",
+      "label": "Leasehold right end date",
+      "type": "date",
+      "group": "Ownership",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "leasehold_ends_on",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "leasehold_ends_on",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "leasehold_terms",
+      "label": "Leasehold review/transfer conditions",
+      "type": "text",
+      "group": "Ownership",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "leasehold_terms",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "leasehold_terms",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "association_active",
+      "label": "Active VvE / VME / co-ownership association",
+      "type": "boolean",
+      "group": "Association",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "association_active",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "association_active",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "association_reserve",
+      "label": "Association reserve balance",
+      "type": "decimal",
+      "group": "Association",
+      "unit": "listing currency",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "association_reserve",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "association_reserve",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "association_plan_date",
+      "label": "Long-term maintenance plan date",
+      "type": "date",
+      "group": "Association",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "association_plan_date",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "association_plan_date",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "association_extra_contribution",
+      "label": "Approved extraordinary contribution",
+      "type": "decimal",
+      "group": "Association",
+      "unit": "listing currency",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "association_extra_contribution",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "association_extra_contribution",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "association_restrictions",
+      "label": "Co-ownership use/letting restrictions",
+      "type": "text",
+      "repeat": true,
+      "group": "Association",
+      "privacy": "public",
+      "scope": "listing",
+      "example": [
+        "example"
+      ],
+      "wire": [
+        "vastgoed",
+        "association_restrictions",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "association_restrictions",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "loading_door_width",
+      "label": "loading door width",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m",
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "loading_door_width",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "loading_door_width",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "loading_door_height",
+      "label": "loading door height",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m",
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "loading_door_height",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "loading_door_height",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "shop_ceiling_height",
+      "label": "shop ceiling height",
+      "type": "decimal",
+      "group": "Business",
+      "unit": "m",
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "shop_ceiling_height",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "shop_ceiling_height",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "fire_safety",
+      "label": "Fire-safety provisions / inspection",
+      "type": "text",
+      "group": "Business",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "fire_safety",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "fire_safety",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "sprinklers",
+      "label": "Sprinkler installation",
+      "type": "boolean",
+      "group": "Business",
+      "categories": [
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "sprinklers",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "sprinklers",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "business_transfer_included",
+      "label": "Operating business included",
+      "type": "boolean",
+      "group": "Business",
+      "categories": [
+        "commercial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "business_transfer_included",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "business_transfer_included",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "agricultural_tenancy",
+      "label": "Agricultural tenancy / pacht rights",
+      "type": "text",
+      "group": "Plot",
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "agricultural",
+          "equestrian-land",
+          "allotment"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "agricultural_tenancy",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "agricultural_tenancy",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "soil_type",
+      "label": "Plot soil type / ground conditions",
+      "type": "text",
+      "group": "Plot",
+      "categories": [
+        "land"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "soil_type",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "soil_type",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "plot_boundary_source",
+      "label": "Boundary and area source",
+      "type": "text",
+      "group": "Plot",
+      "categories": [
+        "land"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "plot_boundary_source",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "plot_boundary_source",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "parking_width",
+      "label": "Parking-space width",
+      "type": "decimal",
+      "group": "Parking",
+      "unit": "m",
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "garage-box",
+          "indoor-space",
+          "outdoor-space",
+          "parking-building"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "parking_width",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "parking_width",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "parking_length",
+      "label": "Parking-space length",
+      "type": "decimal",
+      "group": "Parking",
+      "unit": "m",
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "garage-box",
+          "indoor-space",
+          "outdoor-space",
+          "parking-building"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "parking_length",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "parking_length",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "parking_clearance",
+      "label": "Vehicle height clearance",
+      "type": "decimal",
+      "group": "Parking",
+      "unit": "m",
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "garage-box",
+          "indoor-space",
+          "outdoor-space",
+          "parking-building"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "parking_clearance",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "parking_clearance",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "parking_access",
+      "label": "Vehicle access / opening conditions",
+      "type": "text",
+      "group": "Parking",
+      "categories": [
+        "land"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "garage-box",
+          "indoor-space",
+          "outdoor-space",
+          "parking-building"
+        ]
+      },
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "parking_access",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "parking_access",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "ev_charging",
+      "label": "EV charging available",
+      "type": "boolean",
+      "group": "Parking",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "false",
+      "wire": [
+        "vastgoed",
+        "ev_charging",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "ev_charging",
+        "<string value>"
+      ],
+      "inputControl": "tri-state",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "temperature_min",
+      "label": "Minimum operating temperature",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "degC",
+      "minimum": "-273.15",
+      "categories": [
+        "industrial"
+      ],
+      "scope": "building",
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "cold-storage"
+        ]
+      },
+      "privacy": "public",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "temperature_min",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "temperature_min",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "temperature_max",
+      "label": "Maximum operating temperature",
+      "type": "decimal",
+      "group": "Industrial",
+      "unit": "degC",
+      "minimum": "-273.15",
+      "categories": [
+        "industrial"
+      ],
+      "scope": "building",
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "cold-storage"
+        ]
+      },
+      "privacy": "public",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "temperature_max",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "temperature_max",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "sanitary_facilities",
+      "label": "Private/shared sanitary facilities",
+      "type": "text",
+      "group": "Building",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "sanitary_facilities",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "sanitary_facilities",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "kitchen_facilities",
+      "label": "Private/shared kitchen facilities",
+      "type": "text",
+      "group": "Building",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "kitchen_facilities",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "kitchen_facilities",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "fitout",
+      "label": "Included fit-out and exclusions",
+      "type": "text",
+      "group": "Building",
+      "categories": [
+        "land",
+        "residential",
+        "commercial",
+        "industrial"
+      ],
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "fitout",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "fitout",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "hospitality_type",
+      "label": "Hospitality function",
+      "type": "select",
+      "group": "Business",
+      "options": [
+        "restaurant",
+        "cafe",
+        "hotel",
+        "other"
+      ],
+      "categories": [
+        "commercial"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "hospitality",
+          "restaurant",
+          "cafe",
+          "hotel"
+        ]
+      },
+      "privacy": "public",
+      "scope": "building",
+      "example": "restaurant",
+      "wire": [
+        "vastgoed",
+        "hospitality_type",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "hospitality_type",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "seating_capacity",
+      "label": "Illustrative seat count (not licensed capacity)",
+      "type": "integer",
+      "group": "Business",
+      "categories": [
+        "commercial"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "hospitality",
+          "restaurant",
+          "cafe",
+          "hotel"
+        ]
+      },
+      "privacy": "public",
+      "scope": "building",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "seating_capacity",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "seating_capacity",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "extraction",
+      "label": "Kitchen extraction installation",
+      "type": "text",
+      "group": "Business",
+      "categories": [
+        "commercial"
+      ],
+      "appliesWhen": {
+        "field": "subtype",
+        "op": "in",
+        "value": [
+          "hospitality",
+          "restaurant",
+          "cafe",
+          "hotel"
+        ]
+      },
+      "privacy": "public",
+      "scope": "building",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "extraction",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "extraction",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "completion_expected_on",
+      "label": "Expected completion (not a guarantee)",
+      "type": "date",
+      "group": "Development",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "2026-12-01",
+      "wire": [
+        "vastgoed",
+        "completion_expected_on",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "completion_expected_on",
+        "<string value>"
+      ],
+      "inputControl": "date",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "project_units_total",
+      "label": "Total project units",
+      "type": "integer",
+      "group": "Development",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "project_units_total",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "project_units_total",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "project_units_available",
+      "label": "Available project units",
+      "type": "integer",
+      "group": "Development",
+      "privacy": "public",
+      "scope": "listing",
+      "minimum": "0",
+      "example": "1",
+      "wire": [
+        "vastgoed",
+        "project_units_available",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "project_units_available",
+        "<string value>"
+      ],
+      "inputControl": "decimal-text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "project_reference",
+      "label": "Public project reference",
+      "type": "text",
+      "group": "Development",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "project_reference",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "project_reference",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "publisher_role",
+      "label": "Publisher role",
+      "type": "select",
+      "group": "Contact",
+      "options": [
+        "owner",
+        "agent",
+        "notary",
+        "developer",
+        "other"
+      ],
+      "privacy": "public",
+      "scope": "listing",
+      "example": "owner",
+      "wire": [
+        "vastgoed",
+        "publisher_role",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "publisher_role",
+        "<string value>"
+      ],
+      "inputControl": "select",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "publisher_organisation",
+      "label": "Publisher's public organisation name",
+      "type": "text",
+      "group": "Contact",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "publisher_organisation",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "publisher_organisation",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "professional_registration",
+      "label": "Public professional registration",
+      "type": "text",
+      "group": "Contact",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "professional_registration",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "professional_registration",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    },
+    {
+      "key": "mandate_statement",
+      "label": "Public authority-to-market statement",
+      "type": "text",
+      "group": "Contact",
+      "requirement": "Do not publish private mandates or infer authority from a Nostr signature",
+      "privacy": "public",
+      "scope": "listing",
+      "example": "example",
+      "wire": [
+        "vastgoed",
+        "mandate_statement",
+        "<string value>"
+      ],
+      "componentWire": [
+        "vastgoed-component",
+        "<stable component id>",
+        "mandate_statement",
+        "<string value>"
+      ],
+      "inputControl": "text",
+      "ruleIds": [],
+      "requiredByProfile": false
+    }
+  ]
+}
