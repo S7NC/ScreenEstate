@@ -187,11 +187,10 @@ mod tests {
     use super::*;
     #[test]
     fn current_user_acl_is_preserved_when_replacing_an_existing_export() {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let directory = tempfile::tempdir().unwrap();
         let target = directory.path().join("key.txt");
         std::fs::write(&target, b"previous copy").unwrap();
-        let mut previous = File::open(&target).unwrap();
         let mut file = private_tempfile(directory.path()).unwrap();
         let mut owner = null_mut();
         let mut descriptor = null_mut();
@@ -216,9 +215,8 @@ mod tests {
         file.as_file().sync_all().unwrap();
         let file = file.persist(&target).unwrap();
         verify_private(&file, owner).unwrap();
+        verify_private(&File::open(&target).unwrap(), owner).unwrap();
         assert_eq!(std::fs::read(target).unwrap(), b"replacement copy");
-        let mut old = String::new();
-        previous.read_to_string(&mut old).unwrap();
-        assert_eq!(old, "previous copy");
+        assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     }
 }

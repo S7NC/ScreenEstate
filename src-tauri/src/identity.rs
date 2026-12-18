@@ -204,6 +204,29 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
+    #[cfg(windows)]
+    #[test]
+    fn open_windows_destination_preserves_previous_data_until_closed() {
+        use std::io::Read;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key.txt");
+        std::fs::write(&path, b"previous private backup").unwrap();
+        let mut previous = std::fs::File::open(&path).unwrap();
+        let keys = Keys::generate();
+        // Windows MoveFileExW cannot replace an open destination, even with delete sharing.
+        assert!(export(&keys, &path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous private backup");
+        let mut old = String::new();
+        previous.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "previous private backup");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(previous);
+        export(&keys, &path).unwrap();
+        assert!(std::fs::read_to_string(path)
+            .unwrap()
+            .contains(&keys.secret_key().to_bech32().unwrap()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
     #[test]
     fn failed_atomic_replace_preserves_previous_data_and_removes_temporary_export() {
         let dir = tempfile::tempdir().unwrap();
