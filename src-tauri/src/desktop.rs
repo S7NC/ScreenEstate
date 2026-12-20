@@ -1,4 +1,7 @@
-use crate::{AppState, Approval, Listing, Profile, ScanPhase, ScanProgress, Settings, Store};
+use crate::{
+    AppState, Approval, Listing, PictureAttachment, Profile, ScanPhase, ScanProgress, Settings,
+    Store,
+};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, EventTarget, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
@@ -69,12 +72,107 @@ async fn export_key(app: tauri::AppHandle, backend: State<'_, Backend>) -> Resul
     .await
 }
 #[tauri::command]
+async fn select_profile_picture(
+    app: tauri::AppHandle,
+    backend: State<'_, Backend>,
+) -> Result<Option<PictureAttachment>, String> {
+    let store = Arc::clone(&backend.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::select_profile_picture_shared(&store, || {
+            let (send, receive) = std::sync::mpsc::channel();
+            app.dialog()
+                .file()
+                .set_title("Choose a public profile picture")
+                .add_filter("Images (PNG, JPEG, WebP)", &["png", "jpg", "jpeg", "webp"])
+                .pick_file(move |path| {
+                    let _ = send.send(path);
+                });
+            receive
+                .recv()
+                .map_err(|_| crate::fail("Image dialog closed unexpectedly"))?
+                .map(|path| {
+                    path.into_path()
+                        .map_err(|_| crate::fail("Choose a local image file"))
+                })
+                .transpose()
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Image selection task could not finish".to_owned())?
+}
+#[tauri::command]
 async fn save_profile(
     profile: Profile,
     accept_terms: bool,
+    picture_attachment: Option<String>,
     backend: State<'_, Backend>,
 ) -> Result<AppState, String> {
-    work(backend, move |s| s.save_profile(profile, accept_terms)).await
+    work(backend, move |s| {
+        s.save_profile_with_picture(profile, accept_terms, picture_attachment)
+    })
+    .await
+}
+#[tauri::command]
+async fn prepare_nip05(
+    identifier: String,
+    backend: State<'_, Backend>,
+) -> Result<crate::Nip05Document, String> {
+    work(backend, move |s| s.prepare_nip05(&identifier)).await
+}
+#[tauri::command]
+async fn export_nip05(
+    identifier: String,
+    app: tauri::AppHandle,
+    backend: State<'_, Backend>,
+) -> Result<bool, String> {
+    let store = Arc::clone(&backend.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::export_nip05_shared(&store, &identifier, || {
+            let (send, receive) = std::sync::mpsc::channel();
+            app.dialog()
+                .file()
+                .set_title("Export public NIP-05 document")
+                .add_filter("Public NIP-05 JSON", &["json"])
+                .set_file_name("nostr.json")
+                .save_file(move |path| {
+                    let _ = send.send(path);
+                });
+            receive
+                .recv()
+                .map_err(|_| crate::fail("Save dialog closed unexpectedly"))?
+                .map(|path| {
+                    path.into_path().map_err(|_| {
+                        crate::fail("Choose a local file for the public NIP-05 export")
+                    })
+                })
+                .transpose()
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Client task could not finish".to_owned())?
+}
+#[tauri::command]
+async fn check_nip05(identifier: String, backend: State<'_, Backend>) -> Result<AppState, String> {
+    let store = Arc::clone(&backend.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::check_nip05_shared(&store, &identifier, crate::nip05::fetch)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Client task could not finish".to_owned())?
+}
+#[tauri::command]
+async fn skip_nip05(backend: State<'_, Backend>) -> Result<AppState, String> {
+    work(backend, Store::skip_nip05).await
+}
+#[tauri::command]
+async fn publish_nip05(
+    identifier: String,
+    backend: State<'_, Backend>,
+) -> Result<AppState, String> {
+    work(backend, move |s| s.publish_nip05(&identifier)).await
 }
 #[tauri::command]
 async fn save_settings(
@@ -143,6 +241,16 @@ async fn load_listings(backend: State<'_, Backend>) -> Result<AppState, String> 
     work(backend, Store::load_listings).await
 }
 #[tauri::command]
+async fn load_previews(ids: Vec<String>, backend: State<'_, Backend>) -> Result<AppState, String> {
+    let store = Arc::clone(&backend.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::load_previews_shared(&store, ids, crate::net::Network::for_url)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Client task could not finish".to_owned())?
+}
+#[tauri::command]
 async fn edit_listing(listing: Listing, backend: State<'_, Backend>) -> Result<AppState, String> {
     work(backend, move |s| s.edit_listing(listing)).await
 }
@@ -159,6 +267,13 @@ async fn publish_changes(
     backend: State<'_, Backend>,
 ) -> Result<AppState, String> {
     work(backend, move |s| s.publish_changes(approvals)).await
+}
+#[tauri::command]
+async fn cancel_profile_upload(
+    id: String,
+    backend: State<'_, Backend>,
+) -> Result<AppState, String> {
+    work(backend, move |s| s.cancel_profile_upload(id)).await
 }
 #[tauri::command]
 async fn retry_deliveries(
@@ -209,13 +324,21 @@ pub fn run() {
             login_identity,
             unlock_identity,
             export_key,
+            select_profile_picture,
             save_profile,
+            prepare_nip05,
+            export_nip05,
+            check_nip05,
+            skip_nip05,
+            publish_nip05,
             save_settings,
             scan_website,
             load_listings,
+            load_previews,
             edit_listing,
             discard_changes,
             publish_changes,
+            cancel_profile_upload,
             retry_deliveries,
             logout,
             open_external

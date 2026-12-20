@@ -5,6 +5,13 @@ import Icon from "./Icon.vue";
 import ProfileFields from "./ProfileFields.vue";
 import ListingEditor from "./ListingEditor.vue";
 import ScanActivity from "./ScanProgress.vue";
+import WorkflowSteps from "./WorkflowSteps.vue";
+import CoverPhoto from "./CoverPhoto.vue";
+import Nip05Setup from "./Nip05Setup.vue";
+import "./account-setup.css";
+import { journeyText, type JourneyKey } from "./journey-text";
+import { suggestLanguage } from "./language";
+import { verificationLabel, nip05Linked } from "./nip05-copy";
 import { translate, type Message } from "./i18n";
 import { priceLabel, reviewFields } from "./format";
 import { editorText, fieldLabel } from "./publication-fields";
@@ -16,12 +23,14 @@ import {
   type Profile,
   type ScanProgress,
   type Settings,
+  type PictureAttachment,
 } from "./types";
 
 const desktop = api.available();
 const state = ref<AppState | null>(null);
-const screen = ref<"splash" | "onboarding" | "connect" | "listings">("splash");
-const language = ref<Language>("en");
+const screen = ref<"splash" | "onboarding" | "connect" | "verification" | "listings">("splash");
+const language = ref<Language>(suggestLanguage());
+const languageEdited = ref(false);
 const step = ref(1);
 const loginMode = ref(false);
 const secret = ref("");
@@ -34,6 +43,7 @@ const profile = ref<Profile>({
   picture: null,
 });
 const settings = ref<Settings>(defaultSettings());
+const pictureAttachment = ref<PictureAttachment | null>(null);
 const consent = ref([false, false, false]);
 const sourceUrl = ref("");
 const sourceOwned = ref(false);
@@ -52,10 +62,21 @@ const query = ref("");
 const selected = ref<string[]>([]);
 const modal = ref<"scan" | "batch" | "settings" | "profile" | null>(null);
 const editing = ref<Listing | null>(null);
+const coverRequests = ref(new Map<string, string>());
+const coversLoading = ref<string[]>([]);
+const attemptedCovers = new Map<string, string>();
+const profileRejection = ref<string | null>(null);
 const reviewQueue = ref<string[]>([]);
 const approvals = ref<{ id: string; revision: string }[]>([]);
 const t = (key: Message, values: Record<string, string | number> = {}) =>
   translate(language.value, key, values);
+const j = (key: JourneyKey) => journeyText(key, language.value);
+const clock = ref(Date.now() / 1000);
+let clockTimer: ReturnType<typeof setInterval> | undefined;
+const verificationSkipped = computed(() => state.value?.nip05.setup === "skipped");
+const verificationStatus = computed(() => state.value
+  ? verificationLabel(state.value, language.value, clock.value)
+  : "");
 const changeMap = computed(
   () => new Map(state.value?.changes.map((c) => [c.listingId, c]) ?? []),
 );
@@ -112,17 +133,87 @@ const retryable = computed(
       ["failed", "pending-images"].includes(d.status),
     ) ?? [],
 );
+const pendingProfiles = computed(() =>
+  (state.value?.deliveries ?? []).filter(
+    (d) => d.kind === "profile" && ["failed", "pending-images"].includes(d.status),
+  ),
+);
+const profileProblems = computed(() => {
+  if (pendingProfiles.value.length) return pendingProfiles.value;
+  const latest = state.value?.deliveries.find((d) => d.kind === "profile");
+  return latest?.status === "rejected" &&
+    (!state.value?.onboarded || latest.id === profileRejection.value)
+    ? [latest]
+    : [];
+});
 const modalOpen = computed(
   () => !!modal.value || !!editing.value || scanRunning.value,
 );
-const blankImage = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="400"><rect width="640" height="400" fill="#edeee9"/><path d="m262 210 58-48 58 48v73H262Z" fill="none" stroke="#bdc3b9" stroke-width="3"/><path d="M309 283v-40h22v40" fill="none" stroke="#bdc3b9" stroke-width="3"/></svg>')}`;
-
 function apply(next: AppState) {
+  if (next.identity.publicKey !== state.value?.identity.publicKey) {
+    coverRequests.value = new Map();
+    attemptedCovers.clear();
+    profileRejection.value = null;
+    pictureAttachment.value = null;
+  } else {
+    // Evicted cached covers should get a fresh attempt, not a permanent placeholder.
+    for (const id of Object.keys(state.value?.previews ?? {})) {
+      if (!next.previews[id]) attemptedCovers.delete(id);
+    }
+  }
   state.value = next;
   selected.value = selected.value.filter((id) =>
     next.changes.some((c) => c.id === id),
   );
 }
+function requestCover(id: string) {
+  const source = state.value?.listings.find((l) => l.id === id)?.images[0];
+  if (!source || state.value?.previews[id] || attemptedCovers.get(id) === source)
+    return;
+  coverRequests.value = new Map(coverRequests.value).set(id, source);
+}
+function retryCover(id: string) {
+  attemptedCovers.delete(id);
+  requestCover(id);
+}
+async function loadCovers() {
+  if (disposed || !desktop || busy.value || coversLoading.value.length) return;
+  const requests = [...coverRequests.value]
+    .filter(([id, source]) =>
+      state.value?.listings.some((l) => l.id === id && l.images[0] === source) &&
+      !state.value.previews[id],
+    )
+    .slice(0, 24);
+  if (!requests.length) return;
+  const identity = state.value!.identity.publicKey;
+  const remaining = new Map(coverRequests.value);
+  for (const [id, source] of requests) {
+    remaining.delete(id);
+    attemptedCovers.set(id, source);
+  }
+  coversLoading.value = requests.map(([id]) => id);
+  coverRequests.value = remaining;
+  try {
+    const next = await api.loadPreviews(coversLoading.value);
+    if (disposed || !state.value || state.value.identity.publicKey !== identity)
+      return;
+    // A cover response must never replace newer drafts, selections or account state.
+    for (const [id, source] of requests) {
+      if (
+        next.previews[id] && state.value.listings.some(
+          (l) => l.id === id && l.images[0] === source,
+        )
+      ) state.value.previews[id] = next.previews[id];
+    }
+  } catch {
+    /* A missing cover is nonfatal; its source link stays available. */
+  } finally {
+    coversLoading.value = [];
+  }
+}
+watch([busy, coverRequests, coversLoading], () => void loadCovers(), {
+  flush: "post",
+});
 async function action(
   label: string,
   operation: () => Promise<AppState>,
@@ -156,7 +247,9 @@ async function start() {
   ) {
     settings.value = { ...state.value!.settings };
     screen.value = state.value?.onboarded ? "listings" : "onboarding";
-    step.value = state.value?.identity.publicKey ? 2 : 1;
+    step.value = state.value?.identity.publicKey
+      ? state.value.termsAccepted && pendingProfiles.value.length ? 3 : 2
+      : 1;
   }
 }
 async function create() {
@@ -175,7 +268,7 @@ async function login() {
     if (state.value?.profile) profile.value = { ...state.value.profile };
     if (state.value?.onboarded && state.value.termsAccepted)
       screen.value = "listings";
-    else step.value = 2;
+    else step.value = state.value?.termsAccepted && pendingProfiles.value.length ? 3 : 2;
   }
 }
 async function exportKey() {
@@ -196,19 +289,48 @@ async function exportKey() {
 }
 async function finish() {
   if (!consent.value.every(Boolean)) return;
+  const previous = new Set(state.value?.deliveries.map((d) => d.id));
   const success = await action(t("signing"), () =>
-    api.saveProfile({ ...profile.value }, true),
+    api.saveProfile({ ...profile.value }, true, pictureAttachment.value?.id ?? null),
   );
-  if (success && state.value?.onboarded) {
+  reconcilePicture(previous);
+  if (success && state.value?.onboarded && !pendingProfiles.value.length) {
+    pictureAttachment.value = null;
     sourceUrl.value = profile.value.website;
     screen.value = "connect";
   }
 }
 async function retry(ids: string[]) {
+  const previousPicture = state.value?.profile?.picture ?? null;
   const success = await action(t("working"), () => api.retry(ids));
-  if (success && screen.value === "onboarding" && state.value?.onboarded) {
+  if (!success) return;
+  if (profile.value.picture === previousPicture && state.value?.profile) {
+    profile.value = { ...profile.value, picture: state.value.profile.picture };
+  }
+  const rejection = state.value?.deliveries.find(
+    (d) => ids.includes(d.id) && d.kind === "profile" && d.status === "rejected",
+  );
+  profileRejection.value = rejection?.id ?? null;
+  if (screen.value === "onboarding" && state.value?.onboarded && !pendingProfiles.value.length) {
+    pictureAttachment.value = null;
     screen.value = "connect";
     sourceUrl.value = state.value.profile?.website ?? "";
+  } else if (modal.value === "profile" && !profileProblems.value.length) {
+    notice.value = t("profileRetried");
+  }
+}
+function reconcilePicture(previous: Set<string>) {
+  const queued = state.value?.deliveries.find((d) => d.kind === "profile" && !previous.has(d.id));
+  if (!queued) return;
+  pictureAttachment.value = null;
+  if (["accepted", "pending-images"].includes(queued.status) && state.value?.profile) {
+    profile.value = { ...profile.value, picture: state.value.profile.picture };
+  }
+}
+async function stopProfileUpload(id: string) {
+  if (await action(t("working"), () => api.cancelProfileUpload(id))) {
+    if (screen.value === "onboarding" && state.value?.onboarded)
+      screen.value = "connect";
   }
 }
 async function scan() {
@@ -246,7 +368,7 @@ async function scan() {
     if (disposed) return;
     modal.value = null;
     if (success) {
-      screen.value = "listings";
+      screen.value = state.value?.nip05.setup === "not-started" ? "verification" : "listings";
       filter.value = "review";
     }
   } finally {
@@ -267,6 +389,45 @@ function openScan() {
   sourceUrl.value ||= state.value?.profile?.website ?? "";
   sourceOwned.value = false;
   modal.value = "scan";
+}
+async function loadExisting() {
+  if (await action(t("loading"), api.load))
+    screen.value = state.value?.nip05.setup === "not-started" ? "verification" : "listings";
+}
+function openVerification() {
+  if (busy.value) return;
+  modal.value = null;
+  screen.value = "verification";
+}
+async function skipVerification() {
+  if (await action(t("working"), api.skipNip05)) screen.value = "listings";
+}
+async function continueReview() {
+  if (state.value && nip05Linked(state.value, state.value.profile?.nip05 ?? "")) screen.value = "listings";
+  else await skipVerification();
+}
+async function checkDomain(identifier: string) {
+  await action(t("loading"), () => api.checkNip05(identifier));
+  clock.value = Date.now() / 1000;
+}
+async function publishDomain(identifier: string) {
+  await action(t("signing"), () => api.publishNip05(identifier));
+}
+async function exportDomain(identifier: string) {
+  if (busy.value) return;
+  busy.value = t("working");
+  error.value = "";
+  notice.value = "";
+  try {
+    if (await api.exportNip05(identifier)) notice.value = "nostr.json";
+  } catch (cause) {
+    error.value = String(cause);
+  } finally {
+    busy.value = "";
+  }
+}
+function selectingPicture(selecting: boolean) {
+  busy.value = selecting ? t("working") : "";
 }
 function toggle(id: string) {
   if (busy.value || !state.value?.changes.some((c) => c.id === id)) return;
@@ -359,15 +520,25 @@ async function saveSettings() {
 }
 function editProfile() {
   if (state.value?.profile) profile.value = { ...state.value.profile };
+  profileRejection.value = null;
+  pictureAttachment.value = null;
   modal.value = "profile";
 }
 async function saveProfile() {
-  if (
-    await action(t("signing"), () =>
-      api.saveProfile({ ...profile.value }, false),
-    )
-  )
+  const previous = new Set(state.value?.deliveries.map((d) => d.id));
+  const success = await action(t("signing"), () =>
+      api.saveProfile({ ...profile.value }, false, pictureAttachment.value?.id ?? null),
+    );
+  reconcilePicture(previous);
+  if (success) {
+    const rejection = state.value?.deliveries.find(
+      (d) => d.kind === "profile" && d.status === "rejected" && !previous.has(d.id),
+    );
+    profileRejection.value = rejection?.id ?? null;
+    if (pendingProfiles.value.length || rejection) return;
+    pictureAttachment.value = null;
     modal.value = null;
+  }
 }
 async function openExternal(url: string) {
   try {
@@ -413,6 +584,7 @@ function statusLabel(status: string) {
         failed: "failed",
         rejected: "rejected",
         "pending-images": "pendingImages",
+        "cancelled-images": "cancelledImages",
       } as Record<string, Message>
     )[status] ?? "failed",
   );
@@ -466,24 +638,35 @@ function keyboard(event: KeyboardEvent) {
 }
 watch(language, (value) => {
   document.documentElement.lang = value;
+}, { immediate: true });
+watch([screen, step], async () => {
+  await nextTick();
+  if (modalOpen.value) return;
+  const heading = document.querySelector<HTMLElement>("main h1, main h2");
+  heading?.setAttribute("tabindex", "-1");
+  heading?.focus({ preventScroll: true });
 });
 onMounted(async () => {
   document.addEventListener("keydown", keyboard);
+  clockTimer = setInterval(() => { clock.value = Date.now() / 1000; }, 30000);
   if (!desktop) return;
   await action(t("working"), api.state);
   if (!state.value) return;
-  language.value = state.value.settings.language;
+  if (!languageEdited.value) {
+    language.value = state.value.languageChosen ? state.value.settings.language : suggestLanguage();
+  }
   settings.value = { ...state.value.settings };
   if (state.value.profile) profile.value = { ...state.value.profile };
   sourceUrl.value = state.value.profile?.website ?? "";
   if (state.value.onboarded) screen.value = "listings";
   else if (state.value.identity.publicKey) {
     screen.value = "onboarding";
-    step.value = 2;
+    step.value = state.value.termsAccepted && pendingProfiles.value.length ? 3 : 2;
   }
 });
 onUnmounted(() => {
   disposed = true;
+  clearInterval(clockTimer);
   activeScanId.value = null;
   void clearScanEvents();
   document.removeEventListener("keydown", keyboard);
@@ -496,6 +679,7 @@ onUnmounted(() => {
     <header class="topbar" :inert="modalOpen">
       <button
         class="wordmark"
+        :disabled="!!busy"
         :aria-label="'Screen Estate'"
         @click="screen = state?.onboarded ? 'listings' : 'splash'"
       >
@@ -508,7 +692,9 @@ onUnmounted(() => {
           class="business-label"
           >{{ state.profile.businessName }}</span
         ><select
+          v-if="screen !== 'splash'"
           v-model="language"
+          @change="languageEdited = true"
           :aria-label="t('language')"
           class="language-picker"
         >
@@ -554,21 +740,39 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <section v-if="screen === 'splash'" class="splash">
-        <div class="splash-copy">
-          <div class="eyebrow">SCREEN ESTATE / NOSTR PROPERTY CLIENT</div>
-          <h1>{{ t("splashTitle") }}</h1>
-          <p class="lead">{{ t("splashBody") }}</p>
-          <button
+      <div v-if="screen !== 'splash'" class="journey-page journey-progress">
+        <WorkflowSteps
+          :language="language"
+          :setup="screen === 'onboarding'"
+          :current="screen === 'onboarding' ? step : screen === 'connect' ? 1 : screen === 'verification' ? 2 : 3"
+          :verification-skipped="verificationSkipped"
+        />
+      </div>
+
+      <section v-if="screen === 'splash'" class="welcome-screen">
+        <div class="welcome-copy">
+          <div class="eyebrow">SCREEN ESTATE</div>
+          <h1>{{ j("welcomeTitle") }}</h1>
+          <p class="lead">{{ j("welcomeBody") }}</p>
+          <label class="welcome-language">
+            {{ j("chooseLanguage") }}
+            <select v-model="language" :disabled="!!busy" :aria-label="t('language')" @change="languageEdited = true">
+              <option value="en">English</option>
+              <option value="nl">Nederlands</option>
+              <option value="fr">Français</option>
+              <option value="de">Deutsch</option>
+            </select>
+          </label>
+          <div class="welcome-actions"><button
             class="button primary large"
             :disabled="!desktop || !!busy"
             @click="start"
           >
-            {{ t("getStarted") }}<Icon name="arrow" :size="18" />
+            {{ t("continue") }}<Icon name="arrow" :size="18" />
           </button>
           <div class="privacy-line">
             <Icon name="lock" :size="14" />{{ t("privateByDesign") }}
-          </div>
+          </div></div>
         </div>
         <div class="splash-art" aria-hidden="true">
           <div class="art-label">ONE SOURCE. YOUR SIGNATURE.</div>
@@ -602,32 +806,16 @@ onUnmounted(() => {
             <span>30402</span><span>SIGNED BY YOU</span>
           </div>
         </div>
-        <div class="splash-steps">
-          <span><b>01</b>{{ t("connect") }}</span
-          ><i></i><span><b>02</b>{{ t("review") }}</span
-          ><i></i><span><b>03</b>{{ t("publish") }}</span>
-        </div>
       </section>
 
       <section v-else-if="screen === 'onboarding'" class="onboarding">
-        <aside class="onboarding-rail">
-          <div class="eyebrow">{{ t("step", { n: step }) }}</div>
-          <ol>
-            <li
-              v-for="(label, i) in ['identity', 'brokerage', 'finish'] as const"
-              :key="label"
-              :class="{ active: step === i + 1, done: step > i + 1 }"
-            >
-              <span>{{ i + 1 }}</span
-              >{{ t(label) }}
-            </li>
-          </ol>
+        <div class="setup-utilities">
           <p><Icon name="lock" :size="14" />{{ t("privateByDesign") }}</p>
           <button class="text-button" :disabled="!!busy" @click="openSettings">
             {{ t("settings") }}
           </button>
-        </aside>
-        <div class="wizard-card">
+        </div>
+        <div class="wizard-card account-card">
           <div
             v-if="state?.identity.locked && state.identity.publicKey"
             class="unlock-line"
@@ -641,18 +829,21 @@ onUnmounted(() => {
               {{ t("unlock") }}
             </button>
           </div>
-          <template v-if="step === 1"
-            ><div class="eyebrow">01 / NOSTR IDENTITY</div>
-            <h2>{{ t("identityTitle") }}</h2>
-            <p class="section-description">{{ t("identityBody") }}</p>
-            <div class="segmented">
+          <template v-if="step === 1">
+            <header class="account-heading">
+              <span class="account-heading-icon"><Icon name="lock" :size="22" /></span>
+              <div><h2>{{ t("identityTitle") }}</h2><p>{{ t("identityBody") }}</p></div>
+            </header>
+            <div class="account-body">
+            <div class="segmented" role="group" :aria-label="t('identity')">
               <button
                 :class="{ active: !loginMode }"
+                :aria-pressed="!loginMode"
                 @click="loginMode = false"
               >
-                {{ t("newIdentity") }}</button
-              ><button :class="{ active: loginMode }" @click="loginMode = true">
-                {{ t("login") }}
+                {{ t("accountNew") }}</button
+              ><button :class="{ active: loginMode }" :aria-pressed="loginMode" @click="loginMode = true">
+                {{ t("accountExisting") }}
               </button>
             </div>
             <form v-if="loginMode" @submit.prevent="login">
@@ -687,22 +878,30 @@ onUnmounted(() => {
               </button>
             </form>
             <div v-else class="new-key-panel">
-              <Icon name="lock" :size="34" />
-              <p>{{ t("privateByDesign") }}</p>
+              <div class="identity-choice-copy">
+                <h3>{{ t("identityChoiceTitle") }}</h3>
+                <p>{{ t("identityChoiceHelp") }}</p>
+              </div>
               <button
-                class="button primary full"
+                class="button primary"
                 :disabled="!desktop || !!busy"
                 @click="create"
               >
-                {{ t("newIdentity") }}<Icon name="arrow" :size="17" />
-              </button></div
-          ></template>
-          <template v-else-if="step === 2"
-            ><div class="eyebrow">02 / PUBLIC PROFILE</div>
-            <h2>{{ t("profileTitle") }}</h2>
-            <p class="section-description">{{ t("profileBody") }}</p>
-            <form @submit.prevent="step = 3">
-              <ProfileFields v-model="profile" :language="language" />
+                {{ t("createAccount") }}<Icon name="arrow" :size="17" />
+              </button>
+            </div>
+            </div>
+          </template>
+          <template v-else-if="step === 2">
+            <header class="account-heading">
+              <span class="account-heading-icon"><Icon name="grid" :size="22" /></span>
+              <div><h2>{{ t("profileTitle") }}</h2><p>{{ t("profileBody") }}</p></div>
+              <span class="account-info-label">{{ t("publicInformation") }}</span>
+            </header>
+            <form class="account-body" @submit.prevent="step = 3">
+              <ProfileFields v-model="profile" v-model:attachment="pictureAttachment"
+                :language="language" :disabled="!!busy" :upload-destination="state?.settings.blossomUrl"
+                @selecting="selectingPicture" />
               <div class="wizard-actions">
                 <button
                   type="button"
@@ -711,19 +910,23 @@ onUnmounted(() => {
                   @click="step = 1"
                 >
                   {{ t("back") }}</button
-                ><button class="button primary" :disabled="!!busy">
+                ><p class="account-action-help">{{ t("setupReviewNote") }}</p>
+                <button class="button primary" :disabled="!!busy">
                   {{ t("continue") }}<Icon name="arrow" :size="16" />
                 </button>
               </div></form
           ></template>
-          <template v-else
-            ><div class="eyebrow">03 / YOUR KEY & YOUR RIGHTS</div>
-            <h2>{{ t("keyTitle") }}</h2>
-            <p class="section-description">{{ t("keyBody") }}</p>
+          <template v-else>
+            <header class="account-heading">
+              <span class="account-heading-icon"><Icon name="check" :size="22" /></span>
+              <div><h2>{{ t("keyTitle") }}</h2><p>{{ t("keyBody") }}</p></div>
+            </header>
+            <div class="account-body">
             <div class="key-export">
               <Icon name="lock" :size="24" />
               <div>
-                <code>{{ state?.identity.npub?.slice(0, 27) }}…</code
+                <strong>{{ t("keyBackup") }}</strong>
+                <code>{{ state?.identity.npub }}</code
                 ><span>{{ t("keyNotPublic") }}</span>
               </div>
               <button
@@ -770,16 +973,23 @@ onUnmounted(() => {
                 })
               }}
             </p>
-            <div v-if="retryable.length" class="inline-warning">
-              <p v-for="delivery in retryable" :key="delivery.id">
+            <div v-if="profileProblems.length" class="inline-warning" role="status">
+              <p>{{ t(pendingProfiles.length ? "pendingProfileHelp" : "rejectedProfileHelp") }}</p>
+              <p v-for="delivery in profileProblems" :key="delivery.id">
                 {{ delivery.title }}: {{ delivery.error }}
+                <template v-if="delivery.status === 'pending-images'">
+                  <span>{{ t("stopImageHelp") }}</span>
+                  <button class="text-button" :disabled="!!busy || state?.identity.locked"
+                    @click="stopProfileUpload(delivery.id)">{{ t("stopImageUpload") }}</button>
+                </template>
               </p>
               <button
+                v-if="pendingProfiles.length"
                 class="button secondary"
                 :disabled="!!busy || state?.identity.locked"
-                @click="retry(retryable.map((d) => d.id))"
+                @click="retry(pendingProfiles.map((d) => d.id))"
               >
-                {{ t("retry") }}
+                {{ t("retryProfile") }}
               </button>
             </div>
             <div class="wizard-actions">
@@ -791,23 +1001,27 @@ onUnmounted(() => {
                   !state?.identity.keyExported ||
                   !consent.every(Boolean) ||
                   !!busy ||
+                  pendingProfiles.length > 0 ||
                   state?.identity.locked
                 "
                 @click="finish"
               >
                 {{ t("finishOnboarding") }}<Icon name="arrow" :size="16" />
-              </button></div
-          ></template>
+              </button></div>
+            </div>
+          </template>
         </div>
       </section>
 
       <section v-else-if="screen === 'connect'" class="connect-card">
-        <div class="eyebrow">YOUR WEBSITE / YOUR PORTFOLIO</div>
-        <h2>{{ t("connectTitle") }}</h2>
+        <div class="import-heading">
+          <h2>{{ t("connectTitle") }}</h2>
+          <span class="account-info-label"><Icon name="search" :size="14" />{{ t("previewOnly") }}</span>
+        </div>
         <p class="section-description">{{ t("connectBody") }}</p>
         <form @submit.prevent="scan">
           <label
-            >{{ t("website")
+            >{{ t("scanWebsite")
             }}<input
               v-model="sourceUrl"
               type="url"
@@ -827,16 +1041,22 @@ onUnmounted(() => {
         <button
           class="text-button skip-button"
           :disabled="!!busy"
-          @click="
-            screen = 'listings';
-            action(t('loading'), api.load);
-          "
+          @click="loadExisting"
         >
           {{ t("skip") }}
         </button>
       </section>
 
+      <section v-else-if="screen === 'verification' && state" class="verification-card">
+        <Nip05Setup :state="state" :language="language" :busy="!!busy" :website="sourceUrl"
+          @check="checkDomain" @publish="publishDomain" @export="exportDomain"
+          @skip="skipVerification" @close="continueReview" @retry="retry" @cancel="stopProfileUpload" />
+      </section>
+
       <section v-else class="portfolio">
+        <button class="verification-badge" :disabled="!!busy" @click="openVerification">
+          <Icon name="link" :size="14" />NIP-05: {{ verificationStatus }}
+        </button>
         <div class="portfolio-heading">
           <div>
             <div class="eyebrow">
@@ -955,10 +1175,13 @@ onUnmounted(() => {
               :aria-label="`${t('edit')}: ${listing.title}`"
               @click="openEditor(listing)"
             >
-              <img
-                :src="state?.previews[listing.id] || blankImage"
-                :alt="listing.title"
-                loading="lazy"
+              <CoverPhoto
+                :source="listing.images[0]"
+                :preview="state?.previews[listing.id]"
+                :title="listing.title"
+                :language="language"
+                :loading="coversLoading.includes(listing.id) || coverRequests.has(listing.id)"
+                @request="requestCover(listing.id)"
               /><span v-if="fact(listing, 'transaction')" class="transaction">{{
                 fact(listing, "transaction") === "sale"
                   ? t("sale")
@@ -987,6 +1210,18 @@ onUnmounted(() => {
                   {{ listing.title || t("missingValue") }}
                 </button>
               </h3>
+              <button
+                v-if="listing.images[0]"
+                class="cover-link"
+                @click="openExternal(listing.images[0])"
+              >{{ t("coverPhoto") }}: {{ listing.images[0] }}</button>
+              <button
+                v-if="listing.images[0] && !state?.previews[listing.id] && attemptedCovers.has(listing.id) && !coversLoading.includes(listing.id) && !coverRequests.has(listing.id)"
+                class="text-button"
+                :aria-label="`${t('retry')}: ${t('coverPhoto')}`"
+                :disabled="!!busy"
+                @click="retryCover(listing.id)"
+              >{{ t("retry") }}</button>
               <div class="listing-price">
                 {{ displayPrice(listing)
                 }}<small v-if="listing.price?.frequency">
@@ -1121,6 +1356,11 @@ onUnmounted(() => {
             >
               {{ t("retry") }}
             </button>
+            <button
+              v-if="delivery.kind === 'profile' && delivery.status === 'pending-images'"
+              class="text-button" :disabled="!!busy || state.identity.locked"
+              @click="stopProfileUpload(delivery.id)"
+            >{{ t("stopImageUpload") }}</button>
           </div>
           <p class="form-help">{{ t("relayAcceptance") }}</p>
         </section>
@@ -1138,12 +1378,20 @@ onUnmounted(() => {
           'editor-modal': editing,
           'batch-modal': modal === 'batch',
           'scan-modal': scanRunning,
+          'profile-modal': modal === 'profile',
+          'import-modal': modal === 'scan' || scanRunning,
         }"
         role="dialog"
         aria-modal="true"
         aria-labelledby="dialog-title"
         tabindex="-1"
       >
+        <WorkflowSteps
+          v-if="editing || modal === 'batch' || modal === 'scan' || scanRunning"
+          :language="language"
+          :current="editing ? 3 : modal === 'batch' ? 4 : 1"
+          :verification-skipped="verificationSkipped"
+        />
         <ScanActivity
           v-if="scanRunning"
           :progress="scanProgress"
@@ -1188,7 +1436,7 @@ onUnmounted(() => {
           />
           <template v-else-if="modal === 'scan'"
             ><div class="modal-heading">
-              <h2 id="dialog-title">{{ t("syncWebsite") }}</h2>
+              <h2 id="dialog-title">{{ t("scanTitle") }}</h2>
               <button
                 class="close-button"
                 :aria-label="t('close')"
@@ -1200,7 +1448,7 @@ onUnmounted(() => {
             <p class="section-description">{{ t("connectBody") }}</p>
             <form @submit.prevent="scan">
               <label
-                >{{ t("website")
+                >{{ t("scanWebsite")
                 }}<input
                   v-model="sourceUrl"
                   type="url"
@@ -1264,9 +1512,13 @@ onUnmounted(() => {
                 }}</span>
               </h3>
               <section v-if="change.kind === 'new'" class="new-listing-preview">
-                <img
-                  :src="state?.previews[change.listingId] || blankImage"
-                  :alt="change.draft.title"
+                <CoverPhoto
+                  :source="change.draft.images[0]"
+                  :preview="state?.previews[change.listingId]"
+                  :title="change.draft.title"
+                  :language="language"
+                  :loading="coversLoading.includes(change.listingId) || coverRequests.has(change.listingId)"
+                  @request="requestCover(change.listingId)"
                 />
                 <div>
                   <span class="eyebrow">{{ t("firstPublication") }}</span
@@ -1296,23 +1548,11 @@ onUnmounted(() => {
                     <dd>{{ change.draft.language || t("missingValue") }}</dd>
                   </div>
                 </dl>
-                <details
+                <button
                   v-if="change.draft.images.length"
-                  class="preview-images"
-                >
-                  <summary>
-                    {{ change.draft.images.length }}
-                    {{ editorText("photos", language) }}
-                  </summary>
-                  <ol>
-                    <li
-                      v-for="(url, index) in change.draft.images"
-                      :key="index"
-                    >
-                      <code>{{ url }}</code>
-                    </li>
-                  </ol>
-                </details>
+                  class="cover-link"
+                  @click="openExternal(change.draft.images[0]!)"
+                >{{ t("coverPhoto") }}: {{ change.draft.images[0] }}</button>
               </section>
               <div
                 v-for="field in change.kind === 'new'
@@ -1446,7 +1686,7 @@ onUnmounted(() => {
           >
           <template v-else-if="modal === 'profile'"
             ><div class="modal-heading">
-              <h2 id="dialog-title">{{ t("profile") }}</h2>
+              <h2 id="dialog-title">{{ t("profileTitle") }}</h2>
               <button
                 class="close-button"
                 :aria-label="t('close')"
@@ -1456,8 +1696,32 @@ onUnmounted(() => {
               </button>
             </div>
             <p class="section-description">{{ t("profileBody") }}</p>
+            <p v-if="error" class="inline-warning" role="alert">{{ error }}</p>
+            <p v-if="notice" class="notice" role="status">{{ notice }}</p>
+            <div v-if="profileProblems.length" class="inline-warning" role="status">
+              <p>{{ t(pendingProfiles.length ? "pendingProfileHelp" : "rejectedProfileHelp") }}</p>
+              <p v-for="delivery in profileProblems" :key="delivery.id">
+                {{ delivery.error }}
+                <template v-if="delivery.status === 'pending-images'">
+                  <span>{{ t("stopImageHelp") }}</span>
+                  <button class="text-button" :disabled="!!busy || state?.identity.locked"
+                    @click="stopProfileUpload(delivery.id)">{{ t("stopImageUpload") }}</button>
+                </template>
+              </p>
+              <button
+                v-if="pendingProfiles.length"
+                class="button secondary"
+                :disabled="!!busy || state?.identity.locked"
+                @click="retry(pendingProfiles.map((d) => d.id))"
+              >{{ t("retryProfile") }}</button>
+            </div>
             <form @submit.prevent="saveProfile">
-              <ProfileFields v-model="profile" :language="language" />
+              <ProfileFields v-model="profile" v-model:attachment="pictureAttachment"
+                :language="language" :disabled="!!busy" :upload-destination="state?.settings.blossomUrl"
+                @selecting="selectingPicture" />
+              <button type="button" class="verification-badge" :disabled="!!busy" @click="openVerification">
+                NIP-05: {{ verificationStatus }}
+              </button>
               <p class="form-help">
                 {{
                   t("publicProfileNote", {
@@ -1474,7 +1738,7 @@ onUnmounted(() => {
                   {{ t("cancel") }}</button
                 ><button
                   class="button primary"
-                  :disabled="!!busy || state?.identity.locked"
+                  :disabled="!!busy || state?.identity.locked || pendingProfiles.length > 0"
                 >
                   {{ t("saveProfile") }}
                 </button>

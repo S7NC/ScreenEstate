@@ -21,6 +21,8 @@ struct Account {
     terms: Option<Consent>,
     profile: Option<Profile>,
     onboarded: bool,
+    #[serde(default)]
+    nip05: crate::nip05::Saved,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Consent {
@@ -91,16 +93,43 @@ struct Pending {
     error: Option<String>,
 }
 
+struct Nip05Request {
+    public: String,
+    identifier: String,
+    url: url::Url,
+    claim: Option<String>,
+    session: u64,
+    revision: u64,
+    started_at: u64,
+}
+
+struct PreviewRequest {
+    public: String,
+    covers: Vec<(String, String, Option<String>)>,
+}
+impl PreviewRequest {
+    fn download<F: crate::net::Fetch>(
+        mut self,
+        mut network: impl FnMut(&url::Url) -> Result<F>,
+    ) -> Self {
+        // Only native fetch/decode happens here; this request has no cache or Store handle.
+        for (_, source, preview) in &mut self.covers {
+            *preview = crate::media::fetch_preview(source, &mut network).ok();
+        }
+        self
+    }
+}
+
 pub struct Store {
     db: Connection,
     cache: Cache,
     active: Option<String>,
     keys: Option<Keys>,
+    nip05_session: u64,
     settings: Settings,
     vault: Box<dyn Vault>,
     relay: Box<dyn Relay>,
     uploader: Box<dyn Uploader>,
-    previews: BTreeMap<String, String>,
 }
 impl Store {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self> {
@@ -130,6 +159,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS mappings(pubkey TEXT NOT NULL, source_id TEXT NOT NULL, listing_id TEXT NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(pubkey,source_id));
             CREATE TABLE IF NOT EXISTS scans(pubkey TEXT PRIMARY KEY, report TEXT NOT NULL, inventory TEXT NOT NULL, complete_inventory TEXT);
             CREATE TABLE IF NOT EXISTS outbox(pubkey TEXT NOT NULL, id TEXT PRIMARY KEY, listing_id TEXT, raw TEXT NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS profile_pictures(pubkey TEXT PRIMARY KEY, id TEXT NOT NULL, blossom TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TRIGGER IF NOT EXISTS immutable_outbox BEFORE UPDATE OF raw ON outbox BEGIN SELECT RAISE(ABORT,'Signed outbox events are immutable'); END;")?;
         let active = db
             .query_row("SELECT value FROM config WHERE key='active'", [], |r| {
@@ -149,11 +179,11 @@ impl Store {
             cache,
             active,
             keys: None,
+            nip05_session: 0,
             settings,
             vault,
             relay,
             uploader,
-            previews: BTreeMap::new(),
         })
     }
     fn public(&self) -> Result<String> {
@@ -287,7 +317,22 @@ impl Store {
                 key_exported: account.as_ref().is_some_and(|a| a.exported),
             },
             profile: account.as_ref().and_then(|a| a.profile.clone()),
+            nip05: account
+                .as_ref()
+                .map(|a| {
+                    a.nip05.state(
+                        self.active.as_deref().unwrap_or_default(),
+                        a.profile.as_ref().and_then(|p| p.nip05.as_deref()),
+                        crate::now(),
+                    )
+                })
+                .unwrap_or_default(),
             settings: self.settings.clone(),
+            language_chosen: self.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM config WHERE key='settings')",
+                [],
+                |r| r.get(0),
+            )?,
             terms_accepted: account
                 .as_ref()
                 .and_then(|a| a.terms.as_ref())
@@ -299,7 +344,7 @@ impl Store {
             scan: None,
             changes: vec![],
             deliveries: vec![],
-            previews: self.previews.clone(),
+            previews: BTreeMap::new(),
         };
         if self.active.is_none() {
             return Ok(state);
@@ -328,9 +373,22 @@ impl Store {
             state.changes.push(draft.change);
         }
         state.listings = listings.into_values().collect();
-        let mut stmt = self
-            .db
-            .prepare("SELECT id,value FROM outbox WHERE pubkey=?1 ORDER BY rowid DESC LIMIT 200")?;
+        // State reads only hydrate local covers, keyed by each listing's current first URL.
+        for listing in &state.listings {
+            if let Some(preview) = listing
+                .images
+                .first()
+                .and_then(|source| self.cache.cached_preview(source))
+            {
+                state.previews.insert(listing.id.clone(), preview);
+            }
+        }
+        let mut stmt = self.db.prepare(
+            "SELECT id,value FROM outbox WHERE pubkey=?1 AND (
+                json_extract(value,'$.status') NOT IN ('accepted','rejected','cancelled-images') OR
+                rowid IN (SELECT rowid FROM outbox WHERE pubkey=?1 ORDER BY rowid DESC LIMIT 200)
+            ) ORDER BY rowid DESC",
+        )?;
         let jobs = stmt
             .query_map([self.public()?], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -340,6 +398,12 @@ impl Store {
             let pending: Pending = serde_json::from_str(&value)?;
             state.deliveries.push(Delivery {
                 id: id.clone(),
+                kind: if pending.profile.is_some() {
+                    "profile"
+                } else {
+                    "listing"
+                }
+                .into(),
                 title: pending.title,
                 status: pending.status,
                 error: pending.error,
@@ -364,7 +428,7 @@ impl Store {
         tx.commit()?;
         self.keys = Some(keys);
         self.active = Some(public);
-        self.previews.clear();
+        self.nip05_session = self.nip05_session.wrapping_add(1);
         self.client_state()
     }
     pub fn create_identity(&mut self) -> Result<AppState> {
@@ -400,7 +464,7 @@ impl Store {
             .execute("DELETE FROM config WHERE key='active'", [])?;
         self.keys = None;
         self.active = None;
-        self.previews.clear();
+        self.nip05_session = self.nip05_session.wrapping_add(1);
         self.client_state()
     }
     pub fn save_settings(&mut self, settings: Settings) -> Result<AppState> {
@@ -430,22 +494,247 @@ impl Store {
         }
         self.client_state()
     }
+    pub fn prepare_nip05(&self, identifier: &str) -> Result<Nip05Document> {
+        crate::nip05::document(identifier, &self.public()?)
+    }
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn export_nip05_shared(
+        store: &std::sync::Mutex<Self>,
+        identifier: &str,
+        picker: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
+    ) -> Result<bool> {
+        let lock = || {
+            store
+                .lock()
+                .map_err(|_| fail("Client lock unavailable; restart the application"))
+        };
+        let (document, session) = {
+            let store = lock()?;
+            (store.prepare_nip05(identifier)?, store.nip05_session)
+        };
+        // Waiting for a native save dialog never holds the Store mutex.
+        let Some(path) = picker()? else {
+            return Ok(false);
+        };
+        {
+            let store = lock()?;
+            if store.nip05_session != session
+                || store.prepare_nip05(identifier)?.json != document.json
+            {
+                return Err(fail(
+                    "Identity changed while exporting; prepare the NIP-05 document again",
+                ));
+            }
+        }
+        std::fs::write(path, document.json)?;
+        Ok(true)
+    }
+    pub fn skip_nip05(&mut self) -> Result<AppState> {
+        let mut account = self.account()?;
+        account.nip05.skipped = true;
+        account.nip05.evidence = None;
+        account.nip05.revision = account.nip05.revision.wrapping_add(1);
+        self.put_account(&account)?;
+        self.client_state()
+    }
+    pub fn check_nip05(&mut self, identifier: &str) -> Result<AppState> {
+        let request = self.prepare_nip05_request(identifier)?;
+        let outcome = crate::nip05::outcome(
+            &request.public,
+            &request.identifier,
+            crate::nip05::fetch(&request.url),
+        );
+        self.finish_nip05_request(request, outcome)
+    }
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn check_nip05_shared(
+        store: &std::sync::Mutex<Self>,
+        identifier: &str,
+        fetch: impl FnOnce(&url::Url) -> Result<crate::nip05::Response>,
+    ) -> Result<AppState> {
+        let lock = || {
+            store
+                .lock()
+                .map_err(|_| fail("Client lock unavailable; restart the application"))
+        };
+        let request = lock()?.prepare_nip05_request(identifier)?;
+        // DNS, HTTPS and body reads run without the Store mutex.
+        let outcome =
+            crate::nip05::outcome(&request.public, &request.identifier, fetch(&request.url));
+        lock()?.finish_nip05_request(request, outcome)
+    }
+    fn prepare_nip05_request(&self, identifier: &str) -> Result<Nip05Request> {
+        let public = self.public()?;
+        let (identifier, mut url) = crate::nip05::identifier(identifier)?;
+        url.query_pairs_mut().append_pair(
+            "name",
+            identifier.split_once('@').expect("validated identifier").0,
+        );
+        let mut account = self.account()?;
+        account.nip05.revision = account.nip05.revision.wrapping_add(1);
+        account.nip05.skipped = false;
+        account.nip05.evidence = Some(crate::nip05::Evidence {
+            public: public.clone(),
+            identifier: identifier.clone(),
+            ..Default::default()
+        });
+        self.put_account(&account)?;
+        Ok(Nip05Request {
+            public,
+            identifier,
+            url,
+            claim: account.profile.and_then(|p| p.nip05),
+            session: self.nip05_session,
+            revision: account.nip05.revision,
+            started_at: crate::now(),
+        })
+    }
+    fn finish_nip05_request(
+        &self,
+        request: Nip05Request,
+        outcome: (Nip05Status, String),
+    ) -> Result<AppState> {
+        if self.active.as_ref() != Some(&request.public) || self.nip05_session != request.session {
+            return self.client_state();
+        }
+        let mut account = self.account()?;
+        if account.nip05.revision != request.revision
+            || account.profile.as_ref().and_then(|p| p.nip05.as_ref()) != request.claim.as_ref()
+        {
+            return self.client_state();
+        }
+        account.nip05.evidence = Some(crate::nip05::Evidence {
+            public: request.public,
+            identifier: request.identifier,
+            checked_at: Some(request.started_at),
+            status: outcome.0,
+            message: Some(outcome.1),
+        });
+        self.put_account(&account)?;
+        self.client_state()
+    }
+    fn require_nip05_match(&self, identifier: &str) -> Result<()> {
+        let public = self.public()?;
+        let account = self.account()?;
+        if !account.nip05.evidence.as_ref().is_some_and(|e| {
+            e.public == public
+                && e.identifier == identifier
+                && e.status == Nip05Status::Match
+                && e.fresh(crate::now())
+        }) {
+            return Err(fail("Check this exact NIP-05 identifier against the active public key within 24 hours before publishing"));
+        }
+        Ok(())
+    }
+    pub fn publish_nip05(&mut self, identifier: &str) -> Result<AppState> {
+        let (identifier, _) = crate::nip05::identifier(identifier)?;
+        self.require_nip05_match(&identifier)?;
+        let mut profile = self
+            .account()?
+            .profile
+            .ok_or_else(|| fail("Save a public profile before publishing NIP-05"))?;
+        profile.nip05 = Some(identifier);
+        self.save_profile_inner(profile, false, None, true)
+    }
     pub fn save_profile(&mut self, profile: Profile, accept_terms: bool) -> Result<AppState> {
+        self.save_profile_with_picture(profile, accept_terms, None)
+    }
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn select_profile_picture_shared(
+        shared: &std::sync::Mutex<Self>,
+        picker: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
+    ) -> Result<Option<PictureAttachment>> {
+        let (public, blossom) = {
+            let store = shared
+                .lock()
+                .map_err(|_| fail("Client lock unavailable; restart the application"))?;
+            store.unlocked()?;
+            (store.public()?, store.settings.blossom_url.clone())
+        };
+        // Native dialogs must not hold the Store mutex, and their result is still account-scoped.
+        let Some(path) = picker()? else {
+            return Ok(None);
+        };
+        let store = shared
+            .lock()
+            .map_err(|_| fail("Client lock unavailable; restart the application"))?;
+        store.unlocked()?;
+        if store.public()? != public || store.settings.blossom_url != blossom {
+            return Err(fail("Identity or Blossom server changed while selecting; choose the profile image again"));
+        }
+        let (job, preview) = store
+            .cache
+            .prepare_picture(&path, &blossom, &store.protected()?)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        store.db.execute(
+            "INSERT INTO profile_pictures VALUES(?1,?2,?3,?4) ON CONFLICT(pubkey) DO UPDATE SET id=excluded.id,blossom=excluded.blossom,value=excluded.value",
+            params![public, id, blossom, serde_json::to_string(&job)?],
+        )?;
+        Ok(Some(PictureAttachment {
+            id,
+            name: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(255)
+                .collect(),
+            preview,
+        }))
+    }
+    pub fn save_profile_with_picture(
+        &mut self,
+        profile: Profile,
+        accept_terms: bool,
+        attachment: Option<String>,
+    ) -> Result<AppState> {
+        self.save_profile_inner(profile, accept_terms, attachment, false)
+    }
+    fn save_profile_inner(
+        &mut self,
+        mut profile: Profile,
+        accept_terms: bool,
+        attachment: Option<String>,
+        nip05_only: bool,
+    ) -> Result<AppState> {
         self.unlocked()?;
+        let images = if let Some(id) = attachment.as_ref() {
+            let value: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT value FROM profile_pictures WHERE pubkey=?1 AND id=?2 AND blossom=?3",
+                    params![self.public()?, id, self.settings.blossom_url],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let job: ImageJob = serde_json::from_str(&value.ok_or_else(|| fail(
+                "Profile image selection expired or belongs to another identity or Blossom server; choose it again"
+            ))?)?;
+            self.cache.read(&job).map_err(|_| {
+                fail("Selected profile image is missing or corrupted; choose it again")
+            })?;
+            profile.picture = Some(job.url.clone());
+            vec![job]
+        } else {
+            vec![]
+        };
         let mut account = self.account()?;
         if account.generated && !account.exported {
             return Err(fail(
                 "Export the new private key to a text file before finishing the profile",
             ));
         }
-        if profile.name.trim().is_empty() || profile.business_name.trim().is_empty() {
-            return Err(fail("Public contact name and business name are required"));
-        }
-        if !profile.website.is_empty() {
-            crate::net::https_url(&profile.website)?;
-        }
-        if let Some(picture) = profile.picture.as_ref().filter(|s| !s.is_empty()) {
-            crate::net::https_url(picture)?;
+        if !nip05_only {
+            if profile.name.trim().is_empty() || profile.business_name.trim().is_empty() {
+                return Err(fail("Public contact name and business name are required"));
+            }
+            if !profile.website.is_empty() {
+                crate::net::https_url(&profile.website)?;
+            }
+            if let Some(picture) = profile.picture.as_ref().filter(|s| !s.is_empty()) {
+                crate::net::https_url(picture)?;
+            }
         }
         if accept_terms {
             account.terms = Some(Consent {
@@ -457,9 +746,19 @@ impl Store {
             self.put_account(&account)?;
         }
         self.terms()?;
+        if self.has_pending("@profile")? {
+            return Err(fail(
+                "An approved profile event is already pending; retry that exact delivery first",
+            ));
+        }
         let public = self.public()?;
         let target = self.settings.profile_relay_url.clone();
         let remote = nostr::latest(self.relay.as_mut(), &target, &public, 0, None)?;
+        if nip05_only && remote.is_none() {
+            return Err(fail(
+                "Existing public profile could not be found; reload it before publishing NIP-05",
+            ));
+        }
         let mut metadata = match remote.as_ref() {
             Some(e) => serde_json::from_str::<Value>(&e.content).map_err(|_| {
                 fail("Existing profile metadata is malformed; refusing to clear unknown fields")
@@ -469,31 +768,67 @@ impl Store {
         let object = metadata.as_object_mut().ok_or_else(|| {
             fail("Existing profile is not a metadata object; review it before replacing")
         })?;
-        for (key, value) in [
-            ("name", Some(profile.name.clone())),
-            ("display_name", Some(profile.business_name.clone())),
-            ("website", Some(profile.website.clone())),
-            ("phone", Some(profile.phone.clone())),
-            ("picture", profile.picture.clone()),
-        ] {
-            if let Some(value) = value.filter(|s| !s.is_empty()) {
-                object.insert(key.into(), json!(value));
-            } else {
-                object.remove(key);
+        // Only the separate identifier approval may change this claim. Contact edits
+        // must not restore a cached identifier changed by another client.
+        if nip05_only {
+            let identifier = profile
+                .nip05
+                .as_deref()
+                .ok_or_else(|| fail("Choose a NIP-05 identifier first"))?;
+            self.require_nip05_match(identifier)?;
+            object.insert("nip05".into(), json!(identifier));
+        }
+        profile.nip05 = object
+            .get("nip05")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if nip05_only {
+            // Only the identifier was approved. Cache a projection of the fresh remote
+            // contacts without normalizing, restoring or removing their raw metadata.
+            let string = |key| {
+                object
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            profile.name = string("name");
+            profile.business_name = object
+                .get("display_name")
+                .and_then(Value::as_str)
+                .or_else(|| object.get("business_name").and_then(Value::as_str))
+                .unwrap_or("")
+                .to_owned();
+            profile.website = string("website");
+            profile.phone = string("phone");
+            profile.picture = object
+                .get("picture")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        } else {
+            for (key, value) in [
+                ("name", Some(profile.name.clone())),
+                ("display_name", Some(profile.business_name.clone())),
+                ("website", Some(profile.website.clone())),
+                ("phone", Some(profile.phone.clone())),
+                ("picture", profile.picture.clone()),
+            ] {
+                if let Some(value) = value.filter(|s| !s.is_empty()) {
+                    object.insert(key.into(), json!(value));
+                } else {
+                    object.remove(key);
+                }
             }
         }
-        if remote.as_ref().is_some_and(|e| {
-            serde_json::from_str::<Value>(&e.content).ok().as_ref() == Some(&metadata)
-        }) {
+        if images.is_empty()
+            && remote.as_ref().is_some_and(|e| {
+                serde_json::from_str::<Value>(&e.content).ok().as_ref() == Some(&metadata)
+            })
+        {
             account.profile = Some(profile);
             account.onboarded = true;
             self.put_account(&account)?;
             return self.client_state();
-        }
-        if self.has_pending("@profile")? {
-            return Err(fail(
-                "An approved profile event is already pending; retry that exact delivery first",
-            ));
         }
         let event = EventBuilder::new(Kind::Metadata, metadata.to_string())
             .custom_created_at(Timestamp::from(
@@ -513,7 +848,7 @@ impl Store {
             listing: None,
             profile: Some(profile),
             source: None,
-            images: vec![],
+            images,
             done: HashSet::new(),
             attempted: false,
             accepted: false,
@@ -522,7 +857,15 @@ impl Store {
             status: "failed".into(),
             error: Some("Approved profile is queued, not yet confirmed".into()),
         };
+        let transaction = self.db.unchecked_transaction()?;
         self.queue(&event, "@profile", &pending)?;
+        if let Some(id) = attachment {
+            self.db.execute(
+                "DELETE FROM profile_pictures WHERE pubkey=?1 AND id=?2",
+                params![self.public()?, id],
+            )?;
+        }
+        transaction.commit()?;
         self.deliver(&event.id.to_hex())?;
         self.client_state()
     }
@@ -564,6 +907,7 @@ impl Store {
                     website: string("website"),
                     phone: string("phone"),
                     picture: value["picture"].as_str().map(str::to_owned),
+                    nip05: value["nip05"].as_str().map(str::to_owned),
                 });
                 self.put_account(&account)?;
             }
@@ -780,6 +1124,85 @@ impl Store {
         }
         self.client_state()
     }
+    pub fn load_previews(&mut self, ids: Vec<String>) -> Result<AppState> {
+        self.load_previews_using(ids, crate::net::Network::for_url)
+    }
+    fn load_previews_using<F: crate::net::Fetch>(
+        &self,
+        ids: Vec<String>,
+        network: impl FnMut(&url::Url) -> Result<F>,
+    ) -> Result<AppState> {
+        let request = self.prepare_preview_request(ids)?.download(network);
+        self.finish_preview_request(request)
+    }
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn load_previews_shared<F: crate::net::Fetch>(
+        store: &std::sync::Mutex<Self>,
+        ids: Vec<String>,
+        network: impl FnMut(&url::Url) -> Result<F>,
+    ) -> Result<AppState> {
+        let lock = || {
+            store
+                .lock()
+                .map_err(|_| fail("Client lock unavailable; restart the application"))
+        };
+        let request = lock()?.prepare_preview_request(ids)?;
+        let request = request.download(network);
+        lock()?.finish_preview_request(request)
+    }
+    fn prepare_preview_request(&self, ids: Vec<String>) -> Result<PreviewRequest> {
+        let public = self.public()?;
+        if ids.len() > 24 {
+            return Err(fail("Request at most 24 listing previews at a time"));
+        }
+        if ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+            return Err(fail("Duplicate preview listing ID"));
+        }
+        let state = self.client_state()?;
+        // Validate the entire batch before fetching; URLs never come from the caller.
+        let listings = ids
+            .iter()
+            .map(|id| {
+                state
+                    .listings
+                    .iter()
+                    .find(|listing| &listing.id == id)
+                    .ok_or_else(|| fail("Unknown preview listing for this identity"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let covers = listings
+            .into_iter()
+            .filter(|listing| !state.previews.contains_key(&listing.id))
+            .filter_map(|listing| {
+                listing
+                    .images
+                    .first()
+                    .map(|source| (listing.id.clone(), source.clone(), None))
+            })
+            .collect();
+        Ok(PreviewRequest { public, covers })
+    }
+    fn finish_preview_request(&self, request: PreviewRequest) -> Result<AppState> {
+        let state = self.client_state()?;
+        if self.active.as_ref() != Some(&request.public) {
+            return Ok(state);
+        }
+        // Foreground operations may have approved new jobs while downloads were unlocked.
+        let protected = self.protected()?;
+        for (id, source, preview) in request.covers {
+            if let Some(preview) = preview {
+                if state
+                    .listings
+                    .iter()
+                    .any(|listing| listing.id == id && listing.images.first() == Some(&source))
+                {
+                    // Failures remain absent and retryable; never attach an obsolete cover.
+                    let _ = self.cache.store_preview(&source, &preview, &protected);
+                }
+            }
+        }
+        self.client_state()
+    }
     pub fn scan_website(&mut self, url: &str) -> Result<AppState> {
         self.scan_website_with_progress(url, |_| {})
     }
@@ -855,19 +1278,13 @@ impl Store {
                 "Listing comparison finished",
                 callback,
             );
-            // Covers of the first 24 listings only, preserving the existing selection.
+            // Warm the first 24 covers; visible/review cards can request later batches.
             let covers: Vec<_> = self
                 .client_state()?
                 .listings
                 .into_iter()
                 .take(24)
-                .filter_map(|listing| {
-                    listing
-                        .images
-                        .first()
-                        .cloned()
-                        .map(|image| (listing.id, image))
-                })
+                .filter_map(|listing| listing.images.first().cloned())
                 .collect();
             progress.thumbnails_total = covers.len();
             progress.emit(
@@ -877,21 +1294,15 @@ impl Store {
                 callback,
             );
             let protected = self.protected()?;
-            let mut previews = BTreeMap::new();
-            for (id, image) in covers {
+            for image in covers {
                 progress.emit(
                     ScanPhase::Thumbnails,
                     Some(&image),
                     "Processing cover thumbnail",
                     callback,
                 );
-                match self.cache.preview(&image, &protected) {
-                    Ok(preview) => {
-                        previews.insert(id, preview);
-                    }
-                    Err(_) => {
-                        progress.record_error("A cover thumbnail could not be processed");
-                    }
+                if self.cache.preview(&image, &protected).is_err() {
+                    progress.record_error("A cover thumbnail could not be processed");
                 }
                 progress.thumbnails_processed += 1;
                 progress.emit(
@@ -901,10 +1312,8 @@ impl Store {
                     callback,
                 );
             }
-            let mut state = self.client_state()?;
-            state.previews = previews.clone();
+            let state = self.client_state()?;
             transaction.commit()?;
-            self.previews = previews;
             progress.emit(ScanPhase::Complete, None, "Website scan finished", callback);
             Ok(state)
         })();
@@ -1004,7 +1413,7 @@ impl Store {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         for value in values {
-            if !["accepted", "rejected"]
+            if !["accepted", "rejected", "cancelled-images"]
                 .contains(&serde_json::from_str::<Pending>(&value)?.status.as_str())
             {
                 return Ok(true);
@@ -1021,9 +1430,16 @@ impl Store {
         let mut protected = HashSet::new();
         for value in values {
             let job: Pending = serde_json::from_str(&value)?;
-            if job.status != "accepted" {
+            if !["accepted", "cancelled-images"].contains(&job.status.as_str()) {
                 protected.extend(job.images.into_iter().map(|i| i.digest));
             }
+        }
+        let mut stmt = self.db.prepare("SELECT value FROM profile_pictures")?;
+        let values = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for value in values {
+            protected.insert(serde_json::from_str::<ImageJob>(&value)?.digest);
         }
         Ok(protected)
     }
@@ -1156,6 +1572,44 @@ impl Store {
         }
         self.client_state()
     }
+    pub fn cancel_profile_upload(&mut self, id: String) -> Result<AppState> {
+        let public = self.unlocked()?.public_key();
+        let (raw, value, listing_id): (String, String, Option<String>) = self
+            .db
+            .query_row(
+                "SELECT raw,value,listing_id FROM outbox WHERE pubkey=?1 AND id=?2",
+                params![self.public()?, id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?
+            .ok_or_else(|| fail("Unknown delivery for this identity"))?;
+        let event = Event::from_json(&raw).map_err(|_| fail("Invalid immutable outbox event"))?;
+        event
+            .verify()
+            .map_err(|_| fail("Stored signature verification failed"))?;
+        let mut job: Pending = serde_json::from_str(&value)?;
+        if event.id.to_hex() != id
+            || event.pubkey != public
+            || event.kind != Kind::Metadata
+            || listing_id.as_deref() != Some("@profile")
+            || job.profile.is_none()
+            || job.listing.is_some()
+            || !job.accepted
+            || job.status != "pending-images"
+            || job.images.is_empty()
+        {
+            return Err(fail("Only an accepted profile delivery with pending images can have its picture upload cancelled"));
+        }
+        job.status = "cancelled-images".into();
+        job.error = Some("Picture upload cancelled. The accepted profile remains public and its picture URL may not load. Save a new profile to remove or replace the picture; this signed delivery will not be resent or uploaded".into());
+        let transaction = self.db.unchecked_transaction()?;
+        self.update_job(&id, &job)?;
+        let mut account = self.account()?;
+        account.onboarded = true;
+        self.put_account(&account)?;
+        transaction.commit()?;
+        self.client_state()
+    }
     pub fn retry_deliveries(&mut self, ids: Vec<String>) -> Result<AppState> {
         self.terms()?;
         let unique: HashSet<_> = ids.iter().collect();
@@ -1172,10 +1626,51 @@ impl Store {
                 .optional()?
                 .ok_or_else(|| fail("Unknown delivery for this identity"))?;
         }
+        let mut outcomes = Vec::new();
         for id in ids {
+            let value: String = self.db.query_row(
+                "SELECT value FROM outbox WHERE pubkey=?1 AND id=?2",
+                params![self.public()?, &id],
+                |r| r.get(0),
+            )?;
+            let mut outcome: Pending = serde_json::from_str(&value)?;
             self.deliver(&id)?;
+            let value: Option<String> = self
+                .db
+                .query_row(
+                    "SELECT value FROM outbox WHERE pubkey=?1 AND id=?2",
+                    params![self.public()?, &id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(value) = value {
+                outcome = serde_json::from_str(&value)?;
+            } else {
+                // Only accepted jobs can be pruned from the bounded delivery history.
+                outcome.status = "accepted".into();
+                outcome.error = None;
+            }
+            outcomes.push(Delivery {
+                id: id.clone(),
+                kind: if outcome.profile.is_some() {
+                    "profile"
+                } else {
+                    "listing"
+                }
+                .into(),
+                title: outcome.title,
+                status: outcome.status,
+                error: outcome.error,
+                event_id: Some(id),
+            });
         }
-        self.client_state()
+        let mut state = self.client_state()?;
+        for outcome in outcomes {
+            if !state.deliveries.iter().any(|d| d.id == outcome.id) {
+                state.deliveries.push(outcome);
+            }
+        }
+        Ok(state)
     }
     fn deliver(&mut self, id: &str) -> Result<()> {
         self.terms()?;
@@ -1192,7 +1687,7 @@ impl Store {
             return Err(fail("Outbox event does not match this identity"));
         }
         let mut job: Pending = serde_json::from_str(&value)?;
-        if job.status == "accepted" {
+        if ["accepted", "cancelled-images"].contains(&job.status.as_str()) {
             return Ok(());
         }
         if !job.accepted {
@@ -1237,7 +1732,11 @@ impl Store {
             });
             if let Err(e) = result {
                 job.status = "pending-images".into();
-                job.error = Some(e.to_string());
+                job.error = Some(if job.profile.is_some() {
+                    format!("Profile accepted, but picture upload to {} failed: {e}. Confirm this service authorizes kind-0 profile pictures, then retry this exact delivery; no fallback host was used", job.blossom)
+                } else {
+                    e.to_string()
+                });
                 self.update_job(id, &job)?;
                 return Ok(());
             }
@@ -1246,7 +1745,14 @@ impl Store {
         }
         job.status = "accepted".into();
         job.error = None;
+        let transaction = self.db.unchecked_transaction()?;
         self.update_job(id, &job)?;
+        if job.profile.is_some() {
+            let mut account = self.account()?;
+            account.onboarded = true;
+            self.put_account(&account)?;
+        }
+        transaction.commit()?;
         self.db.execute("DELETE FROM outbox WHERE pubkey=?1 AND json_extract(value,'$.status')='accepted' AND rowid NOT IN (SELECT rowid FROM outbox WHERE pubkey=?1 AND json_extract(value,'$.status')='accepted' ORDER BY rowid DESC LIMIT 200)", [self.public()?])?;
         Ok(())
     }
@@ -1291,7 +1797,11 @@ impl Store {
         if let Some(profile) = &job.profile {
             let mut account = self.account()?;
             account.profile = Some(profile.clone());
-            account.onboarded = true;
+            // Initial signup waits for media, but an existing account never regresses.
+            account.onboarded |= job
+                .images
+                .iter()
+                .all(|image| job.done.contains(&image.digest));
             self.put_account(&account)?;
         }
         Ok(())
@@ -1355,6 +1865,7 @@ mod tests {
         accepted_uncertain: bool,
         rejected: bool,
         image_failure: bool,
+        profile_image_denied: bool,
         read_failure: bool,
         database: Option<std::path::PathBuf>,
     }
@@ -1444,11 +1955,44 @@ mod tests {
     }
     struct FakeUploader(Arc<Mutex<RelayData>>);
     impl Uploader for FakeUploader {
-        fn upload(&mut self, _: &str, image: &ImageJob, bytes: &[u8], keys: &Keys) -> Result<()> {
+        fn upload(
+            &mut self,
+            root: &str,
+            image: &ImageJob,
+            bytes: &[u8],
+            keys: &Keys,
+        ) -> Result<()> {
             assert_eq!(crate::media::hash(bytes), image.digest);
             let mut data = self.0.lock().unwrap();
-            assert!(data.events.iter().any(|e| e.pubkey == keys.public_key() && nostr::tags(e).iter().any(|t| t[0] == "image" && t.get(1) == Some(&image.url))), "Blossom requires an already accepted same-key listing referencing the exact public URL");
+            assert!(data.events.iter().any(|e| e.pubkey == keys.public_key() && (
+                (e.kind == Kind::Metadata && serde_json::from_str::<Value>(&e.content).ok()
+                    .is_some_and(|v| v["picture"].as_str() == Some(&image.url)))
+                || nostr::tags(e).iter().any(|t| t[0] == "image" && t.get(1) == Some(&image.url))
+            )), "Blossom requires an already accepted same-key profile or listing referencing the exact public URL");
+            if let Some(path) = &data.database {
+                let db = Connection::open(path).unwrap();
+                let mut stmt = db
+                    .prepare("SELECT value FROM outbox WHERE pubkey=?1")
+                    .unwrap();
+                let jobs = stmt
+                    .query_map([keys.public_key().to_hex()], |r| r.get::<_, String>(0))
+                    .unwrap()
+                    .map(|r| serde_json::from_str::<Pending>(&r.unwrap()).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(
+                    jobs.iter().any(|job| job.accepted
+                        && job.status == "pending-images"
+                        && job.blossom == root
+                        && job.images.iter().any(|i| i.url == image.url
+                            && i.digest == image.digest
+                            && i.size == bytes.len())),
+                    "Accepted image job must be durably checkpointed before PUT"
+                );
+            }
             data.trace.push(format!("put:{}", image.digest));
+            if data.profile_image_denied {
+                return Err(fail("Blossom HTTP 403"));
+            }
             if data.image_failure {
                 data.image_failure = false;
                 return Err(fail("Temporary image failure"));
@@ -1537,7 +2081,526 @@ mod tests {
             website: "https://agency.be/".into(),
             phone: "+32 123".into(),
             picture: Some("https://cdn.agency.be/profile.jpg".into()),
+            nip05: None,
         }
+    }
+    fn checked_nip05(store: &mut Store, identifier: &str) -> AppState {
+        let document = store.prepare_nip05(identifier).unwrap();
+        let request = store.prepare_nip05_request(identifier).unwrap();
+        let outcome = crate::nip05::outcome(
+            &request.public,
+            &request.identifier,
+            Ok(crate::nip05::Response {
+                status: 200,
+                body: document.json.into_bytes(),
+            }),
+        );
+        store.finish_nip05_request(request, outcome).unwrap()
+    }
+    #[test]
+    fn nip05_old_accounts_and_profile_dtos_default_to_unchecked() {
+        let account: Account = serde_json::from_value(json!({
+            "generated": false, "exported": false, "terms": null, "onboarded": false,
+            "profile": {"name":"Agent", "businessName":"Agency", "website":"", "phone":"", "picture":null}
+        })).unwrap();
+        assert_eq!(account.profile.unwrap().nip05, None);
+        assert!(account.nip05.evidence.is_none());
+        assert_eq!(
+            serde_json::to_value(Nip05State::default()).unwrap(),
+            json!({
+                "setup":"not-started", "identifier":null, "checkedAt":null,
+                "status":"unchecked", "message":null
+            })
+        );
+    }
+    #[test]
+    fn nip05_generation_export_check_and_skip_never_publish() {
+        let mut h = Harness::new();
+        h.ready();
+        let queries = h.data.lock().unwrap().queries.len();
+        let document = h.store.prepare_nip05("agent@agency.be").unwrap();
+        assert_eq!(
+            h.store.client_state().unwrap().nip05.status,
+            Nip05Status::Unchecked
+        );
+        let store = Mutex::new(h.store);
+        let path = h.dir.path().join("nostr.json");
+        assert!(!Store::export_nip05_shared(&store, "agent@agency.be", || {
+            assert!(
+                store.try_lock().is_ok(),
+                "save dialog must not own the Store lock"
+            );
+            Ok(None)
+        })
+        .unwrap());
+        assert!(!path.exists());
+        assert!(Store::export_nip05_shared(&store, "agent@agency.be", || {
+            assert!(store.try_lock().is_ok());
+            Ok(Some(path.clone()))
+        })
+        .unwrap());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), document.json);
+        let state = Store::check_nip05_shared(&store, "agent@agency.be", |url| {
+            assert!(
+                store.try_lock().is_ok(),
+                "network must not own the Store lock"
+            );
+            assert_eq!(
+                url.as_str(),
+                "https://agency.be/.well-known/nostr.json?name=agent"
+            );
+            Ok(crate::nip05::Response {
+                status: 200,
+                body: document.json.into_bytes(),
+            })
+        })
+        .unwrap();
+        assert_eq!(state.nip05.status, Nip05Status::Match);
+        assert_eq!(state.nip05.setup, Nip05Setup::NotStarted);
+        let state = store.lock().unwrap().skip_nip05().unwrap();
+        assert_eq!(state.nip05.setup, Nip05Setup::Skipped);
+        assert_eq!(state.nip05.status, Nip05Status::Unchecked);
+        assert_eq!(state.nip05.checked_at, None);
+        assert!(store
+            .lock()
+            .unwrap()
+            .publish_nip05("agent@agency.be")
+            .is_err());
+        let data = h.data.lock().unwrap();
+        assert!(data.sent.is_empty());
+        assert_eq!(data.queries.len(), queries);
+    }
+    #[test]
+    fn nip05_evidence_is_exact_account_scoped_and_expires_from_request_time() {
+        let mut h = Harness::new();
+        h.ready();
+        checked_nip05(&mut h.store, "agent@agency.be");
+        assert!(h.store.require_nip05_match("agent@agency.be").is_ok());
+        assert!(h.store.require_nip05_match("other@agency.be").is_err());
+        assert!(h.store.require_nip05_match("agent@www.agency.be").is_err());
+        let now = crate::now();
+        let mut account = h.store.account().unwrap();
+        let evidence = account.nip05.evidence.as_mut().unwrap();
+        evidence.checked_at = Some(now - crate::nip05::MAX_AGE);
+        assert!(evidence.fresh(now));
+        assert!(!evidence.fresh(now + 1));
+        evidence.checked_at = Some(now - crate::nip05::MAX_AGE - 1);
+        h.store.put_account(&account).unwrap();
+        assert_eq!(
+            h.store.client_state().unwrap().nip05.status,
+            Nip05Status::Stale
+        );
+        assert!(h.store.publish_nip05("agent@agency.be").is_err());
+        account.nip05.evidence.as_mut().unwrap().checked_at = Some(now + 100);
+        h.store.put_account(&account).unwrap();
+        assert_eq!(
+            h.store.client_state().unwrap().nip05.status,
+            Nip05Status::Stale
+        );
+        assert!(h.store.publish_nip05("agent@agency.be").is_err());
+        account.nip05.evidence.as_mut().unwrap().checked_at = Some(now);
+        account.nip05.evidence.as_mut().unwrap().public = Keys::generate().public_key().to_hex();
+        h.store.put_account(&account).unwrap();
+        assert!(h.store.publish_nip05("agent@agency.be").is_err());
+        assert_eq!(
+            h.store.client_state().unwrap().nip05.status,
+            Nip05Status::Unchecked
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn nip05_late_checks_cannot_replace_newer_checks_skips_claims_or_accounts() {
+        let mut h = Harness::new();
+        h.ready();
+        let old = h.store.prepare_nip05_request("old@agency.be").unwrap();
+        checked_nip05(&mut h.store, "new@agency.be");
+        let state = h
+            .store
+            .finish_nip05_request(old, (Nip05Status::Match, "old".into()))
+            .unwrap();
+        assert_eq!(state.nip05.identifier.as_deref(), Some("new@agency.be"));
+        let old = h.store.prepare_nip05_request("old@agency.be").unwrap();
+        h.store.skip_nip05().unwrap();
+        assert_eq!(
+            h.store
+                .finish_nip05_request(old, (Nip05Status::Match, "old".into()))
+                .unwrap()
+                .nip05
+                .status,
+            Nip05Status::Unchecked
+        );
+        let old = h.store.prepare_nip05_request("old@agency.be").unwrap();
+        let mut account = h.store.account().unwrap();
+        account.profile.as_mut().unwrap().nip05 = Some("imported@agency.be".into());
+        h.store.put_account(&account).unwrap();
+        assert_eq!(
+            h.store
+                .finish_nip05_request(old, (Nip05Status::Match, "old".into()))
+                .unwrap()
+                .nip05
+                .status,
+            Nip05Status::Unchecked
+        );
+        let old = h.store.prepare_nip05_request("old@agency.be").unwrap();
+        let keys = h.store.unlocked().unwrap().clone();
+        h.store.logout().unwrap();
+        h.store.activate(Keys::generate(), false).unwrap();
+        assert_eq!(
+            h.store
+                .finish_nip05_request(old, (Nip05Status::Match, "old".into()))
+                .unwrap()
+                .nip05
+                .status,
+            Nip05Status::Unchecked
+        );
+        h.store.activate(keys, true).unwrap();
+        let old = h.store.prepare_nip05_request("old@agency.be").unwrap();
+        let keys = h.store.unlocked().unwrap().clone();
+        h.store.logout().unwrap();
+        h.store.activate(keys, true).unwrap();
+        assert_eq!(
+            h.store
+                .finish_nip05_request(old, (Nip05Status::Match, "old".into()))
+                .unwrap()
+                .nip05
+                .status,
+            Nip05Status::Unchecked
+        );
+    }
+    #[test]
+    fn nip05_export_rejects_identity_change_during_unlocked_dialog() {
+        let mut h = Harness::new();
+        h.ready();
+        let store = Mutex::new(h.store);
+        let path = h.dir.path().join("nostr.json");
+        assert!(Store::export_nip05_shared(&store, "agent@agency.be", || {
+            store
+                .lock()
+                .unwrap()
+                .activate(Keys::generate(), false)
+                .unwrap();
+            Ok(Some(path.clone()))
+        })
+        .is_err());
+        assert!(!path.exists());
+    }
+    #[test]
+    fn nip05_publication_preserves_unknown_metadata_and_retries_the_exact_signed_job() {
+        let mut h = Harness::new();
+        h.ready();
+        let remote = EventBuilder::new(Kind::Metadata, json!({
+            "name":"Contact", "about":"Keep exactly", "future":{"a":[1,2]}, "nip05":"imported@agency.be"
+        }).to_string()).custom_created_at(Timestamp::from(crate::now()+2))
+            .sign_with_keys(h.store.unlocked().unwrap()).unwrap();
+        h.data.lock().unwrap().events.push(remote);
+        h.store.refresh_profile().unwrap();
+        let imported = h.store.client_state().unwrap();
+        assert_eq!(
+            imported.profile.unwrap().nip05.as_deref(),
+            Some("imported@agency.be")
+        );
+        assert_eq!(imported.nip05.status, Nip05Status::Unchecked);
+        // Fill required contact fields without requiring a check of the unchanged imported claim.
+        let mut edited = profile();
+        edited.nip05 = Some("imported@agency.be".into());
+        h.store.save_profile(edited, false).unwrap();
+        h.data.lock().unwrap().sent.clear();
+        checked_nip05(&mut h.store, "agent@agency.be");
+        h.data.lock().unwrap().uncertain = true;
+        let state = h.store.publish_nip05("agent@agency.be").unwrap();
+        assert_eq!(state.deliveries[0].status, "failed");
+        assert_eq!(
+            state.profile.unwrap().nip05.as_deref(),
+            Some("imported@agency.be")
+        );
+        let signed = h.data.lock().unwrap().sent[0].clone();
+        let value: Value = serde_json::from_str(&signed.content).unwrap();
+        assert_eq!(value["nip05"], "agent@agency.be");
+        assert_eq!(value["about"], "Keep exactly");
+        assert_eq!(value["future"], json!({"a":[1,2]}));
+        assert!(h
+            .store
+            .publish_nip05("agent@agency.be")
+            .unwrap_err()
+            .to_string()
+            .contains("retry that exact delivery"));
+        // Expiring the evidence does not alter or re-sign an already approved immutable job.
+        let mut account = h.store.account().unwrap();
+        account.nip05.evidence.as_mut().unwrap().checked_at =
+            Some(crate::now() - crate::nip05::MAX_AGE - 1);
+        h.store.put_account(&account).unwrap();
+        let state = h.store.retry_deliveries(vec![signed.id.to_hex()]).unwrap();
+        assert_eq!(state.nip05.setup, Nip05Setup::Configured);
+        assert_eq!(state.nip05.status, Nip05Status::Stale);
+        assert_eq!(
+            state.profile.unwrap().nip05.as_deref(),
+            Some("agent@agency.be")
+        );
+        assert!(h
+            .data
+            .lock()
+            .unwrap()
+            .sent
+            .iter()
+            .all(|e| e.as_json() == signed.as_json()));
+    }
+    #[test]
+    fn nip05_publication_only_patches_identifier_and_caches_fresh_remote_contacts() {
+        let mut h = Harness::new();
+        h.ready();
+        let cached = h.store.client_state().unwrap().profile.unwrap();
+        assert!(!cached.phone.is_empty());
+        checked_nip05(&mut h.store, "agent@agency.be");
+        let metadata = json!({
+            "name":"New contact", "display_name":"New agency",
+            "website":"https://new-agency.be/", "picture":"https://new-agency.be/new.jpg",
+            "about":"Keep exactly", "future":{"nested":[false,null,{"x":1}]}
+        });
+        let remote = EventBuilder::new(Kind::Metadata, metadata.to_string())
+            .custom_created_at(Timestamp::from(crate::now() + 2))
+            .sign_with_keys(h.store.unlocked().unwrap())
+            .unwrap();
+        {
+            let mut data = h.data.lock().unwrap();
+            data.events.push(remote.clone());
+            data.uncertain = true;
+        }
+        let state = h.store.publish_nip05("agent@agency.be").unwrap();
+        assert_eq!(state.profile, Some(cached));
+        let signed = h.data.lock().unwrap().sent[0].clone();
+        let mut expected = metadata;
+        expected["nip05"] = json!("agent@agency.be");
+        let actual: Value = serde_json::from_str(&signed.content).unwrap();
+        assert_eq!(actual, expected);
+        assert!(
+            actual.get("phone").is_none(),
+            "a removed phone must never be restored from cache"
+        );
+        let pending = h
+            .store
+            .rows::<Pending>("outbox")
+            .unwrap()
+            .into_iter()
+            .find(|job| job.revision == signed.id.to_hex())
+            .unwrap();
+        assert_eq!(pending.baseline_id, Some(remote.id.to_hex()));
+        assert!(pending.images.is_empty());
+        let expected_profile = Profile {
+            name: "New contact".into(),
+            business_name: "New agency".into(),
+            website: "https://new-agency.be/".into(),
+            phone: String::new(),
+            picture: Some("https://new-agency.be/new.jpg".into()),
+            nip05: Some("agent@agency.be".into()),
+        };
+        assert_eq!(pending.profile, Some(expected_profile.clone()));
+        let state = h.store.retry_deliveries(vec![signed.id.to_hex()]).unwrap();
+        assert_eq!(state.profile, Some(expected_profile));
+        assert!(h
+            .data
+            .lock()
+            .unwrap()
+            .sent
+            .iter()
+            .all(|event| event.as_json() == signed.as_json()));
+    }
+    #[test]
+    fn nip05_publication_preserves_removed_and_malformed_remote_fields_without_normalizing() {
+        for (metadata, expected_profile) in [
+            (json!({"about":"Only this remains"}), Profile::default()),
+            (
+                json!({
+                    "name":["raw"], "display_name":{"raw":true}, "business_name":"Legacy agency",
+                    "website":42, "phone":false, "picture":{"url":"raw"},
+                    "unknown":{"phone":null,"deep":[1,2,3]}
+                }),
+                Profile {
+                    business_name: "Legacy agency".into(),
+                    ..Profile::default()
+                },
+            ),
+        ] {
+            let mut h = Harness::new();
+            h.ready();
+            checked_nip05(&mut h.store, "agent@agency.be");
+            let remote = EventBuilder::new(Kind::Metadata, metadata.to_string())
+                .custom_created_at(Timestamp::from(crate::now() + 2))
+                .sign_with_keys(h.store.unlocked().unwrap())
+                .unwrap();
+            h.data.lock().unwrap().events.push(remote);
+            let state = h.store.publish_nip05("agent@agency.be").unwrap();
+            let mut expected_metadata = metadata;
+            expected_metadata["nip05"] = json!("agent@agency.be");
+            let signed = h.data.lock().unwrap().sent[0].clone();
+            assert_eq!(
+                serde_json::from_str::<Value>(&signed.content).unwrap(),
+                expected_metadata
+            );
+            assert_eq!(
+                state.profile,
+                Some(Profile {
+                    nip05: Some("agent@agency.be".into()),
+                    ..expected_profile
+                })
+            );
+        }
+    }
+    #[test]
+    fn nip05_matching_remote_claim_refreshes_contacts_without_another_write() {
+        let mut h = Harness::new();
+        h.ready();
+        checked_nip05(&mut h.store, "agent@agency.be");
+        let metadata = json!({"name":"New contact", "nip05":"agent@agency.be", "picture":null});
+        let remote = EventBuilder::new(Kind::Metadata, metadata.to_string())
+            .custom_created_at(Timestamp::from(crate::now() + 2))
+            .sign_with_keys(h.store.unlocked().unwrap())
+            .unwrap();
+        h.data.lock().unwrap().events.push(remote);
+        let state = h.store.publish_nip05("agent@agency.be").unwrap();
+        assert_eq!(
+            state.profile,
+            Some(Profile {
+                name: "New contact".into(),
+                nip05: Some("agent@agency.be".into()),
+                ..Profile::default()
+            })
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn nip05_publication_requires_a_prior_profile_and_a_present_fresh_remote_profile() {
+        let mut h = Harness::new();
+        h.ready();
+        checked_nip05(&mut h.store, "agent@agency.be");
+        let mut account = h.store.account().unwrap();
+        let profile = account.profile.take();
+        h.store.put_account(&account).unwrap();
+        assert!(h.store.publish_nip05("agent@agency.be").is_err());
+        account.profile = profile;
+        h.store.put_account(&account).unwrap();
+        let before = h.store.rows::<Pending>("outbox").unwrap().len();
+        h.data.lock().unwrap().events.clear();
+        assert!(h.store.publish_nip05("agent@agency.be").is_err());
+        assert_eq!(h.store.rows::<Pending>("outbox").unwrap().len(), before);
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn nip05_evidence_and_skip_survive_restart_without_crossing_accounts() {
+        let mut h = Harness::new();
+        h.ready();
+        let keys = h.store.unlocked().unwrap().clone();
+        let checked = checked_nip05(&mut h.store, "agent@agency.be");
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        let state = reopened.client_state().unwrap();
+        assert!(state.identity.locked);
+        assert_eq!(state.nip05.status, Nip05Status::Match);
+        assert_eq!(state.nip05.checked_at, checked.nip05.checked_at);
+        let evidence = reopened.account().unwrap().nip05.evidence.unwrap();
+        assert_eq!(evidence.public, keys.public_key().to_hex());
+        assert_eq!(evidence.identifier, "agent@agency.be");
+        reopened.activate(Keys::generate(), false).unwrap();
+        assert_eq!(
+            reopened.client_state().unwrap().nip05.status,
+            Nip05Status::Unchecked
+        );
+        reopened.activate(keys.clone(), true).unwrap();
+        assert_eq!(
+            reopened.client_state().unwrap().nip05.status,
+            Nip05Status::Match
+        );
+        reopened.skip_nip05().unwrap();
+        reopened.activate(Keys::generate(), false).unwrap();
+        let state = reopened.activate(keys, true).unwrap();
+        assert_eq!(state.nip05.setup, Nip05Setup::Skipped);
+        assert_eq!(state.nip05.status, Nip05Status::Unchecked);
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn nip05_failed_recheck_revokes_match_and_completion_never_renews_request_time() {
+        let mut h = Harness::new();
+        h.ready();
+        checked_nip05(&mut h.store, "agent@agency.be");
+        let store = Mutex::new(h.store);
+        let state = Store::check_nip05_shared(&store, "agent@agency.be", |_| {
+            Err(fail("offline nsec1DO_NOT_ECHO"))
+        })
+        .unwrap();
+        assert_eq!(state.nip05.status, Nip05Status::Unavailable);
+        assert!(!state.nip05.message.unwrap().contains("nsec"));
+        let mut store = store.lock().unwrap();
+        assert!(store.publish_nip05("agent@agency.be").is_err());
+        let mut request = store.prepare_nip05_request("agent@agency.be").unwrap();
+        assert_eq!(
+            store.client_state().unwrap().nip05.status,
+            Nip05Status::Unchecked
+        );
+        request.started_at = crate::now() - crate::nip05::MAX_AGE - 1;
+        let state = store
+            .finish_nip05_request(request, (Nip05Status::Match, "matched".into()))
+            .unwrap();
+        assert_eq!(state.nip05.status, Nip05Status::Stale);
+        assert!(store.publish_nip05("agent@agency.be").is_err());
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn nip05_changed_claim_and_failed_fresh_profile_read_fail_closed() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut edited = profile();
+        edited.nip05 = Some("agent@agency.be".into());
+        let state = h.store.save_profile(edited.clone(), false).unwrap();
+        assert_eq!(
+            state.profile.unwrap().nip05,
+            None,
+            "contact approval cannot add a cached claim"
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+        checked_nip05(&mut h.store, "agent@agency.be");
+        let before = h.store.rows::<Pending>("outbox").unwrap().len();
+        h.data.lock().unwrap().read_failure = true;
+        assert!(h.store.publish_nip05("agent@agency.be").is_err());
+        assert_eq!(h.store.rows::<Pending>("outbox").unwrap().len(), before);
+        assert!(h.data.lock().unwrap().sent.is_empty());
+        h.data.lock().unwrap().read_failure = false;
+        h.store.publish_nip05("agent@agency.be").unwrap();
+        h.store.skip_nip05().unwrap();
+        let sent = h.data.lock().unwrap().sent.len();
+        let state = h.store.save_profile(profile(), false).unwrap();
+        assert_eq!(
+            state.profile.unwrap().nip05.as_deref(),
+            Some("agent@agency.be")
+        );
+        assert_eq!(h.data.lock().unwrap().sent.len(), sent);
+
+        let latest = h
+            .data
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|e| e.kind == Kind::Metadata)
+            .max_by_key(|e| e.created_at)
+            .cloned()
+            .unwrap();
+        let mut metadata: Value = serde_json::from_str(&latest.content).unwrap();
+        metadata["nip05"] = json!("external@agency.be");
+        let remote = EventBuilder::new(Kind::Metadata, metadata.to_string())
+            .custom_created_at(Timestamp::from(latest.created_at.as_secs() + 10))
+            .sign_with_keys(h.store.unlocked().unwrap())
+            .unwrap();
+        h.data.lock().unwrap().events.push(remote);
+        let state = h.store.save_profile(edited, false).unwrap();
+        assert_eq!(
+            state.profile.unwrap().nip05.as_deref(),
+            Some("external@agency.be")
+        );
     }
     fn listing(id: &str) -> Listing {
         Listing {
@@ -1587,15 +2650,320 @@ mod tests {
             ("/", br#"<html lang="nl"><script type="application/ld+json">{"@type":"RealEstateListing","name":"PRIVATE-TITLE","sku":"SCAN-REF","description":"nsec1DESCRIPTION private listing text","image":"https://agency.be/cover.jpg?secret=nsec1IMAGE","itemOffered":{"@type":"House"}}</script></html>"#.to_vec()),
         ]))
     }
-    fn cached_progress_cover(h: &Harness) {
+    fn cached_cover(h: &Harness, source: &str, color: u8) -> String {
+        use base64::Engine;
+        let mut image = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(2, 3, image::Rgb([color; 3])))
+            .write_to(&mut image, image::ImageFormat::Jpeg)
+            .unwrap();
+        let preview = crate::media::thumbnail(image.get_ref()).unwrap();
         std::fs::write(
             h.dir.path().join("images").join(format!(
                 "thumb-{}.jpg",
-                crate::media::hash(b"https://agency.be/cover.jpg?secret=nsec1IMAGE")
+                crate::media::hash(source.as_bytes())
             )),
-            b"cached thumbnail",
+            base64::engine::general_purpose::STANDARD
+                .decode(preview.split_once(',').unwrap().1)
+                .unwrap(),
         )
         .unwrap();
+        preview
+    }
+    fn cached_progress_cover(h: &Harness) {
+        cached_cover(h, "https://agency.be/cover.jpg?secret=nsec1IMAGE", 0);
+    }
+    #[test]
+    fn preview_requests_are_bounded_identity_scoped_and_only_fetch_current_covers() {
+        let mut h = Harness::new();
+        assert!(h.store.load_previews(vec![]).is_err());
+        h.ready();
+        let listings = (0..26)
+            .map(|index| {
+                let mut listing = listing(&format!("cover-{index:02}"));
+                listing.images = vec![
+                    format!("https://agency.be/cover-{index:02}.jpg"),
+                    "https://agency.be/gallery.jpg".into(),
+                ];
+                listing
+            })
+            .collect();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings,
+                ..Default::default()
+            })
+            .unwrap();
+        for ids in [
+            (0..25).map(|i| format!("cover-{i:02}")).collect(),
+            vec!["cover-25".into(), "cover-25".into()],
+            vec!["cover-25".into(), "https://agency.be/arbitrary.jpg".into()],
+        ] {
+            assert!(h
+                .store
+                .load_previews_using(ids, |_| -> Result<ScanFetch> {
+                    panic!("Invalid batches must not fetch anything")
+                })
+                .is_err());
+        }
+        let before = h.store.client_state().unwrap();
+        assert!(before.previews.is_empty());
+        let mut requests = Vec::new();
+        let state = h
+            .store
+            .load_previews_using(vec!["cover-25".into()], |url| -> Result<ScanFetch> {
+                requests.push(url.to_string());
+                Err(fail("Temporary cover failure"))
+            })
+            .unwrap();
+        assert_eq!(requests, ["https://agency.be/cover-25.jpg"]);
+        assert!(state.previews.is_empty());
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let state = h
+            .store
+            .load_previews_using(vec!["cover-25".into()], |url| {
+                requests.push(url.to_string());
+                Ok(ScanFetch(BTreeMap::from([(
+                    "/cover-25.jpg",
+                    jpeg.get_ref().clone(),
+                )])))
+            })
+            .unwrap();
+        assert_eq!(requests, ["https://agency.be/cover-25.jpg"; 2]);
+        assert_eq!(state.previews.len(), 1);
+        assert!(state.previews.contains_key("cover-25"));
+        assert_eq!(state.listings, before.listings);
+        let cached = h
+            .store
+            .load_previews_using(vec!["cover-25".into()], |_| -> Result<ScanFetch> {
+                panic!("A valid cached cover must not fetch")
+            })
+            .unwrap();
+        assert_eq!(cached.previews, state.previews);
+    }
+    #[test]
+    fn preview_download_releases_store_mutex_for_foreground_saves() {
+        use std::{sync::mpsc, time::Duration};
+        struct StalledFetch {
+            started: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+            bytes: Vec<u8>,
+        }
+        impl crate::net::Fetch for StalledFetch {
+            fn get(&mut self, url: &url::Url, _: usize) -> Result<crate::net::Reply> {
+                self.started.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(crate::net::Reply {
+                    url: url.clone(),
+                    body: self.bytes.clone(),
+                })
+            }
+        }
+        let mut h = Harness::new();
+        h.ready();
+        let mut original = listing("one");
+        original.images = vec!["https://agency.be/cover.jpg".into()];
+        h.store.edit_listing(original.clone()).unwrap();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let store = Arc::new(Mutex::new(h.store));
+        let background = Arc::clone(&store);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (resume_tx, resume_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let mut resume = Some(resume_rx);
+            Store::load_previews_shared(&background, vec!["one".into()], |_| {
+                Ok(StalledFetch {
+                    started: started_tx.clone(),
+                    resume: resume.take().unwrap(),
+                    bytes: jpeg.get_ref().clone(),
+                })
+            })
+            .unwrap()
+        });
+        started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let mut foreground = store
+                .try_lock()
+                .expect("A stalled cosmetic download must not hold the Store mutex");
+            original.title = "Saved while preview download was stalled".into();
+            foreground.edit_listing(original.clone()).unwrap();
+        }
+        resume_tx.send(()).unwrap();
+        let state = worker.join().unwrap();
+        assert_eq!(state.listings[0].title, original.title);
+        assert_eq!(state.listings[0].images, original.images);
+        assert!(state.previews.contains_key("one"));
+    }
+    #[test]
+    fn preview_commit_abandons_changed_covers_and_other_identities() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut original = listing("one");
+        original.images = vec!["https://agency.be/old.jpg".into()];
+        h.store.edit_listing(original.clone()).unwrap();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let download = || {
+            Ok(ScanFetch(BTreeMap::from([(
+                "/old.jpg",
+                jpeg.get_ref().clone(),
+            )])))
+        };
+        let changed_cover = h
+            .store
+            .prepare_preview_request(vec!["one".into()])
+            .unwrap()
+            .download(|_| download());
+        let changed_identity = h
+            .store
+            .prepare_preview_request(vec!["one".into()])
+            .unwrap()
+            .download(|_| download());
+        let mut edit = original.clone();
+        edit.images[0] = "https://agency.be/new.jpg".into();
+        h.store.edit_listing(edit.clone()).unwrap();
+        let state = h.store.finish_preview_request(changed_cover).unwrap();
+        assert_eq!(state.listings[0].images, edit.images);
+        assert!(state.previews.is_empty());
+        assert!(h.store.cache.cached_preview(&original.images[0]).is_none());
+        h.store.logout().unwrap();
+        let identity = h.store.create_identity().unwrap().identity.public_key;
+        // Even a new identity's listing with the same ID and URL must not receive old work.
+        h.store.edit_listing(original.clone()).unwrap();
+        let state = h.store.finish_preview_request(changed_identity).unwrap();
+        assert_eq!(state.identity.public_key, identity);
+        assert!(state.previews.is_empty());
+        assert!(h.store.cache.cached_preview(&original.images[0]).is_none());
+    }
+    #[test]
+    fn preview_commit_protects_jobs_approved_after_the_snapshot() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let mut h = Harness::new();
+        h.ready();
+        let mut original = listing("one");
+        original.images = vec!["https://agency.be/cover.jpg".into()];
+        h.store.edit_listing(original).unwrap();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let request = h
+            .store
+            .prepare_preview_request(vec!["one".into()])
+            .unwrap()
+            .download(|_| {
+                Ok(ScanFetch(BTreeMap::from([(
+                    "/cover.jpg",
+                    jpeg.get_ref().clone(),
+                )])))
+            });
+        let job = h.store.cache.test_image(vec![1, 2, 3]);
+        let path = h
+            .dir
+            .path()
+            .join("images")
+            .join(format!("{}.jpg", job.digest));
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1))
+            .unwrap();
+        let id = h.store.client_state().unwrap().deliveries[0].id.clone();
+        let mut pending = h.store.rows::<Pending>("outbox").unwrap().remove(0);
+        pending.status = "failed".into();
+        pending.images = vec![job.clone()];
+        h.store.update_job(&id, &pending).unwrap();
+        // A sparse file forces eviction without allocating or writing 1 GiB of test data.
+        let filler = std::fs::File::create(h.dir.path().join("images").join("filler")).unwrap();
+        filler.set_len(1024 * 1024 * 1024).unwrap();
+        let state = h.store.finish_preview_request(request).unwrap();
+        assert!(state.previews.contains_key("one"));
+        assert_eq!(h.store.cache.read(&job).unwrap(), [1, 2, 3]);
+    }
+    #[test]
+    fn preview_state_tracks_cover_edits_removal_and_discard_without_network() {
+        let mut h = Harness::new();
+        h.ready();
+        let old = cached_cover(&h, "https://agency.be/old.jpg", 0);
+        let new = cached_cover(&h, "https://agency.be/new.jpg", 255);
+        assert_ne!(old, new);
+        let mut original = listing("one");
+        original.images = vec![
+            "https://agency.be/old.jpg".into(),
+            "https://agency.be/gallery.jpg".into(),
+        ];
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![original.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(h.store.client_state().unwrap().previews["one"], old);
+        let mut edit = original.clone();
+        edit.images[0] = "https://agency.be/uncached.jpg".into();
+        let state = h.store.edit_listing(edit.clone()).unwrap();
+        assert!(state.previews.is_empty());
+        assert_eq!(state.listings[0].images, edit.images);
+        edit.images[0] = "https://agency.be/new.jpg".into();
+        let state = h.store.edit_listing(edit.clone()).unwrap();
+        assert_eq!(state.previews["one"], new);
+        assert_eq!(state.changes[0].draft.images, edit.images);
+        edit.images.clear();
+        assert!(h.store.edit_listing(edit).unwrap().previews.is_empty());
+        let state = h.store.discard_changes(vec!["one".into()]).unwrap();
+        assert_eq!(state.previews["one"], old);
+        assert_eq!(state.listings[0].images, original.images);
+    }
+    #[test]
+    fn preview_cache_hydrates_all_listings_after_restart_and_never_leaks_identities() {
+        let mut h = Harness::new();
+        h.ready();
+        let keys = h.store.unlocked().unwrap().clone();
+        let listings = (0..26)
+            .map(|index| {
+                let mut listing = listing(&format!("cover-{index:02}"));
+                listing.images = vec![
+                    format!("https://images.test/cover-{index:02}.jpg"),
+                    "https://images.test/gallery.jpg".into(),
+                ];
+                cached_cover(&h, &listing.images[0], index);
+                listing
+            })
+            .collect();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings,
+                ..Default::default()
+            })
+            .unwrap();
+        let before = h.store.client_state().unwrap();
+        assert_eq!(before.previews.len(), 26);
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        let state = reopened.client_state().unwrap();
+        assert!(state.identity.locked);
+        assert_eq!(state.previews, before.previews);
+        assert_eq!(state.listings, before.listings);
+        assert!(reopened.logout().unwrap().previews.is_empty());
+        assert!(reopened.create_identity().unwrap().previews.is_empty());
+        let mut same_id = listing("cover-25");
+        same_id.images = vec!["https://images.test/different.jpg".into()];
+        assert!(reopened.edit_listing(same_id).unwrap().previews.is_empty());
+        assert!(reopened.load_previews(vec!["cover-00".into()]).is_err());
+        let restored = reopened.activate(keys, false).unwrap();
+        assert_eq!(restored.previews, before.previews);
     }
     #[test]
     fn scan_progress_spans_real_store_work_and_finishes_after_state_is_saved() {
@@ -1810,9 +3178,12 @@ mod tests {
     fn hard_scan_failure_emits_one_terminal_snapshot_and_rolls_back_inventory_and_drafts() {
         let mut h = Harness::new();
         h.ready();
+        let mut previous = listing("previous");
+        previous.images = vec!["https://agency.be/previous.jpg".into()];
+        let previous_preview = cached_cover(&h, &previous.images[0], 0);
         h.store
             .ingest_scan(crate::scrape::Scan {
-                listings: vec![listing("previous")],
+                listings: vec![previous],
                 report: ScanReport {
                     complete: true,
                     ..Default::default()
@@ -1820,9 +3191,6 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        h.store
-            .previews
-            .insert("previous".into(), "previous preview".into());
         let saved = || -> (String, String, String) {
             let db = Connection::open(h.dir.path().join("client.sqlite3")).unwrap();
             db.query_row(
@@ -1868,7 +3236,7 @@ mod tests {
         assert_eq!(state.listings.len(), 1);
         assert_eq!(state.listings[0].id, "previous");
         assert_eq!(state.changes.len(), 1);
-        assert_eq!(state.previews["previous"], "previous preview");
+        assert_eq!(state.previews["previous"], previous_preview);
         assert!(!serde_json::to_string(&updates).unwrap().contains("nsec"));
         assert!(h.data.lock().unwrap().sent.is_empty());
         h.store
@@ -2300,6 +3668,746 @@ mod tests {
         );
     }
     #[test]
+    fn profile_picture_picker_cancel_and_replacement_are_local_only_and_mutex_free() {
+        let mut h = Harness::new();
+        h.ready();
+        let path = h.dir.path().join("private-location.png");
+        image::DynamicImage::new_rgba8(4, 3)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let shared = Mutex::new(h.store);
+        let before = serde_json::to_value(shared.lock().unwrap().client_state().unwrap()).unwrap();
+        assert!(Store::select_profile_picture_shared(&shared, || {
+            assert!(
+                shared.try_lock().is_ok(),
+                "Native picker must not hold Store mutex"
+            );
+            Ok(None)
+        })
+        .unwrap()
+        .is_none());
+        let first = Store::select_profile_picture_shared(&shared, || Ok(Some(path.clone())))
+            .unwrap()
+            .unwrap();
+        let dto = serde_json::to_value(&first).unwrap();
+        assert_eq!(
+            dto.as_object().unwrap().keys().cloned().collect::<Vec<_>>(),
+            ["id", "name", "preview"]
+        );
+        assert_eq!(first.name, "private-location.png");
+        assert!(uuid::Uuid::try_parse(&first.id).is_ok());
+        assert!(first.preview.starts_with("data:image/jpeg;base64,"));
+        assert!(!dto
+            .to_string()
+            .contains(&h.dir.path().to_string_lossy().to_string()));
+        assert!(Store::select_profile_picture_shared(&shared, || Ok(None))
+            .unwrap()
+            .is_none());
+        assert!(Store::select_profile_picture_shared(&shared, || Ok(Some(
+            h.dir.path().join("missing-private-file")
+        )))
+        .is_err());
+        {
+            let store = shared.lock().unwrap();
+            let id: String = store
+                .db
+                .query_row("SELECT id FROM profile_pictures", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                id, first.id,
+                "Cancel and invalid selection preserve the previous attachment"
+            );
+            let job = store
+                .rows::<ImageJob>("profile_pictures")
+                .unwrap()
+                .remove(0);
+            assert!(store.protected().unwrap().contains(&job.digest));
+            assert_eq!(
+                serde_json::to_value(store.client_state().unwrap()).unwrap(),
+                before
+            );
+        }
+        let second = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+            .unwrap()
+            .unwrap();
+        assert_ne!(first.id, second.id);
+        let mut store = shared.into_inner().unwrap();
+        assert!(store
+            .save_profile_with_picture(profile(), false, Some(first.id))
+            .is_err());
+        assert!(store
+            .save_profile_with_picture(profile(), false, Some("../../private-location.png".into()))
+            .is_err());
+        assert!(h.data.lock().unwrap().trace.is_empty());
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn profile_picture_picker_abandons_identity_root_changes_and_locked_accounts() {
+        for change in ["logout", "identity", "root"] {
+            let mut h = Harness::new();
+            h.ready();
+            let path = h.dir.path().join("picture.png");
+            image::DynamicImage::new_rgb8(2, 3)
+                .save_with_format(&path, image::ImageFormat::Png)
+                .unwrap();
+            let shared = Mutex::new(h.store);
+            let result = Store::select_profile_picture_shared(&shared, || {
+                let mut store = shared.try_lock().unwrap();
+                if change == "root" {
+                    let mut settings = store.settings.clone();
+                    settings.blossom_url = "https://pictures.agency.be".into();
+                    store.save_settings(settings)?;
+                } else {
+                    store.logout()?;
+                    if change == "identity" {
+                        store.create_identity()?;
+                    }
+                }
+                Ok(Some(path))
+            });
+            assert!(result.is_err());
+            let mut store = shared.into_inner().unwrap();
+            let count: u64 = store
+                .db
+                .query_row("SELECT COUNT(*) FROM profile_pictures", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0);
+            store.keys = None;
+            let shared = Mutex::new(store);
+            assert!(Store::select_profile_picture_shared(&shared, || panic!(
+                "Locked accounts must not open the picker"
+            ))
+            .is_err());
+            assert!(h.data.lock().unwrap().trace.is_empty());
+        }
+    }
+    #[test]
+    fn profile_picture_tokens_are_account_root_scoped_persisted_and_detect_cache_corruption() {
+        let mut h = Harness::new();
+        h.ready();
+        let original_secret = h
+            .store
+            .unlocked()
+            .unwrap()
+            .secret_key()
+            .to_bech32()
+            .unwrap();
+        let path = h.dir.path().join("picture.png");
+        image::DynamicImage::new_rgba8(3, 4)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let shared = Mutex::new(h.store);
+        let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+            .unwrap()
+            .unwrap();
+        h.store = shared.into_inner().unwrap();
+        let job = h
+            .store
+            .rows::<ImageJob>("profile_pictures")
+            .unwrap()
+            .remove(0);
+        h.store.logout().unwrap();
+        h.store.create_identity().unwrap();
+        assert!(h.store.protected().unwrap().contains(&job.digest));
+        assert!(h
+            .store
+            .save_profile_with_picture(profile(), true, Some(attachment.id.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("another identity"));
+        h.store.login_identity(&original_secret, "").unwrap();
+        let original_settings = h.store.settings.clone();
+        let mut settings = original_settings.clone();
+        settings.blossom_url = "https://pictures.agency.be".into();
+        h.store.save_settings(settings).unwrap();
+        assert!(h
+            .store
+            .save_profile_with_picture(profile(), false, Some(attachment.id.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("Blossom server"));
+        h.store.save_settings(original_settings).unwrap();
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        reopened.unlock_identity().unwrap();
+        std::fs::write(
+            h.dir
+                .path()
+                .join("images")
+                .join(format!("{}.{}", job.digest, job.extension)),
+            b"corrupt",
+        )
+        .unwrap();
+        assert!(reopened
+            .save_profile_with_picture(profile(), false, Some(attachment.id))
+            .unwrap_err()
+            .to_string()
+            .contains("missing or corrupted"));
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn profile_picture_save_checkpoints_acceptance_and_persists_denial_for_exact_retry() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut settings = h.store.settings.clone();
+        settings.blossom_url = "https://pictures.agency.be/".into();
+        h.store.save_settings(settings).unwrap();
+        let path = h.dir.path().join("original.png");
+        image::DynamicImage::new_rgba8(3, 2)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let shared = Mutex::new(h.store);
+        let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path.clone())))
+            .unwrap()
+            .unwrap();
+        h.store = shared.into_inner().unwrap();
+        let image = h
+            .store
+            .rows::<ImageJob>("profile_pictures")
+            .unwrap()
+            .remove(0);
+        let prepared = h.store.cache.read(&image).unwrap();
+        std::fs::remove_file(path).unwrap();
+        h.data.lock().unwrap().profile_image_denied = true;
+        let mut edited = profile();
+        edited.picture = Some("data:untrusted frontend preview is not the final URL".into());
+        let state = h
+            .store
+            .save_profile_with_picture(edited, false, Some(attachment.id.clone()))
+            .unwrap();
+        assert_eq!(state.profile.unwrap().picture, Some(image.url.clone()));
+        assert!(state.onboarded);
+        let delivery = state
+            .deliveries
+            .iter()
+            .find(|d| d.status == "pending-images")
+            .unwrap();
+        assert_eq!(delivery.kind, "profile");
+        let id = delivery.id.clone();
+        let error = delivery.error.as_ref().unwrap();
+        for text in [
+            "Profile accepted",
+            "https://pictures.agency.be/",
+            "403",
+            "retry this exact delivery",
+            "kind-0",
+            "no fallback",
+        ] {
+            assert!(error.contains(text), "{error}");
+        }
+        assert!(h
+            .store
+            .rows::<ImageJob>("profile_pictures")
+            .unwrap()
+            .is_empty());
+        let raw: String = h
+            .store
+            .db
+            .query_row("SELECT raw FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        let event = Event::from_json(&raw).unwrap();
+        assert_eq!(event.kind, Kind::Metadata);
+        assert!(
+            nostr::tags(&event).is_empty(),
+            "No fabricated listing or image tags"
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&event.content).unwrap()["picture"],
+            image.url
+        );
+        assert!(h
+            .store
+            .save_profile_with_picture(profile(), false, Some(attachment.id))
+            .is_err());
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        assert!(reopened
+            .client_state()
+            .unwrap()
+            .deliveries
+            .iter()
+            .any(|d| d.id == id && d.status == "pending-images"));
+        reopened.unlock_identity().unwrap();
+        let mut settings = reopened.settings.clone();
+        settings.blossom_url = "https://different.agency.be".into();
+        reopened.save_settings(settings).unwrap();
+        let state = reopened.retry_deliveries(vec![id.clone()]).unwrap();
+        assert!(state
+            .deliveries
+            .iter()
+            .any(|d| d.id == id && d.status == "pending-images"));
+        h.data.lock().unwrap().profile_image_denied = false;
+        let state = reopened.retry_deliveries(vec![id.clone()]).unwrap();
+        assert!(state
+            .deliveries
+            .iter()
+            .any(|d| d.id == id && d.status == "accepted" && d.error.is_none()));
+        let unchanged: String = reopened
+            .db
+            .query_row("SELECT raw FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unchanged, raw);
+        assert_eq!(reopened.cache.read(&image).unwrap(), prepared);
+        let data = h.data.lock().unwrap();
+        assert_eq!(
+            data.sent.len(),
+            1,
+            "Image retries must never republish or re-sign the profile"
+        );
+        assert_eq!(
+            data.trace,
+            [
+                format!("event:{id}"),
+                format!("put:{}", image.digest),
+                format!("put:{}", image.digest),
+                format!("put:{}", image.digest)
+            ]
+        );
+    }
+    #[test]
+    fn initial_profile_images_hold_onboarding_across_restart_until_upload_completes() {
+        for already_onboarded in [false, true] {
+            let mut h = Harness::new();
+            if already_onboarded {
+                h.ready();
+            } else {
+                h.store.create_identity().unwrap();
+                h.store.export_to(&h.dir.path().join("key.txt")).unwrap();
+            }
+            let path = h.dir.path().join("picture.png");
+            image::DynamicImage::new_rgba8(3, 2)
+                .save_with_format(&path, image::ImageFormat::Png)
+                .unwrap();
+            let shared = Mutex::new(h.store);
+            let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+                .unwrap()
+                .unwrap();
+            h.store = shared.into_inner().unwrap();
+            h.data.lock().unwrap().profile_image_denied = true;
+            let state = h
+                .store
+                .save_profile_with_picture(profile(), true, Some(attachment.id))
+                .unwrap();
+            assert!(state.terms_accepted);
+            assert_eq!(state.onboarded, already_onboarded);
+            assert!(
+                state.profile.is_some(),
+                "The accepted profile must remain available for repair"
+            );
+            let delivery = state
+                .deliveries
+                .iter()
+                .find(|d| d.status == "pending-images")
+                .unwrap();
+            let id = delivery.id.clone();
+            let original_profile = state.profile;
+            assert_eq!(h.store.client_state().unwrap().onboarded, already_onboarded);
+            let mut reopened = Store::init(
+                Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+                Cache::new(h.dir.path().join("images")).unwrap(),
+                Box::new(h.vault.clone()),
+                Box::new(FakeRelay(h.data.clone())),
+                Box::new(FakeUploader(h.data.clone())),
+            )
+            .unwrap();
+            let state = reopened.client_state().unwrap();
+            assert!(state.identity.locked);
+            assert_eq!(state.onboarded, already_onboarded);
+            assert_eq!(state.profile, original_profile);
+            reopened.unlock_identity().unwrap();
+            let state = reopened.retry_deliveries(vec![id.clone()]).unwrap();
+            assert_eq!(state.onboarded, already_onboarded);
+            assert!(state
+                .deliveries
+                .iter()
+                .any(|d| d.id == id && d.status == "pending-images"));
+            h.data.lock().unwrap().profile_image_denied = false;
+            let state = reopened.retry_deliveries(vec![id.clone()]).unwrap();
+            assert!(state.onboarded);
+            assert_eq!(state.profile, original_profile);
+            assert!(state
+                .deliveries
+                .iter()
+                .any(|d| d.id == id && d.status == "accepted"));
+            assert_eq!(
+                h.data.lock().unwrap().sent.len(),
+                1,
+                "Image retries must not resend metadata"
+            );
+        }
+    }
+    #[test]
+    fn cancelling_profile_images_preserves_audit_releases_cache_and_unblocks_profile_repair() {
+        for already_onboarded in [false, true] {
+            let mut h = Harness::new();
+            if already_onboarded {
+                h.ready();
+            } else {
+                h.store.create_identity().unwrap();
+                h.store.export_to(&h.dir.path().join("key.txt")).unwrap();
+            }
+            let path = h.dir.path().join("picture.png");
+            image::DynamicImage::new_rgba8(3, 2)
+                .save_with_format(&path, image::ImageFormat::Png)
+                .unwrap();
+            let shared = Mutex::new(h.store);
+            let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+                .unwrap()
+                .unwrap();
+            h.store = shared.into_inner().unwrap();
+            h.data.lock().unwrap().profile_image_denied = true;
+            let state = h
+                .store
+                .save_profile_with_picture(profile(), true, Some(attachment.id))
+                .unwrap();
+            assert_eq!(state.onboarded, already_onboarded);
+            let id = state
+                .deliveries
+                .iter()
+                .find(|d| d.status == "pending-images")
+                .unwrap()
+                .id
+                .clone();
+            let published_profile = state.profile;
+            let (raw, value): (String, String) = h
+                .store
+                .db
+                .query_row("SELECT raw,value FROM outbox WHERE id=?1", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            let mut expected_job: Value = serde_json::from_str(&value).unwrap();
+            let pending: Pending = serde_json::from_str(&value).unwrap();
+            let image = &pending.images[0];
+            assert!(h.store.protected().unwrap().contains(&image.digest));
+            assert!(h.store.save_profile(profile(), false).is_err());
+            let original_key = h.store.unlocked().unwrap().secret_key().to_secret_hex();
+            let original_vault = h.vault.0.lock().unwrap().clone();
+            let original_trace = h.data.lock().unwrap().trace.clone();
+            let original_queries = h.data.lock().unwrap().queries.clone();
+            let state = h.store.cancel_profile_upload(id.clone()).unwrap();
+            assert!(
+                state.onboarded,
+                "Explicit cancellation completes initial onboarding"
+            );
+            assert_eq!(
+                state.profile, published_profile,
+                "Cancellation never rolls back the public profile"
+            );
+            let cancelled = state.deliveries.iter().find(|d| d.id == id).unwrap();
+            assert_eq!(cancelled.kind, "profile");
+            assert_eq!(cancelled.status, "cancelled-images");
+            let error = cancelled.error.as_ref().unwrap();
+            assert!(
+                error.contains("profile remains public")
+                    && error.contains("picture URL may not load")
+            );
+            let (unchanged_raw, updated): (String, String) = h
+                .store
+                .db
+                .query_row("SELECT raw,value FROM outbox WHERE id=?1", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(unchanged_raw, raw);
+            expected_job["status"] = json!("cancelled-images");
+            expected_job["error"] = json!(error);
+            assert_eq!(serde_json::from_str::<Value>(&updated).unwrap(), expected_job,
+                "Only status and its explanation change; signed bytes, destinations and image job stay immutable");
+            assert!(!h.store.has_pending("@profile").unwrap());
+            assert!(!h.store.protected().unwrap().contains(&image.digest));
+            assert!(
+                h.store.cache.read(image).is_ok(),
+                "Cancellation releases protection, not the file itself"
+            );
+            assert_eq!(
+                h.store.unlocked().unwrap().secret_key().to_secret_hex(),
+                original_key
+            );
+            assert_eq!(*h.vault.0.lock().unwrap(), original_vault);
+            let state = h.store.retry_deliveries(vec![id.clone()]).unwrap();
+            assert_eq!(state.profile, published_profile);
+            assert!(state
+                .deliveries
+                .iter()
+                .any(|d| d.id == id && d.status == "cancelled-images"));
+            assert_eq!(h.data.lock().unwrap().trace, original_trace);
+            assert_eq!(h.data.lock().unwrap().queries, original_queries);
+            let mut reopened = Store::init(
+                Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+                Cache::new(h.dir.path().join("images")).unwrap(),
+                Box::new(h.vault.clone()),
+                Box::new(FakeRelay(h.data.clone())),
+                Box::new(FakeUploader(h.data.clone())),
+            )
+            .unwrap();
+            let state = reopened.client_state().unwrap();
+            assert!(state.onboarded);
+            assert_eq!(state.profile, published_profile);
+            assert!(state
+                .deliveries
+                .iter()
+                .any(|d| d.id == id && d.status == "cancelled-images"));
+            reopened.unlock_identity().unwrap();
+            let mut settings = reopened.settings.clone();
+            settings.blossom_url = "https://replacement.agency.be".into();
+            reopened.save_settings(settings).unwrap();
+            let mut repaired = published_profile.unwrap();
+            repaired.phone.clear();
+            repaired.picture = None;
+            let state = reopened.save_profile(repaired.clone(), false).unwrap();
+            assert_eq!(state.profile, Some(repaired.clone()));
+            assert!(state.onboarded);
+            let trace = h.data.lock().unwrap().trace.clone();
+            let state = reopened.retry_deliveries(vec![id.clone()]).unwrap();
+            assert_eq!(state.profile, Some(repaired));
+            assert_eq!(h.data.lock().unwrap().trace, trace);
+            assert_eq!(
+                h.data.lock().unwrap().sent.len(),
+                2,
+                "Only explicit repair creates a new signed profile"
+            );
+            let (retained_raw, retained): (String, String) = reopened
+                .db
+                .query_row("SELECT raw,value FROM outbox WHERE id=?1", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            assert_eq!(retained_raw, raw);
+            assert_eq!(
+                serde_json::from_str::<Value>(&retained).unwrap(),
+                expected_job
+            );
+            assert_eq!(
+                reopened.unlocked().unwrap().secret_key().to_secret_hex(),
+                original_key
+            );
+            assert_eq!(*h.vault.0.lock().unwrap(), original_vault);
+        }
+    }
+    #[test]
+    fn profile_upload_cancellation_refuses_other_accounts_locked_unknown_and_terminal_jobs() {
+        let mut h = Harness::new();
+        h.ready();
+        let accepted = h.store.client_state().unwrap().deliveries[0].id.clone();
+        assert!(h.store.cancel_profile_upload(accepted).is_err());
+        assert!(h
+            .store
+            .cancel_profile_upload("unknown-private-delivery".into())
+            .is_err());
+        let path = h.dir.path().join("picture.png");
+        image::DynamicImage::new_rgb8(2, 3)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let shared = Mutex::new(h.store);
+        let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+            .unwrap()
+            .unwrap();
+        h.store = shared.into_inner().unwrap();
+        h.data.lock().unwrap().profile_image_denied = true;
+        let state = h
+            .store
+            .save_profile_with_picture(profile(), false, Some(attachment.id))
+            .unwrap();
+        let id = state
+            .deliveries
+            .iter()
+            .find(|d| d.status == "pending-images")
+            .unwrap()
+            .id
+            .clone();
+        let original_secret = h
+            .store
+            .unlocked()
+            .unwrap()
+            .secret_key()
+            .to_bech32()
+            .unwrap();
+        let before: String = h
+            .store
+            .db
+            .query_row("SELECT value FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        h.store.keys = None;
+        assert!(h.store.cancel_profile_upload(id.clone()).is_err());
+        h.store.unlock_identity().unwrap();
+        h.store.logout().unwrap();
+        h.store.create_identity().unwrap();
+        assert!(h
+            .store
+            .cancel_profile_upload(id.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("this identity"));
+        h.store.login_identity(&original_secret, "").unwrap();
+        let unchanged: String = h
+            .store
+            .db
+            .query_row("SELECT value FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(unchanged, before);
+        let mut unaccepted: Pending = serde_json::from_str(&before).unwrap();
+        unaccepted.accepted = false;
+        h.store.update_job(&id, &unaccepted).unwrap();
+        assert!(
+            h.store.cancel_profile_upload(id.clone()).is_err(),
+            "Status alone is not evidence of acceptance"
+        );
+        let unchanged: String = h
+            .store
+            .db
+            .query_row("SELECT value FROM outbox WHERE id=?1", [&id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&unchanged).unwrap(),
+            serde_json::to_value(&unaccepted).unwrap()
+        );
+        h.store
+            .update_job(&id, &serde_json::from_str::<Pending>(&before).unwrap())
+            .unwrap();
+        h.store.cancel_profile_upload(id.clone()).unwrap();
+        assert!(
+            h.store.cancel_profile_upload(id).is_err(),
+            "Cancellation only accepts pending-images jobs"
+        );
+    }
+    #[test]
+    fn profile_picture_rejection_and_uncertain_send_never_upload_early() {
+        for rejected in [true, false] {
+            let mut h = Harness::new();
+            h.ready();
+            let before = h.store.account().unwrap().profile;
+            let path = h.dir.path().join("picture.jpg");
+            image::DynamicImage::new_rgb8(3, 2)
+                .save_with_format(&path, image::ImageFormat::Jpeg)
+                .unwrap();
+            let shared = Mutex::new(h.store);
+            let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+                .unwrap()
+                .unwrap();
+            h.store = shared.into_inner().unwrap();
+            {
+                let mut data = h.data.lock().unwrap();
+                data.rejected = rejected;
+                data.uncertain = !rejected;
+                data.accepted_uncertain = !rejected;
+            }
+            let state = h
+                .store
+                .save_profile_with_picture(profile(), false, Some(attachment.id))
+                .unwrap();
+            assert_eq!(state.profile, before);
+            let delivery = state
+                .deliveries
+                .iter()
+                .find(|d| d.status != "accepted")
+                .unwrap();
+            assert_eq!(
+                delivery.status,
+                if rejected { "rejected" } else { "failed" }
+            );
+            assert_eq!(h.data.lock().unwrap().trace.len(), 1);
+            let before: String = h
+                .store
+                .db
+                .query_row(
+                    "SELECT value FROM outbox WHERE id=?1",
+                    [&delivery.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(h.store.cancel_profile_upload(delivery.id.clone()).is_err());
+            let unchanged: String = h
+                .store
+                .db
+                .query_row(
+                    "SELECT value FROM outbox WHERE id=?1",
+                    [&delivery.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                unchanged, before,
+                "Rejected and uncertain deliveries cannot be cancelled"
+            );
+            assert_eq!(h.data.lock().unwrap().trace.len(), 1);
+            if !rejected {
+                let state = h.store.retry_deliveries(vec![delivery.id.clone()]).unwrap();
+                assert!(state.deliveries.iter().all(|d| d.status == "accepted"));
+                assert_eq!(h.data.lock().unwrap().sent.len(), 1);
+                assert_eq!(h.data.lock().unwrap().trace.len(), 2);
+            }
+        }
+    }
+    #[test]
+    fn persisted_profile_picture_still_requires_export_terms_and_a_fresh_profile_read() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        let path = h.dir.path().join("picture.png");
+        image::DynamicImage::new_rgb8(2, 3)
+            .save_with_format(&path, image::ImageFormat::Png)
+            .unwrap();
+        let shared = Mutex::new(h.store);
+        let attachment = Store::select_profile_picture_shared(&shared, || Ok(Some(path)))
+            .unwrap()
+            .unwrap();
+        h.store = shared.into_inner().unwrap();
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        assert!(reopened
+            .save_profile_with_picture(profile(), true, Some(attachment.id.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("Unlock"));
+        reopened.unlock_identity().unwrap();
+        assert!(reopened
+            .save_profile_with_picture(profile(), true, Some(attachment.id.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("Export"));
+        reopened.export_to(&h.dir.path().join("key.txt")).unwrap();
+        assert!(reopened
+            .save_profile_with_picture(profile(), false, Some(attachment.id.clone()))
+            .unwrap_err()
+            .to_string()
+            .contains("acceptance"));
+        h.data.lock().unwrap().read_failure = true;
+        assert!(reopened
+            .save_profile_with_picture(profile(), true, Some(attachment.id.clone()))
+            .is_err());
+        assert!(reopened.client_state().unwrap().deliveries.is_empty());
+        assert_eq!(
+            reopened.rows::<ImageJob>("profile_pictures").unwrap().len(),
+            1
+        );
+        assert!(h.data.lock().unwrap().trace.is_empty());
+        h.data.lock().unwrap().read_failure = false;
+        let state = reopened
+            .save_profile_with_picture(profile(), false, Some(attachment.id))
+            .unwrap();
+        assert!(state.terms_accepted && state.onboarded);
+        assert_eq!(state.deliveries[0].status, "accepted");
+        assert_eq!(h.data.lock().unwrap().trace.len(), 2);
+    }
+    #[test]
     fn export_terms_and_profile_gates_fail_closed() {
         let mut h = Harness::new();
         assert!(h.store.save_profile(profile(), true).is_err());
@@ -2517,6 +4625,31 @@ mod tests {
         h.store.deliver(&event.id.to_hex()).unwrap();
         let state = h.store.client_state().unwrap();
         assert_eq!(state.deliveries[0].status, "pending-images");
+        let before: String = h
+            .store
+            .db
+            .query_row(
+                "SELECT value FROM outbox WHERE id=?1",
+                [event.id.to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(h.store.cancel_profile_upload(event.id.to_hex()).is_err());
+        let unchanged: String = h
+            .store
+            .db
+            .query_row(
+                "SELECT value FROM outbox WHERE id=?1",
+                [event.id.to_hex()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            unchanged, before,
+            "Accepted listing image jobs cannot be cancelled as profile uploads"
+        );
+        assert!(h.store.has_pending("one").unwrap());
+        assert!(h.store.protected().unwrap().contains(&job.digest));
         let state = h.store.retry_deliveries(vec![event.id.to_hex()]).unwrap();
         assert_eq!(state.deliveries[0].status, "accepted");
         let data = h.data.lock().unwrap();
@@ -2689,6 +4822,98 @@ mod tests {
         assert!(h.store.baseline("extra").unwrap().is_some());
     }
     #[test]
+    fn language_chosen_is_false_until_even_unchanged_defaults_are_saved() {
+        let mut h = Harness::new();
+        let state = h.store.client_state().unwrap();
+        assert_eq!(state.settings, Settings::default());
+        assert!(!state.language_chosen);
+        let json = serde_json::to_value(&state).unwrap();
+        assert_eq!(json["languageChosen"], false);
+        assert!(json.get("language_chosen").is_none());
+        assert_eq!(
+            json["settings"],
+            json!({
+                "relayUrl": "wss://relay.vastgoed.net",
+                "profileRelayUrl": "wss://relay.damus.io",
+                "blossomUrl": "https://blossom.vastgoed.net",
+                "language": "nl"
+            })
+        );
+
+        let state = h.store.save_settings(state.settings).unwrap();
+        assert!(state.language_chosen);
+        assert_eq!(state.settings, Settings::default());
+        assert_eq!(
+            serde_json::to_value(&state).unwrap()["languageChosen"],
+            true
+        );
+        assert!(h.store.client_state().unwrap().language_chosen);
+    }
+    #[test]
+    fn language_chosen_stays_false_after_settings_validation_failures() {
+        let mut h = Harness::new();
+        for field in [
+            "relay",
+            "profile_relay",
+            "blossom",
+            "blossom_path",
+            "language",
+        ] {
+            let mut settings = Settings::default();
+            match field {
+                "relay" => settings.relay_url = "http://relay.example.com".into(),
+                "profile_relay" => settings.profile_relay_url = "http://relay.example.com".into(),
+                "blossom" => settings.blossom_url = "http://blossom.example.com".into(),
+                "blossom_path" => settings.blossom_url = "https://blossom.example.com/path".into(),
+                "language" => settings.language = "es".into(),
+                _ => unreachable!(),
+            }
+            assert!(h.store.save_settings(settings).is_err(), "{field}");
+            let state = h.store.client_state().unwrap();
+            assert!(!state.language_chosen, "{field}");
+            assert_eq!(state.settings, Settings::default());
+        }
+    }
+    #[test]
+    fn language_chosen_uses_existing_settings_and_survives_logout_and_reopen() {
+        for language in ["nl", "fr", "en", "de"] {
+            let h = Harness::new();
+            let settings = Settings {
+                language: language.into(),
+                ..Settings::default()
+            };
+            h.store
+                .db
+                .execute(
+                    "INSERT INTO config VALUES('settings',?1)",
+                    [serde_json::to_string(&settings).unwrap()],
+                )
+                .unwrap();
+            assert!(h.store.client_state().unwrap().language_chosen);
+            for _ in 0..2 {
+                let mut reopened = Store::init(
+                    Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+                    Cache::new(h.dir.path().join("images")).unwrap(),
+                    Box::new(h.vault.clone()),
+                    Box::new(FakeRelay(h.data.clone())),
+                    Box::new(FakeUploader(h.data.clone())),
+                )
+                .unwrap();
+                let state = reopened.client_state().unwrap();
+                assert!(state.language_chosen);
+                assert_eq!(state.settings, settings);
+                assert!(reopened.create_identity().unwrap().language_chosen);
+                let state = reopened.logout().unwrap();
+                assert!(state.language_chosen);
+                assert!(state.identity.public_key.is_none());
+                assert_eq!(state.settings, settings);
+            }
+            let data = h.data.lock().unwrap();
+            assert!(data.queries.is_empty());
+            assert!(data.sent.is_empty());
+        }
+    }
+    #[test]
     fn changed_delivery_targets_invalidate_old_approvals() {
         let mut h = Harness::new();
         h.ready();
@@ -2826,5 +5051,117 @@ mod tests {
             .sent
             .iter()
             .all(|e| e.kind == Kind::Metadata && e.as_json() == original));
+    }
+    #[test]
+    fn accepted_but_unacknowledged_profile_blocks_second_publish_until_exact_id_is_reconciled() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        h.store.export_to(&h.dir.path().join("key.txt")).unwrap();
+        {
+            let mut data = h.data.lock().unwrap();
+            data.uncertain = true;
+            data.accepted_uncertain = true;
+        }
+        let state = h.store.save_profile(profile(), true).unwrap();
+        assert!(!state.onboarded);
+        assert_eq!(state.deliveries[0].status, "failed");
+        let id = state.deliveries[0].id.clone();
+        let original = h.data.lock().unwrap().sent[0].as_json();
+        let queries = h.data.lock().unwrap().queries.len();
+        // The relay already has equal metadata, but Publish must not bypass the outbox.
+        for unavailable in [false, true] {
+            h.data.lock().unwrap().read_failure = unavailable;
+            let error = h.store.save_profile(profile(), false).unwrap_err();
+            assert!(error.to_string().contains("retry that exact delivery"));
+            assert_eq!(h.data.lock().unwrap().queries.len(), queries);
+            let state = h.store.client_state().unwrap();
+            assert!(!state.onboarded);
+            assert_eq!(state.deliveries.len(), 1);
+            assert_eq!(state.deliveries[0].id, id);
+            assert_eq!(state.deliveries[0].status, "failed");
+        }
+        h.data.lock().unwrap().read_failure = false;
+        let state = h.store.retry_deliveries(vec![id.clone()]).unwrap();
+        assert!(state.onboarded);
+        assert_eq!(state.profile, Some(profile()));
+        assert_eq!(state.deliveries[0].status, "accepted");
+        let data = h.data.lock().unwrap();
+        assert_eq!(data.sent.len(), 1, "reconcile by ID, never blindly resend");
+        assert_eq!(data.sent[0].as_json(), original);
+        assert_eq!(data.queries.last().unwrap()["ids"], json!([id]));
+    }
+    #[test]
+    fn unresolved_profile_remains_retryable_outside_recent_delivery_history() {
+        for rejected in [false, true] {
+            let mut h = Harness::new();
+            h.store.create_identity().unwrap();
+            h.store.export_to(&h.dir.path().join("key.txt")).unwrap();
+            {
+                let mut data = h.data.lock().unwrap();
+                data.uncertain = true;
+                data.accepted_uncertain = !rejected;
+            }
+            let state = h.store.save_profile(profile(), true).unwrap();
+            let id = state.deliveries[0].id.clone();
+            let (raw, value): (String, String) = h
+                .store
+                .db
+                .query_row("SELECT raw,value FROM outbox WHERE id=?1", [&id], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .unwrap();
+            let mut terminal: Pending = serde_json::from_str(&value).unwrap();
+            terminal.profile = None;
+            terminal.status = "accepted".into();
+            terminal.error = None;
+            for i in 0..205 {
+                terminal.status = if i % 2 == 0 {
+                    "cancelled-images"
+                } else {
+                    "accepted"
+                }
+                .into();
+                h.store
+                    .db
+                    .execute(
+                        "INSERT INTO outbox VALUES(?1,?2,?3,?4,?5)",
+                        params![
+                            h.store.public().unwrap(),
+                            format!("history-{i}"),
+                            format!("listing-{i}"),
+                            raw,
+                            serde_json::to_string(&terminal).unwrap(),
+                        ],
+                    )
+                    .unwrap();
+            }
+            let state = h.store.client_state().unwrap();
+            assert_eq!(state.deliveries.len(), 201);
+            let pending = state.deliveries.last().unwrap();
+            assert_eq!(pending.id, id);
+            assert_eq!(pending.kind, "profile");
+            assert_eq!(pending.status, "failed");
+            {
+                let mut data = h.data.lock().unwrap();
+                data.uncertain = false;
+                data.rejected = rejected;
+            }
+            let state = h.store.retry_deliveries(vec![id.clone()]).unwrap();
+            assert_eq!(state.onboarded, !rejected);
+            let outcome = state.deliveries.iter().find(|d| d.id == id).unwrap();
+            assert_eq!(
+                outcome.status,
+                if rejected { "rejected" } else { "accepted" }
+            );
+            if rejected {
+                assert_eq!(outcome.error.as_deref(), Some("restricted: rejected"));
+            }
+            assert_eq!(
+                state.deliveries.len(),
+                201,
+                "include this retry's terminal outcome"
+            );
+            assert_eq!(h.store.client_state().unwrap().deliveries.len(), 200);
+        }
     }
 }

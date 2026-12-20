@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import registry from "./publication-registry.json";
+import { translate } from "./i18n";
 import {
   applicableFields,
   availabilityValue,
@@ -191,6 +192,104 @@ describe("publication registry", () => {
 });
 
 describe("publication captions and details", () => {
+  it.each<Language>(["en", "nl", "fr", "de"])(
+    "uses clear listing captions and consistent field aliases in %s",
+    (language) => {
+      const captions = {
+        en: {
+          title: "Listing title",
+          description: "Listing description",
+          price: "Asking price",
+          amount: "Price amount",
+          currency: "Currency code",
+          location: "Public location",
+          reference: "Public listing reference",
+          images: "Listing photo links (first is cover)",
+        },
+        nl: {
+          title: "Advertentietitel",
+          description: "Advertentiebeschrijving",
+          price: "Vraagprijs",
+          amount: "Prijsbedrag",
+          currency: "Valutacode",
+          location: "Openbare locatie",
+          reference: "Openbare advertentiereferentie",
+          images: "Links naar advertentiefoto\u2019s (eerste is omslagfoto)",
+        },
+        fr: {
+          title: "Titre de l\u2019annonce",
+          description: "Description de l\u2019annonce",
+          price: "Prix demand\u00e9",
+          amount: "Montant du prix",
+          currency: "Code de devise",
+          location: "Localisation publique",
+          reference: "R\u00e9f\u00e9rence publique de l\u2019annonce",
+          images: "Liens des photos de l\u2019annonce (premi\u00e8re en couverture)",
+        },
+        de: {
+          title: "Angebotstitel",
+          description: "Angebotsbeschreibung",
+          price: "Angebotspreis",
+          amount: "Preisbetrag",
+          currency: "W\u00e4hrungscode",
+          location: "\u00d6ffentlicher Standort",
+          reference: "\u00d6ffentliche Angebotsreferenz",
+          images: "Links zu Angebotsfotos (erstes ist Titelbild)",
+        },
+      }[language];
+      for (const [key, caption] of Object.entries(captions)) {
+        expect(fieldLabel(key, language)).toBe(caption);
+        expect(fieldLabel(`facts.${key}`, language)).toBe(caption);
+        expect(translate(language, key as keyof typeof captions)).toBe(caption);
+      }
+      for (const key of ["amount", "currency", "frequency"]) {
+        expect(fieldLabel(`price.${key}`, language)).toBe(
+          fieldLabel(key, language),
+        );
+      }
+      expect(translate(language, "scanWebsite")).toBe(
+        {
+          en: "Website URL to scan",
+          nl: "Website-URL om te scannen",
+          fr: "URL du site web \u00e0 analyser",
+          de: "URL der zu scannenden Website",
+        }[language],
+      );
+    },
+  );
+
+  it.each<Language>(["en", "nl", "fr", "de"])(
+    "makes units explicit without changing registry metadata in %s",
+    (language) => {
+      expect(fieldLabel("living_area", language)).toContain("m\u00b2");
+      expect(fieldLabel("plot_area", language)).toContain("m\u00b2");
+      expect(fieldLabel("energy_score", language)).toContain("kWh/m\u00b2/");
+      expect(fieldLabel("floor", language)).toContain("= 0");
+      for (const key of [
+        "energy_score",
+        "minimum_lease_months",
+        "deposit",
+        "service_charges",
+        "floor",
+        "unit",
+      ]) {
+        expect(fieldLabel(`facts.${key}`, language)).toBe(
+          fieldLabel(key, language),
+        );
+        const field = registry.fields.find((f) => f.key === key)!;
+        expect(fieldLabel(key, language)).not.toBe(field.label);
+        expect(publicationFields.find((f) => f.key === key)).toBe(field);
+      }
+      expect(fieldLabel("unit", "en")).toBe("Apartment or unit number");
+      expect(fieldLabel("minimum_lease_months", "en")).toBe(
+        "Minimum lease duration (months)",
+      );
+      expect(fieldLabel("deposit", "en")).toBe(
+        "Rental deposit (listing currency)",
+      );
+    },
+  );
+
   it.each<Language>(["en", "nl", "fr", "de"])(
     "provides friendly core captions in %s and catalogue fallbacks",
     (language) => {

@@ -3,7 +3,8 @@ use ::nostr::{Event, EventBuilder, JsonUtil, Keys, Kind, Tag, Timestamp};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, HashSet},
-    net::TcpStream,
+    io::{self, Read, Write},
+    net::{SocketAddr, TcpStream},
     time::{Duration, Instant},
 };
 use tungstenite::{
@@ -709,7 +710,94 @@ pub(crate) trait Relay: Send {
     fn send(&mut self, relay: &str, event: &Event) -> Result<Outcome>;
 }
 pub(crate) struct LiveRelay;
-type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
+type Socket = WebSocket<MaybeTlsStream<DeadlineStream>>;
+type TransportResult<T> = std::result::Result<T, TransportFailure>;
+
+#[derive(Debug)]
+struct TransportFailure {
+    error: crate::Error,
+    transient: bool,
+}
+impl From<crate::Error> for TransportFailure {
+    fn from(error: crate::Error) -> Self {
+        Self {
+            error,
+            transient: false,
+        }
+    }
+}
+impl From<tungstenite::Error> for TransportFailure {
+    fn from(error: tungstenite::Error) -> Self {
+        let transient = match &error {
+            tungstenite::Error::Io(error) => matches!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::TimedOut
+                    | io::ErrorKind::WouldBlock
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+            ),
+            tungstenite::Error::ConnectionClosed => true,
+            tungstenite::Error::Protocol(
+                tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+            ) => true,
+            tungstenite::Error::Http(response) => {
+                matches!(response.status().as_u16(), 502 | 503 | 504)
+            }
+            _ => false,
+        };
+        Self {
+            error: fail(format!("Relay transport failed: {error}")),
+            transient,
+        }
+    }
+}
+fn retry_transient<T>(mut attempt: impl FnMut() -> TransportResult<T>) -> TransportResult<T> {
+    match attempt() {
+        Err(error) if error.transient => attempt(),
+        result => result,
+    }
+}
+
+// Recompute timeouts at every underlying I/O, including TLS/WS handshake reads.
+// A peer sending a trickle of bytes must not extend an absolute attempt deadline.
+#[derive(Debug)]
+struct DeadlineStream {
+    stream: TcpStream,
+    deadline: Instant,
+}
+impl DeadlineStream {
+    fn remaining(&self) -> io::Result<Duration> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Relay deadline exceeded",
+            ))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.stream.set_read_timeout(Some(self.remaining()?))?;
+        self.stream.read(buf)
+    }
+}
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.stream.set_write_timeout(Some(self.remaining()?))?;
+        self.stream.flush()
+    }
+}
 fn handshake_request(url: &Url) -> Result<Request> {
     let mut request = url
         .as_str()
@@ -726,49 +814,104 @@ fn handshake_request(url: &Url) -> Result<Request> {
     headers.insert("Accept", HeaderValue::from_static("*/*"));
     Ok(request)
 }
-fn connect(relay: &str) -> Result<Socket> {
+fn connect(relay: &str, deadline: Instant) -> TransportResult<Socket> {
     let url = relay_url(relay)?;
     let host = url.host_str().ok_or_else(|| fail("Missing relay host"))?;
-    let ips = crate::net::resolve_public(host, Instant::now() + Duration::from_secs(5))?;
-    let mut stream = None;
+    let connect_deadline = deadline.min(Instant::now() + Duration::from_secs(15));
+    let ips = crate::net::resolve_public(host, connect_deadline)?;
+    let mut socket = connect_addresses(&url, &ips, connect_deadline)?;
+    match socket.get_mut() {
+        MaybeTlsStream::Plain(stream) => {
+            stream.deadline = deadline.min(Instant::now() + Duration::from_secs(30))
+        }
+        MaybeTlsStream::Rustls(stream) => {
+            stream.sock.deadline = deadline.min(Instant::now() + Duration::from_secs(30))
+        }
+        _ => return Err(fail("Unsupported relay TLS stream").into()),
+    }
+    Ok(socket)
+}
+fn connect_addresses(url: &Url, ips: &[SocketAddr], deadline: Instant) -> TransportResult<Socket> {
+    let mut last = TransportFailure::from(tungstenite::Error::Io(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Relay connection deadline exceeded",
+    )));
     for ip in ips {
-        if let Ok(s) = TcpStream::connect_timeout(&ip, Duration::from_secs(4)) {
-            stream = Some(s);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
             break;
         }
+        let address_deadline = Instant::now() + remaining.min(Duration::from_secs(4));
+        let result = (|| {
+            let stream = TcpStream::connect_timeout(
+                ip,
+                address_deadline.saturating_duration_since(Instant::now()),
+            )
+            .map_err(tungstenite::Error::Io)?;
+            let stream = DeadlineStream {
+                stream,
+                deadline: address_deadline,
+            };
+            let config = tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(32768))
+                .max_frame_size(Some(32768));
+            tungstenite::client_tls_with_config(handshake_request(url)?, stream, Some(config), None)
+                .map(|(socket, _)| socket)
+                .map_err(|error| match error {
+                    tungstenite::HandshakeError::Failure(error) => TransportFailure::from(error),
+                    tungstenite::HandshakeError::Interrupted(_) => {
+                        // Blocking socket timeouts can surface as WouldBlock, which
+                        // tungstenite exposes as an interrupted handshake.
+                        tungstenite::Error::Io(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Relay handshake timed out",
+                        ))
+                        .into()
+                    }
+                })
+        })();
+        match result {
+            Ok(socket) => return Ok(socket),
+            Err(error) if error.transient => last = error,
+            Err(error) => return Err(error),
+        }
     }
-    let stream = stream.ok_or_else(|| fail("Cannot connect to relay"))?;
-    stream.set_read_timeout(Some(Duration::from_secs(15)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let config = tungstenite::protocol::WebSocketConfig::default()
-        .max_message_size(Some(32768))
-        .max_frame_size(Some(32768));
-    tungstenite::client_tls_with_config(handshake_request(&url)?, stream, Some(config), None)
-        .map(|(socket, _)| socket)
-        .map_err(|error| {
-            fail(format!(
-                "Relay TLS/WebSocket handshake failed for {host}: {error}"
-            ))
-        })
+    Err(last)
 }
 fn read<S: std::io::Read + std::io::Write>(
     socket: &mut WebSocket<S>,
     deadline: Instant,
-) -> Result<Value> {
+) -> TransportResult<Value> {
     loop {
         if Instant::now() >= deadline {
-            return Err(fail(
-                "Relay timed out; delivery is uncertain and must be reconciled by ID",
-            ));
+            return Err(tungstenite::Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Relay timed out; delivery uncertain; reconcile by ID",
+            ))
+            .into());
         }
-        match socket
-            .read()
-            .map_err(|_| fail("Relay disconnected or timed out; delivery is uncertain"))?
-        {
+        match socket.read()? {
             Message::Text(s) => {
-                return serde_json::from_str(s.as_str()).map_err(|_| fail("Invalid relay message"))
+                let value: Value =
+                    serde_json::from_str(s.as_str()).map_err(|_| fail("Invalid relay message"))?;
+                if !value.is_array() || !value[0].is_string() {
+                    return Err(fail("Invalid relay message shape").into());
+                }
+                return Ok(value);
             }
-            Message::Close(_) => return Err(fail("Relay closed before confirmation")),
+            Message::Close(frame) => {
+                use tungstenite::protocol::frame::coding::CloseCode;
+                if frame.is_some_and(|frame| {
+                    !matches!(
+                        frame.code,
+                        CloseCode::Normal | CloseCode::Away | CloseCode::Error
+                    )
+                }) {
+                    return Err(fail("Relay closed for a protocol or policy failure").into());
+                }
+                return Err(tungstenite::Error::ConnectionClosed.into());
+            }
+            Message::Binary(_) => return Err(fail("Relay sent a non-text message").into()),
             _ => (),
         }
     }
@@ -776,11 +919,9 @@ fn read<S: std::io::Read + std::io::Write>(
 fn query_socket<S: std::io::Read + std::io::Write>(
     socket: &mut WebSocket<S>,
     filter: Value,
-) -> Result<Vec<Event>> {
+) -> TransportResult<Vec<Event>> {
     let id = uuid::Uuid::new_v4().simple().to_string();
-    socket
-        .send(Message::Text(json!(["REQ", id, filter]).to_string().into()))
-        .map_err(|_| fail("Relay query failed"))?;
+    socket.send(Message::Text(json!(["REQ", id, filter]).to_string().into()))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut events = Vec::new();
     loop {
@@ -797,14 +938,17 @@ fn query_socket<S: std::io::Read + std::io::Write>(
                     .map_err(|_| fail("Relay returned an invalid signature"))?;
                 events.push(event);
                 if events.len() > 100 {
-                    return Err(fail("Relay exceeded query bound; inventory is incomplete"));
+                    return Err(fail("Relay exceeded query bound; inventory is incomplete").into());
                 }
             }
             Some("EOSE") => {
+                if value.as_array().is_none_or(|value| value.len() != 2) {
+                    return Err(fail("Malformed relay EOSE").into());
+                }
                 let _ = socket.send(Message::Text(json!(["CLOSE", id]).to_string().into()));
                 return Ok(events);
             }
-            Some("CLOSED") => return Err(fail("Relay refused the read subscription")),
+            Some("CLOSED") => return Err(fail("Relay refused the read subscription").into()),
             _ => (),
         }
     }
@@ -823,7 +967,12 @@ fn send_socket<S: std::io::Read + std::io::Write>(
         .map_err(|_| fail("Relay send failed; delivery uncertain"))?;
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        let value = read(socket, deadline)?;
+        let value = read(socket, deadline).map_err(|error| {
+            fail(format!(
+                "{}; delivery uncertain; reconcile by ID",
+                error.error
+            ))
+        })?;
         if value[0] == "OK" && value[1] == event.id.to_hex() {
             return match value[2].as_bool() {
                 Some(true) => Ok(Outcome::Accepted),
@@ -842,11 +991,31 @@ fn send_socket<S: std::io::Read + std::io::Write>(
 }
 impl Relay for LiveRelay {
     fn query(&mut self, relay: &str, filter: Value) -> Result<Vec<Event>> {
-        query_socket(&mut connect(relay)?, filter)
+        let deadline = Instant::now() + Duration::from_secs(45);
+        query_with(|| connect(relay, deadline), filter).map_err(|error| error.error)
     }
     fn send(&mut self, relay: &str, event: &Event) -> Result<Outcome> {
-        send_socket(&mut connect(relay)?, event)
+        let deadline = Instant::now() + Duration::from_secs(45);
+        send_with(|| connect(relay, deadline), event)
     }
+}
+fn query_with<S: Read + Write>(
+    mut connect: impl FnMut() -> TransportResult<WebSocket<S>>,
+    filter: Value,
+) -> TransportResult<Vec<Event>> {
+    retry_transient(|| query_socket(&mut connect()?, filter.clone()))
+}
+fn send_with<S: Read + Write>(
+    connect: impl FnMut() -> TransportResult<WebSocket<S>>,
+    event: &Event,
+) -> Result<Outcome> {
+    event
+        .verify()
+        .map_err(|_| fail("Invalid stored signature"))?;
+    // Only connection establishment is retried. Once EVENT send begins, its
+    // immutable outbox ID must be reconciled before any explicit retry.
+    let mut socket = retry_transient(connect).map_err(|error| error.error)?;
+    send_socket(&mut socket, event)
 }
 pub(crate) fn latest(
     relay: &mut dyn Relay,
@@ -1219,6 +1388,435 @@ mod tests {
         (stream, thread)
     }
     #[test]
+    fn address_fallback_includes_websocket_upgrade_and_preserves_headers() {
+        use tungstenite::handshake::server::{ErrorResponse, Request, Response};
+        let failed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let healthy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addresses = [failed.local_addr().unwrap(), healthy.local_addr().unwrap()];
+        let first = std::thread::spawn(move || {
+            let (stream, _) = failed.accept().unwrap();
+            let result = tungstenite::accept_hdr(stream, |_: &Request, _: Response| {
+                let mut response = ErrorResponse::new(None);
+                *response.status_mut() = tungstenite::http::StatusCode::SERVICE_UNAVAILABLE;
+                Err(response)
+            });
+            assert!(result.is_err());
+        });
+        let second = std::thread::spawn(move || {
+            let (stream, _) = healthy.accept().unwrap();
+            let mut socket = tungstenite::accept_hdr(stream, |req: &Request, res: Response| {
+                assert_eq!(req.headers()["Host"], "relay.localhost");
+                assert_eq!(req.headers()["Cache-Control"], "no-cache");
+                assert_eq!(req.headers()["Pragma"], "no-cache");
+                assert_eq!(req.headers()["Accept"], "*/*");
+                assert_eq!(req.headers()["User-Agent"], crate::net::USER_AGENT);
+                Ok(res)
+            })
+            .unwrap();
+            assert!(matches!(socket.read().unwrap(), Message::Close(_)));
+        });
+        let mut socket = connect_addresses(
+            &Url::parse("ws://relay.localhost/").unwrap(),
+            &addresses,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap();
+        socket.close(None).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+    #[test]
+    fn handshake_deadline_bounds_stalled_tls_and_websocket_across_all_addresses() {
+        for scheme in ["ws", "wss"] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            let (release, wait) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                // Keep TCP alive but never complete TLS or HTTP upgrade.
+                let _ = wait.recv_timeout(Duration::from_secs(2));
+                drop(stream);
+            });
+            let start = Instant::now();
+            let error = connect_addresses(
+                &Url::parse(&format!("{scheme}://relay.localhost/")).unwrap(),
+                &[address; 32],
+                start + Duration::from_millis(100),
+            )
+            .unwrap_err();
+            assert!(error.transient, "{error:?}");
+            assert!(
+                start.elapsed() < Duration::from_secs(1),
+                "one deadline, not 32 timeouts"
+            );
+            release.send(()).unwrap();
+            thread.join().unwrap();
+        }
+    }
+    #[test]
+    fn tls_disconnect_falls_back_but_tls_validation_failure_stops_address_fallback() {
+        let disconnected = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let invalid = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let untouched = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        untouched.set_nonblocking(true).unwrap();
+        let addresses = [
+            disconnected.local_addr().unwrap(),
+            invalid.local_addr().unwrap(),
+            untouched.local_addr().unwrap(),
+        ];
+        let first = std::thread::spawn(move || {
+            let (mut stream, _) = disconnected.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hello = [0; 4096];
+            assert!(stream.read(&mut hello).unwrap() > 0);
+            assert_eq!(hello[0], 22, "TLS handshake, not plaintext WS");
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+        });
+        let second = std::thread::spawn(move || {
+            let (mut stream, _) = invalid.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut hello = [0; 4096];
+            assert!(stream.read(&mut hello).unwrap() > 0);
+            assert_eq!(hello[0], 22);
+            // A fatal bad_certificate TLS alert is a validation failure, not a
+            // transient transport disconnect. No trusted test certificates needed.
+            stream.write_all(&[21, 3, 3, 0, 2, 2, 42]).unwrap();
+            let _ = stream.read(&mut hello);
+        });
+        let error = connect_addresses(
+            &Url::parse("wss://relay.localhost/").unwrap(),
+            &addresses,
+            Instant::now() + Duration::from_secs(2),
+        )
+        .unwrap_err();
+        assert!(!error.transient, "{error:?}");
+        assert_eq!(
+            untouched.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        first.join().unwrap();
+        second.join().unwrap();
+    }
+    #[test]
+    fn only_narrow_transport_failures_are_retried_and_only_once() {
+        use tungstenite::{
+            error::{ProtocolError, TlsError},
+            Error,
+        };
+        for (failure, expected) in [
+            (
+                Error::Io(io::Error::new(io::ErrorKind::ConnectionReset, "reset")),
+                2,
+            ),
+            (
+                Error::Io(io::Error::new(io::ErrorKind::TimedOut, "timeout")),
+                2,
+            ),
+            (
+                Error::Io(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid certificate",
+                )),
+                1,
+            ),
+            (Error::Tls(TlsError::InvalidDnsName), 1),
+            (
+                Error::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                2,
+            ),
+            (Error::Protocol(ProtocolError::HandshakeIncomplete), 1),
+            (
+                Error::Protocol(ProtocolError::SecWebSocketAcceptKeyMismatch),
+                1,
+            ),
+            (
+                Error::Http(
+                    tungstenite::http::Response::builder()
+                        .status(401)
+                        .body(None)
+                        .unwrap(),
+                ),
+                1,
+            ),
+            (
+                Error::Http(
+                    tungstenite::http::Response::builder()
+                        .status(403)
+                        .body(None)
+                        .unwrap(),
+                ),
+                1,
+            ),
+        ] {
+            let failure = TransportFailure::from(failure);
+            let mut failure = Some(failure);
+            let mut calls = 0;
+            let result: TransportResult<()> = retry_transient(|| {
+                calls += 1;
+                Err(failure
+                    .take()
+                    .unwrap_or_else(|| TransportFailure::from(Error::ConnectionClosed)))
+            });
+            assert!(result.is_err());
+            assert_eq!(calls, expected);
+        }
+    }
+    #[test]
+    fn read_only_retry_discards_partial_events_and_requires_fresh_matching_eose() {
+        for abrupt in [false, true] {
+            let partial = event(&Keys::generate());
+            let expected = event(&Keys::generate());
+            let complete = expected.clone();
+            let filter = json!({"kinds":[30402],"limit":100});
+            let first_filter = filter.clone();
+            let (old_id, previous_id) = std::sync::mpsc::channel();
+            let (first, first_thread) = server(move |mut ws| {
+                let req = read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap();
+                assert_eq!(req[2], first_filter);
+                old_id.send(req[1].clone()).unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", req[1], partial]).to_string().into(),
+                ))
+                .unwrap();
+                if abrupt {
+                    drop(ws);
+                } else {
+                    ws.close(None).unwrap();
+                }
+            });
+            let second_filter = filter.clone();
+            let (second, second_thread) = server(move |mut ws| {
+                let req = read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap();
+                assert_eq!(req[2], second_filter);
+                let old_id = previous_id.recv_timeout(Duration::from_secs(2)).unwrap();
+                assert_ne!(req[1], old_id);
+                ws.send(Message::Text(json!(["EOSE", old_id]).to_string().into()))
+                    .unwrap();
+                ws.send(Message::Text(
+                    json!(["EVENT", req[1], complete]).to_string().into(),
+                ))
+                .unwrap();
+                ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+                    .unwrap();
+                assert_eq!(
+                    read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap()[0],
+                    "CLOSE"
+                );
+            });
+            let mut streams = vec![second, first];
+            let mut calls = 0;
+            let events = query_with(
+                || {
+                    calls += 1;
+                    Ok(
+                        tungstenite::client("ws://localhost", streams.pop().unwrap())
+                            .unwrap()
+                            .0,
+                    )
+                },
+                filter,
+            )
+            .unwrap();
+            assert_eq!(calls, 2);
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].as_json(), expected.as_json());
+            first_thread.join().unwrap();
+            second_thread.join().unwrap();
+        }
+    }
+    #[test]
+    fn unsolicited_auth_challenge_does_not_prevent_public_query_eose() {
+        let (stream, thread) = server(move |mut ws| {
+            let req = read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap();
+            ws.send(Message::Text(
+                json!(["AUTH", "challenge"]).to_string().into(),
+            ))
+            .unwrap();
+            ws.send(Message::Text(json!(["EOSE", req[1]]).to_string().into()))
+                .unwrap();
+            assert_eq!(
+                read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap(),
+                json!(["CLOSE", req[1]])
+            );
+        });
+        let mut stream = Some(stream);
+        let mut calls = 0;
+        let events = query_with(
+            || {
+                calls += 1;
+                Ok(tungstenite::client(
+                    "ws://localhost",
+                    stream.take().expect("public query must not reconnect"),
+                )
+                .unwrap()
+                .0)
+            },
+            json!({"kinds":[0]}),
+        )
+        .unwrap();
+        assert!(events.is_empty());
+        assert_eq!(calls, 1);
+        thread.join().unwrap();
+    }
+    #[test]
+    fn invalid_signature_protocol_and_auth_queries_never_retry() {
+        for mode in ["signature", "json", "shape", "eose", "closed", "policy"] {
+            let mode = mode.to_owned();
+            let (stream, thread) = server(move |mut ws| {
+                let req = read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap();
+                let message = match mode.as_str() {
+                    "signature" => {
+                        let signed = event(&Keys::generate());
+                        let mut invalid: Value = serde_json::from_str(&signed.as_json()).unwrap();
+                        invalid["content"] = json!("tampered");
+                        json!(["EVENT", req[1], invalid]).to_string()
+                    }
+                    "json" => "not json".into(),
+                    "shape" => "{}".into(),
+                    "eose" => json!(["EOSE", req[1], "extra"]).to_string(),
+                    "policy" => {
+                        ws.close(Some(tungstenite::protocol::CloseFrame {
+                            code: tungstenite::protocol::frame::coding::CloseCode::Policy,
+                            reason: "authentication required".into(),
+                        }))
+                        .unwrap();
+                        return;
+                    }
+                    _ => json!(["CLOSED", req[1], "auth-required: denied"]).to_string(),
+                };
+                ws.send(Message::Text(message.into())).unwrap();
+            });
+            let mut stream = Some(stream);
+            let mut calls = 0;
+            let error = query_with(
+                || {
+                    calls += 1;
+                    Ok(tungstenite::client(
+                        "ws://localhost",
+                        stream.take().expect("must not reconnect"),
+                    )
+                    .unwrap()
+                    .0)
+                },
+                json!({"kinds":[0]}),
+            )
+            .unwrap_err();
+            assert!(!error.transient);
+            assert_eq!(calls, 1);
+            thread.join().unwrap();
+        }
+    }
+    #[test]
+    fn publication_retries_connect_only_never_uncertain_send_or_rejection() {
+        for mode in ["accepted", "uncertain", "abrupt", "rejected"] {
+            let signed = event(&Keys::generate());
+            let expected = signed.clone();
+            let (stream, thread) = server(move |mut ws| {
+                let message = read(&mut ws, Instant::now() + Duration::from_secs(2)).unwrap();
+                assert_eq!(message[0], "EVENT");
+                assert_eq!(
+                    message[1],
+                    serde_json::from_str::<Value>(&expected.as_json()).unwrap()
+                );
+                if mode == "abrupt" {
+                    drop(ws);
+                } else if mode == "uncertain" {
+                    ws.close(None).unwrap();
+                } else {
+                    ws.send(Message::Text(
+                        json!(["OK", expected.id.to_hex(), mode == "accepted", "blocked"])
+                            .to_string()
+                            .into(),
+                    ))
+                    .unwrap();
+                }
+            });
+            let mut stream = Some(stream);
+            let mut calls = 0;
+            let result = send_with(
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        return Err(tungstenite::Error::Io(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            "temporary connect failure",
+                        ))
+                        .into());
+                    }
+                    Ok(tungstenite::client(
+                        "ws://localhost",
+                        stream.take().expect("never reconnect after EVENT"),
+                    )
+                    .unwrap()
+                    .0)
+                },
+                &signed,
+            );
+            assert_eq!(calls, 2);
+            match mode {
+                "accepted" => assert_eq!(result.unwrap(), Outcome::Accepted),
+                "rejected" => assert_eq!(result.unwrap(), Outcome::Rejected("blocked".into())),
+                _ => assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("delivery uncertain")),
+            }
+            thread.join().unwrap();
+        }
+    }
+    #[test]
+    fn invalid_publication_never_connects_and_partial_event_write_never_reconnects() {
+        struct PartialWrite(bool);
+        impl Read for PartialWrite {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a partial send must fail before reading an acknowledgement")
+            }
+        }
+        impl Write for PartialWrite {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                if self.0 {
+                    self.0 = false;
+                    Ok(bytes.len().min(3))
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "partial EVENT write",
+                    ))
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let signed = event(&Keys::generate());
+        let mut invalid: Value = serde_json::from_str(&signed.as_json()).unwrap();
+        invalid["content"] = json!("tampered");
+        let invalid = Event::from_json(invalid.to_string()).unwrap();
+        let error =
+            send_with::<PartialWrite>(|| panic!("invalid signature must not connect"), &invalid)
+                .unwrap_err();
+        assert!(error.to_string().contains("Invalid stored signature"));
+        let mut calls = 0;
+        let error = send_with(
+            || {
+                calls += 1;
+                Ok(WebSocket::from_raw_socket(
+                    PartialWrite(true),
+                    tungstenite::protocol::Role::Client,
+                    None,
+                ))
+            },
+            &signed,
+        )
+        .unwrap_err();
+        assert_eq!(calls, 1);
+        assert!(error.to_string().contains("delivery uncertain"));
+    }
+    #[test]
     fn websocket_upgrade_includes_relay_frontend_headers_without_sending_events() {
         use tungstenite::handshake::server::{ErrorResponse, Request, Response};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1286,7 +1884,7 @@ mod tests {
             ("wss://nos.lol", 0),
         ] {
             println!("Read-only WebSocket handshake: {relay}");
-            let mut socket = connect(relay).unwrap();
+            let mut socket = connect(relay, Instant::now() + Duration::from_secs(45)).unwrap();
             let events = query_socket(
                 &mut socket,
                 json!({"authors":[public],"kinds":[kind],"limit":1}),

@@ -16,6 +16,7 @@ use std::{
 };
 
 const CACHE_LIMIT: u64 = 1024 * 1024 * 1024;
+const PREVIEW_LIMIT: u64 = 1024 * 1024;
 pub(crate) fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -83,6 +84,14 @@ pub(crate) fn thumbnail(bytes: &[u8]) -> Result<String> {
         "data:image/jpeg;base64,{}",
         STANDARD.encode(out.into_inner())
     ))
+}
+pub(crate) fn fetch_preview<F: Fetch>(
+    source: &str,
+    network: impl FnOnce(&url::Url) -> Result<F>,
+) -> Result<String> {
+    let url = crate::net::https_url(source)?;
+    let reply = network(&url)?.get(&url, IMAGE_LIMIT)?;
+    thumbnail(&reply.body)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -171,6 +180,53 @@ impl Cache {
         let (bytes, extension) = sanitize(&reply.body)?;
         self.store_prepared(&source_key, blossom, bytes, extension, protected)
     }
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn prepare_picture(
+        &self,
+        path: &Path,
+        blossom: &str,
+        protected: &HashSet<String>,
+    ) -> Result<(ImageJob, String)> {
+        let root = crate::net::https_url(blossom)?;
+        if root.path() != "/" || root.query().is_some() {
+            return Err(fail("Blossom must be a public HTTPS server root"));
+        }
+        if !std::fs::symlink_metadata(path)
+            .map_err(|_| fail("Cannot inspect the selected profile image"))?
+            .file_type()
+            .is_file()
+        {
+            return Err(fail(
+                "Choose a regular local image file, not a link or device",
+            ));
+        }
+        let file = std::fs::File::open(path).map_err(|_| {
+            fail("Cannot open the selected profile image; choose a readable local file")
+        })?;
+        let metadata = file
+            .metadata()
+            .map_err(|_| fail("Cannot inspect the selected profile image"))?;
+        if !metadata.is_file() {
+            return Err(fail("Choose a regular local image file"));
+        }
+        if metadata.len() > IMAGE_LIMIT as u64 {
+            return Err(fail("Image exceeds 16 MiB"));
+        }
+        let mut bytes = Vec::new();
+        file.take(IMAGE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| fail("Cannot read the selected profile image"))?;
+        let (bytes, extension) = sanitize(&bytes)?;
+        let preview = thumbnail(&bytes)?;
+        let job = self.store_prepared(
+            "source-profile-picture.json",
+            root.as_str(),
+            bytes,
+            extension,
+            protected,
+        )?;
+        Ok((job, preview))
+    }
     fn store_prepared(
         &self,
         source_key: &str,
@@ -202,20 +258,59 @@ impl Cache {
         )
         .unwrap()
     }
-    pub(crate) fn preview(&self, source: &str, protected: &HashSet<String>) -> Result<String> {
+    pub(crate) fn cached_preview(&self, source: &str) -> Option<String> {
         let key = format!("thumb-{}.jpg", hash(source.as_bytes()));
-        if let Ok(bytes) = std::fs::read(self.root.join(&key)) {
-            return Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)));
+        let mut bytes = Vec::new();
+        std::fs::File::open(self.root.join(key))
+            .ok()?
+            .take(PREVIEW_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        if bytes.len() as u64 > PREVIEW_LIMIT {
+            return None;
         }
-        let url = crate::net::https_url(source)?;
-        let reply = Network::for_url(&url)?.get(&url, IMAGE_LIMIT)?;
-        let preview = thumbnail(&reply.body)?;
+        let mut reader =
+            image::ImageReader::with_format(Cursor::new(&bytes), image::ImageFormat::Jpeg);
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(480);
+        limits.max_image_height = Some(320);
+        limits.max_alloc = Some(8 * 1024 * 1024);
+        reader.limits(limits);
+        reader.decode().ok()?;
+        Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
+    }
+    pub(crate) fn preview(&self, source: &str, protected: &HashSet<String>) -> Result<String> {
+        self.preview_using(source, protected, Network::for_url)
+    }
+    pub(crate) fn preview_using<F: Fetch>(
+        &self,
+        source: &str,
+        protected: &HashSet<String>,
+        network: impl FnOnce(&url::Url) -> Result<F>,
+    ) -> Result<String> {
+        if let Some(preview) = self.cached_preview(source) {
+            return Ok(preview);
+        }
+        let preview = fetch_preview(source, network)?;
+        self.store_preview(source, &preview, protected)?;
+        Ok(preview)
+    }
+    pub(crate) fn store_preview(
+        &self,
+        source: &str,
+        preview: &str,
+        protected: &HashSet<String>,
+    ) -> Result<()> {
         let bytes = STANDARD
-            .decode(preview.split_once(',').unwrap().1)
+            .decode(
+                preview
+                    .strip_prefix("data:image/jpeg;base64,")
+                    .ok_or_else(|| fail("Invalid thumbnail"))?,
+            )
             .map_err(|_| fail("Invalid thumbnail"))?;
         self.space(bytes.len(), protected)?;
-        self.save(&key, &bytes)?;
-        Ok(preview)
+        let key = format!("thumb-{}.jpg", hash(source.as_bytes()));
+        self.save(&key, &bytes)
     }
 }
 
@@ -230,7 +325,7 @@ pub(crate) fn authorization(job: &ImageJob, keys: &Keys) -> Result<String> {
         .collect::<Result<Vec<_>>>()?;
     let expiry = Tag::parse(["expiration", &(crate::now() + 300).to_string()])
         .map_err(|_| fail("Invalid expiration tag"))?;
-    let event = EventBuilder::new(Kind::Custom(24242), "Upload approved CC0-1.0 listing image")
+    let event = EventBuilder::new(Kind::Custom(24242), "Upload approved CC0-1.0 image")
         .tags(tags)
         .tag(expiry)
         .sign_with_keys(keys)
@@ -363,6 +458,150 @@ impl Uploader for LiveUploader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn profile_picture_preparation_uses_real_bytes_sanitized_cache_and_bounded_local_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path().join("cache")).unwrap();
+        let path = dir.path().join("misleading.svg");
+        for format in [
+            image::ImageFormat::Png,
+            image::ImageFormat::Jpeg,
+            image::ImageFormat::WebP,
+        ] {
+            let mut input = Cursor::new(Vec::new());
+            image::DynamicImage::new_rgb8(5, 3)
+                .write_to(&mut input, format)
+                .unwrap();
+            std::fs::write(&path, input.get_ref()).unwrap();
+            let (job, preview) = cache
+                .prepare_picture(&path, "https://pictures.agency.be/", &HashSet::new())
+                .unwrap();
+            let clean = cache.read(&job).unwrap();
+            let decoded = image::load_from_memory(&clean).unwrap();
+            assert_eq!((decoded.width(), decoded.height()), (5, 3));
+            assert_eq!(
+                job.url,
+                format!("https://pictures.agency.be/{}.jpg", hash(&clean))
+            );
+            assert!(preview.starts_with("data:image/jpeg;base64,"));
+            assert!(!preview.contains(&path.to_string_lossy().to_string()));
+        }
+        for bytes in [
+            b"<svg xmlns='http://www.w3.org/2000/svg'/>".as_slice(),
+            b"\x89PNG\r\n\x1a\ntruncated",
+            b"GIF89a",
+        ] {
+            std::fs::write(&path, bytes).unwrap();
+            assert!(cache
+                .prepare_picture(&path, "https://pictures.agency.be", &HashSet::new())
+                .is_err());
+        }
+        let mut wide = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(8193, 1)
+            .write_to(&mut wide, image::ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, wide.get_ref()).unwrap();
+        assert!(cache
+            .prepare_picture(&path, "https://pictures.agency.be", &HashSet::new())
+            .is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(IMAGE_LIMIT as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            cache
+                .prepare_picture(&path, "https://pictures.agency.be", &HashSet::new())
+                .unwrap_err()
+                .to_string(),
+            "Image exceeds 16 MiB"
+        );
+        assert!(cache
+            .prepare_picture(dir.path(), "https://pictures.agency.be", &HashSet::new())
+            .is_err());
+        for root in [
+            "https://127.0.0.1",
+            "https://user:password@pictures.agency.be",
+            "http://pictures.agency.be",
+            "https://pictures.agency.be/path",
+            "https://pictures.agency.be/?token=secret",
+        ] {
+            assert!(cache.prepare_picture(&path, root, &HashSet::new()).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.jpg");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(cache
+                .prepare_picture(&link, "https://pictures.agency.be", &HashSet::new())
+                .unwrap_err()
+                .to_string()
+                .contains("not a link"));
+        }
+    }
+    #[test]
+    fn cached_previews_validate_bytes_and_corrupt_entries_can_be_replaced() {
+        struct ImageFetch(Vec<u8>);
+        impl Fetch for ImageFetch {
+            fn get(&mut self, url: &url::Url, limit: usize) -> Result<crate::net::Reply> {
+                assert_eq!(limit, IMAGE_LIMIT);
+                Ok(crate::net::Reply {
+                    url: url.clone(),
+                    body: self.0.clone(),
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path()).unwrap();
+        let source = "https://agency.be/cover.jpg";
+        let key = format!("thumb-{}.jpg", hash(source.as_bytes()));
+        assert!(cache.cached_preview(source).is_none());
+        for bytes in [
+            b"corrupt JPEG".to_vec(),
+            vec![0; PREVIEW_LIMIT as usize + 1],
+        ] {
+            cache.save(&key, &bytes).unwrap();
+            assert!(cache.cached_preview(source).is_none());
+        }
+        let mut oversized = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(481, 320)
+            .write_to(&mut oversized, image::ImageFormat::Jpeg)
+            .unwrap();
+        cache.save(&key, oversized.get_ref()).unwrap();
+        assert!(cache.cached_preview(source).is_none());
+        assert!(cache
+            .preview_using(source, &HashSet::new(), |_| -> Result<ImageFetch> {
+                Err(fail("Temporary network failure"))
+            })
+            .is_err());
+        assert!(cache.cached_preview(source).is_none());
+        let preview = cache
+            .preview_using(source, &HashSet::new(), |url| {
+                assert_eq!(url.as_str(), source);
+                Ok(ImageFetch(oversized.get_ref().clone()))
+            })
+            .unwrap();
+        assert_eq!(cache.cached_preview(source).as_ref(), Some(&preview));
+        assert_eq!(
+            cache
+                .preview_using(source, &HashSet::new(), |_| -> Result<ImageFetch> {
+                    panic!("Valid cached previews must not access the network")
+                })
+                .unwrap(),
+            preview
+        );
+        assert!(cache
+            .cached_preview("https://agency.be/other.jpg")
+            .is_none());
+        assert!(cache
+            .preview_using(
+                "https://127.0.0.1/cover.jpg",
+                &HashSet::new(),
+                |_| -> Result<ImageFetch> {
+                    panic!("Unsafe URLs must be refused before constructing the network")
+                }
+            )
+            .is_err());
+    }
     #[test]
     fn jpeg_orientation_and_metadata_stripping() {
         let mut jpeg = Cursor::new(Vec::new());

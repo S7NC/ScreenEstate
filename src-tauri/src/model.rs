@@ -32,6 +32,16 @@ pub struct Profile {
     pub website: String,
     pub phone: String,
     pub picture: Option<String>,
+    #[serde(default)]
+    pub nip05: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PictureAttachment {
+    pub id: String,
+    pub name: String,
+    pub preview: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -128,6 +138,7 @@ pub struct Approval {
 #[serde(rename_all = "camelCase")]
 pub struct Delivery {
     pub id: String,
+    pub kind: String,
     pub title: String,
     pub status: String,
     pub error: Option<String>,
@@ -251,7 +262,10 @@ impl ScanProgress {
 pub struct AppState {
     pub identity: Identity,
     pub profile: Option<Profile>,
+    #[serde(default)]
+    pub nip05: crate::Nip05State,
     pub settings: Settings,
+    pub language_chosen: bool,
     pub terms_accepted: bool,
     pub onboarded: bool,
     pub listings: Vec<Listing>,

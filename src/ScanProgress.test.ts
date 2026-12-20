@@ -35,6 +35,7 @@ describe("scan animation and truthful progress", () => {
         live: true,
       },
     });
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
     await vi.advanceTimersByTimeAsync(3000);
     await nextTick();
     expect(wrapper.find(".scan-time").text()).toContain("0:03");
@@ -58,6 +59,7 @@ describe("scan animation and truthful progress", () => {
         live: true,
       },
     });
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
     expect(wrapper.find("progress").attributes("value")).toBe("3");
     expect(wrapper.find("progress").attributes("max")).toBe("12");
     await wrapper.setProps({
@@ -68,6 +70,7 @@ describe("scan animation and truthful progress", () => {
       }),
     });
     expect(wrapper.find("progress").attributes("value")).toBeUndefined();
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
     expect(wrapper.find(".scan-extra-counts").text()).toContain(
       "Unique listings: 6",
     );
@@ -80,6 +83,7 @@ describe("scan animation and truthful progress", () => {
     });
     expect(wrapper.find("progress").attributes("value")).toBe("2");
     expect(wrapper.find("progress").attributes("max")).toBe("6");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
     wrapper.unmount();
   });
   it("does not treat a finished partial scan as a complete inventory", () => {
@@ -97,10 +101,28 @@ describe("scan animation and truthful progress", () => {
         live: true,
       },
     });
-    expect(wrapper.text()).toContain("Scan finished");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Scan finished");
     expect(wrapper.text()).toContain("Two pages could not be read");
     expect(wrapper.text()).not.toContain("Sitemap scan complete");
     expect(wrapper.find(".spinning").exists()).toBe(false);
+    wrapper.unmount();
+  });
+  it("changes the active import heading to the failed terminal heading without losing counters or the reason", async () => {
+    const wrapper = mount(ScanActivity, {
+      props: { progress: snapshot(), history: [], language: "en", source: "https://agency.be", live: true },
+    });
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    await wrapper.setProps({
+      progress: snapshot({ phase: "failed", complete: false, errors: 1, lastError: "Source unavailable" }),
+    });
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Scan needs attention");
+    expect(wrapper.find(".scan-current-stage").text()).toBe("Scan needs attention");
+    expect(wrapper.find(".inline-warning").text()).toBe("Source unavailable");
+    expect(wrapper.findAll(".scan-counters strong").map((item) => item.text().replace(/\s+/g, " ")))
+      .toEqual(["2", "3 / 12", "2", "1"]);
+    expect(wrapper.attributes("aria-busy")).toBe("false");
+    expect(wrapper.find(".spinning").exists()).toBe(false);
+    expect(wrapper.find("progress").attributes("value")).toBeUndefined();
     wrapper.unmount();
   });
 });

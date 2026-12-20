@@ -6,6 +6,8 @@ import type {
   Profile,
   ScanProgress,
   Settings,
+  PictureAttachment,
+  Nip05Document,
 } from "./types";
 
 export const available = () => isTauri();
@@ -15,8 +17,19 @@ export const login = (secret: string, passphrase: string) =>
   invoke<AppState>("login_identity", { secret, passphrase });
 export const unlock = () => invoke<AppState>("unlock_identity");
 export const exportKey = () => invoke<boolean>("export_key");
-export const saveProfile = (profile: Profile, acceptTerms: boolean) =>
-  invoke<AppState>("save_profile", { profile, acceptTerms });
+export const saveProfile = (profile: Profile, acceptTerms: boolean, pictureAttachment: string | null = null) =>
+  invoke<AppState>("save_profile", { profile, acceptTerms, pictureAttachment });
+export const selectProfilePicture = () =>
+  invoke<PictureAttachment | null>("select_profile_picture");
+export const prepareNip05 = (identifier: string) =>
+  invoke<Nip05Document>("prepare_nip05", { identifier });
+export const exportNip05 = (identifier: string) =>
+  invoke<boolean>("export_nip05", { identifier });
+export const checkNip05 = (identifier: string) =>
+  invoke<AppState>("check_nip05", { identifier });
+export const skipNip05 = () => invoke<AppState>("skip_nip05");
+export const publishNip05 = (identifier: string) =>
+  invoke<AppState>("publish_nip05", { identifier });
 export const saveSettings = (settings: Settings) =>
   invoke<AppState>("save_settings", { settings });
 export const scan = (url: string, scanId: string) =>
@@ -26,6 +39,8 @@ export const onScanProgress = (handler: (progress: ScanProgress) => void) =>
     handler(event.payload),
   );
 export const load = () => invoke<AppState>("load_listings");
+export const loadPreviews = (ids: string[]) =>
+  invoke<AppState>("load_previews", { ids });
 export const edit = (listing: Listing) =>
   invoke<AppState>("edit_listing", { listing });
 export const discard = (changeIds: string[]) =>
@@ -34,6 +49,8 @@ export const publish = (approvals: { id: string; revision: string }[]) =>
   invoke<AppState>("publish_changes", { approvals });
 export const retry = (ids: string[]) =>
   invoke<AppState>("retry_deliveries", { ids });
+export const cancelProfileUpload = (id: string) =>
+  invoke<AppState>("cancel_profile_upload", { id });
 export const logout = () => invoke<AppState>("logout");
 export const openExternal = (url: string) =>
   invoke<void>("open_external", { url });

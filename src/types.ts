@@ -11,6 +11,24 @@ export interface Profile {
   website: string;
   phone: string;
   picture: string | null;
+  nip05?: string | null;
+}
+export interface PictureAttachment {
+  id: string;
+  name: string;
+  preview: string;
+}
+export interface Nip05State {
+  setup: "not-started" | "skipped" | "configured";
+  identifier: string | null;
+  checkedAt: number | null;
+  status: "unchecked" | "match" | "mismatch" | "unavailable" | "invalid" | "stale";
+  message: string | null;
+}
+export interface Nip05Document {
+  identifier: string;
+  url: string;
+  json: string;
 }
 export interface Price {
   amount: string;
@@ -47,8 +65,9 @@ export interface Change {
 }
 export interface Delivery {
   id: string;
+  kind: "profile" | "listing";
   title: string;
-  status: "accepted" | "pending-images" | "failed" | "rejected";
+  status: "accepted" | "pending-images" | "failed" | "rejected" | "cancelled-images";
   error: string | null;
   eventId: string | null;
 }
@@ -83,6 +102,8 @@ export interface ScanProgress {
   lastError: string | null;
 }
 export interface AppState {
+  languageChosen: boolean;
+  nip05: Nip05State;
   identity: {
     publicKey: string | null;
     npub: string | null;

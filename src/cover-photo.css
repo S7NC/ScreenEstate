@@ -1,0 +1,46 @@
+.cover-photo {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 8 / 5;
+  overflow: hidden;
+  border-radius: 4px;
+  background: #edeee9;
+}
+.cover-photo img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.cover-status {
+  position: absolute;
+  top: 50%;
+  left: 12px;
+  right: 12px;
+  transform: translateY(-50%);
+  padding: 8px;
+  background: #fafaf7;
+  border: 1px solid #d5dacb;
+  border-radius: 4px;
+  color: #000;
+  font-size: 12px;
+  text-align: center;
+}
+.cover-link {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  margin: 10px 0;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: #000;
+  font-size: 12px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.new-listing-preview > .cover-link {
+  grid-column: 1 / -1;
+}

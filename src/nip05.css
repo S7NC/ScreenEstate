@@ -1,0 +1,172 @@
+.nip05-setup {
+  color: #000;
+  font-size: 14px;
+  line-height: 1.55;
+  width: 100%;
+  min-width: 0;
+  max-width: none;
+  margin-inline: auto;
+  display: grid;
+  gap: 20px;
+  overflow-wrap: anywhere;
+}
+.nip05-setup *,
+.nip05-setup *::before,
+.nip05-setup *::after {
+  box-sizing: border-box;
+  min-width: 0;
+  color: #000;
+}
+.nip05-setup p,
+.nip05-setup h2,
+.nip05-setup h3 {
+  margin: 0;
+}
+.nip05-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+}
+.nip05-header > div {
+  flex: 1 1 320px;
+}
+.nip05-optional {
+  display: inline-block;
+  border: 1px solid #9fae90;
+  background: #edf1e6;
+  border-radius: 4px;
+  padding: 3px 9px;
+  font-size: 12px;
+  font-weight: 600;
+  margin-bottom: 12px;
+}
+.nip05-setup .nip05-title {
+  font-family: var(--serif, Georgia, serif);
+  font-size: clamp(26px, 5vw, 36px);
+  line-height: 1.15;
+  font-weight: 400;
+  letter-spacing: -0.5px;
+}
+.nip05-step,
+.nip05-field {
+  display: grid;
+  gap: 12px;
+}
+.nip05-step {
+  padding-top: 20px;
+  border-top: 1px solid #dbe0d2;
+}
+.nip05-step h3,
+.nip05-field label {
+  font-size: 14px;
+  font-weight: 600;
+}
+.nip05-field input,
+.nip05-field textarea {
+  width: 100%;
+  max-width: 100%;
+  padding: 10px 12px;
+  border: 1px solid #aeb5a6;
+  border-radius: 4px;
+  background: #fff;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.5;
+  opacity: 1;
+  -webkit-text-fill-color: #000;
+}
+.nip05-field textarea {
+  font-family: "SFMono-Regular", Consolas, monospace;
+  font-size: 12px;
+  resize: vertical;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+.nip05-field textarea[readonly] {
+  background: #f5f6f1;
+}
+.nip05-notice,
+.nip05-status {
+  padding: 14px;
+  border: 1px solid #d5dacd;
+  border-left: 3px solid #9fae90;
+  border-radius: 4px;
+  background: #f5f6f1;
+  display: grid;
+  gap: 10px;
+}
+.nip05-status > span {
+  font-size: 12px;
+}
+.nip05-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.nip05-setup .nip05-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  justify-self: start;
+  max-width: 100%;
+  min-height: 44px;
+  padding: 11px 16px;
+  border: 1px solid #aeb5a6;
+  border-radius: 5px;
+  background: #fff;
+  color: #000;
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: normal;
+  text-align: center;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+.nip05-setup .nip05-primary,
+.nip05-setup .nip05-skip {
+  background: #e2e8d8;
+  border-color: #9fae90;
+}
+.nip05-setup .nip05-button:hover:not(:disabled) {
+  background: #edf1e6;
+}
+.nip05-setup .nip05-button:disabled {
+  color: #000;
+  opacity: 1;
+  background: #eee;
+  border-style: dashed;
+  cursor: not-allowed;
+}
+.nip05-setup :focus-visible {
+  outline: 2px solid #000;
+  outline-offset: 2px;
+}
+.nip05-title:focus {
+  outline: 2px solid #000;
+  outline-offset: 2px;
+}
+@media (max-width: 420px) {
+  .nip05-setup {
+    gap: 16px;
+  }
+  .nip05-header > div {
+    flex-basis: 100%;
+  }
+  .nip05-setup .nip05-skip,
+  .nip05-actions .nip05-button {
+    width: 100%;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .nip05-setup,
+  .nip05-setup * {
+    animation: none;
+    transition: none;
+    scroll-behavior: auto;
+  }
+}
