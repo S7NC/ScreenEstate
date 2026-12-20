@@ -1,6 +1,6 @@
 # Screen Estate
 
-Version 0.2.0: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
+Version 0.3.0: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
 
 ## Setup
 
