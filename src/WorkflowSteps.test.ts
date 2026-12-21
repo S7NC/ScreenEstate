@@ -14,7 +14,7 @@ describe.each([false, true])("setup=%s", (setup) => {
     });
     const expected = setup
       ? ["identity", "brokerage", "finish"] as const
-      : ["connect", "domainIdentity", "review", "publish"] as const;
+      : ["connect", "review", "publish", "domainIdentity"] as const;
     expect(wrapper.findAll(".workflow-name").map((step) => step.text())).toEqual(
       expected.map((key) => key === "domainIdentity"
         ? journeyText(key, language)
@@ -67,24 +67,32 @@ describe.each([false, true])("setup=%s", (setup) => {
 
 it.each(languages)("explicitly marks a skipped domain without completing it in %s", async (language) => {
   const wrapper = mount(WorkflowSteps, {
-    props: { language, current: 2, verificationSkipped: true },
+    props: { language, current: 1, verificationSkipped: true },
   });
-  expect(wrapper.find("li.skipped").exists()).toBe(false);
-  expect(wrapper.text()).not.toContain(journeyText("skipped", language));
 
-  for (const current of [3, 4]) {
+  for (const current of [1, 2, 3]) {
     await wrapper.setProps({ current });
-    const domain = wrapper.findAll("li")[1];
+    const domain = wrapper.findAll("li")[3];
+    expect(wrapper.findAll("li.skipped")).toHaveLength(1);
     expect(domain.classes()).toContain("skipped");
     expect(domain.classes()).not.toContain("done");
     expect(domain.text()).toContain(journeyText("optional", language));
     expect(domain.text()).toContain(journeyText("skipped", language));
     expect(wrapper.findAll('[aria-current="step"]')).toHaveLength(1);
+    expect(wrapper.findAll("li.done")).toHaveLength(current - 1);
   }
 
+  await wrapper.setProps({ current: 4 });
+  const domain = wrapper.findAll("li")[3];
+  expect(domain.attributes("aria-current")).toBe("step");
+  expect(domain.classes()).not.toContain("skipped");
+  expect(domain.classes()).not.toContain("done");
+  expect(domain.text()).not.toContain(journeyText("skipped", language));
+
+  await wrapper.setProps({ current: 2 });
   await wrapper.setProps({ verificationSkipped: false });
   expect(wrapper.find("li.skipped").exists()).toBe(false);
-  expect(wrapper.findAll("li")[1].classes()).toContain("done");
+  expect(wrapper.findAll("li")[3].classes()).not.toContain("done");
   wrapper.unmount();
 });
 

@@ -67,6 +67,7 @@ export interface Change {
   draft: Listing;
   revision: string;
   canPublish: boolean;
+  publicationBlocker?: "pending-delivery" | null;
   issues: string[];
 }
 export interface Delivery {
@@ -76,6 +77,32 @@ export interface Delivery {
   status: "accepted" | "pending-images" | "failed" | "rejected" | "cancelled-images";
   error: string | null;
   eventId: string | null;
+}
+export type PublishStatus = "accepted" | "pending-images" | "failed" | "rejected" | "held" | "not-attempted";
+export interface PublishProgress {
+  batchId: string;
+  phase: "preparing" | "publishing" | "complete" | "failed";
+  total: number;
+  processed: number;
+  accepted: number;
+  pendingImages: number;
+  failed: number;
+  rejected: number;
+  held: number;
+  notAttempted: number;
+  currentTitle: string | null;
+  message: string;
+  outcomes: {
+    id: string;
+    title: string;
+    status: PublishStatus;
+    eventId: string | null;
+    error: string | null;
+  }[];
+}
+export interface PublishResponse {
+  state: AppState | null;
+  summary: PublishProgress;
 }
 export interface ScanReport {
   pagesDiscovered: number;
@@ -90,6 +117,7 @@ export interface ScanProgress {
     | "robots"
     | "sitemap"
     | "page"
+    | "interpreting"
     | "matching"
     | "thumbnails"
     | "complete"
@@ -103,6 +131,8 @@ export interface ScanProgress {
   errors: number;
   thumbnailsProcessed: number;
   thumbnailsTotal: number;
+  interpreted: number;
+  interpretationTotal: number;
   complete: boolean | null;
   message: string;
   lastError: string | null;
@@ -125,6 +155,7 @@ export interface AppState {
   changes: Change[];
   deliveries: Delivery[];
   previews: Record<string, string>;
+  previewErrors: Record<string, string>;
 }
 export const defaultSettings = (): Settings => ({
   relayUrl: "wss://relay.vastgoed.net",

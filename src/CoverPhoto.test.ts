@@ -81,21 +81,39 @@ describe("cover photo visibility and fallback", () => {
     expect(wrapper.get("img").attributes("alt")).toBe(props.title);
     expect(wrapper.find(".cover-status").exists()).toBe(false);
     await wrapper.get("img").trigger("error");
+    expect(wrapper.emitted("failed")).toEqual([[]]);
     const fallback = wrapper.get("img").attributes("src");
     expect(fallback).toMatch(/^data:image\/svg\+xml,/);
     expect(wrapper.get("img").attributes("alt")).toBe("");
-    expect(wrapper.text()).toContain("Preview unavailable");
+    expect(wrapper.text()).toContain("No photo available");
     await wrapper.get("img").trigger("error");
     await wrapper.setProps({ loading: true });
     await wrapper.setProps({ loading: false });
     expect(wrapper.get("img").attributes("src")).toBe(fallback);
     expect(wrapper.emitted("request")).toBeUndefined();
     await wrapper.setProps({ preview: "data:image/jpeg;base64,replacement" });
+    expect(wrapper.emitted("failed")).toHaveLength(1);
     expect(wrapper.get("img").attributes("src")).toBe(
       "data:image/jpeg;base64,replacement",
     );
     expect(wrapper.get("img").attributes("alt")).toBe(props.title);
     expect(wrapper.find(".cover-status").exists()).toBe(false);
+    await wrapper.get("img").trigger("error");
+    expect(wrapper.emitted("failed")).toEqual([[], []]);
+  });
+
+  it("never emits failed for placeholder errors before a preview, while loading, or with no photo", async () => {
+    const wrapper = mount(CoverPhoto, { props });
+    await wrapper.get("img").trigger("error");
+    intersect(true);
+    await nextTick();
+    await wrapper.setProps({ loading: true });
+    await wrapper.get("img").trigger("error");
+    await wrapper.setProps({ loading: false, source: undefined });
+    await wrapper.get("img").trigger("error");
+    expect(wrapper.emitted("failed")).toBeUndefined();
+    expect(wrapper.emitted("request")).toHaveLength(1);
+    expect(wrapper.text()).toContain("No photo provided");
   });
 
   it("disconnects on unmount even when the cover has never been visible", () => {

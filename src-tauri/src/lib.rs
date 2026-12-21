@@ -1,4 +1,8 @@
 mod identity;
+#[cfg(any(feature = "desktop", test))]
+mod interpret;
+#[cfg(any(feature = "desktop", test))]
+mod local_ai;
 mod media;
 mod model;
 mod net;

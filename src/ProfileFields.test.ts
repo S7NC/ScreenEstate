@@ -31,6 +31,9 @@ function form(options: {
   disabled?: boolean;
   uploadDestination?: string;
   profile?: Profile;
+  field?: "name" | "businessName" | "website" | "picture";
+  requiredWebsite?: boolean;
+  defaultPictureMode?: "upload" | "url";
 } = {}) {
   const profile = shallowRef<Profile>(options.profile ?? {
     name: "Ada",
@@ -43,23 +46,27 @@ function form(options: {
   const attachment = shallowRef(options.attachment ?? null);
   const disabled = ref(options.disabled ?? false);
   const language = ref<Language>(options.language ?? "en");
+  const field = ref(options.field);
   const publish = vi.fn();
   const selecting = vi.fn();
   const wrapper = mount(defineComponent({
     components: { ProfileFields },
     setup: () => ({
-      profile, attachment, disabled, language, publish, selecting,
+      profile, attachment, disabled, language, field, publish, selecting,
       uploadDestination: options.uploadDestination,
+      requiredWebsite: options.requiredWebsite,
+      defaultPictureMode: options.defaultPictureMode,
     }),
     template: `<form @submit.prevent="publish">
       <ProfileFields v-model="profile" v-model:attachment="attachment"
         :language="language" :disabled="disabled" :upload-destination="uploadDestination"
+        :field="field" :required-website="requiredWebsite" :default-picture-mode="defaultPictureMode"
         @selecting="selecting" />
     </form>`,
   }), { attachTo: document.body });
   return {
     wrapper, fields: wrapper.getComponent(ProfileFields), profile, attachment,
-    disabled, language, publish, selecting,
+    disabled, language, field, publish, selecting,
   };
 }
 
@@ -81,6 +88,45 @@ function deferredSelection() {
 }
 
 describe("profile section layout", () => {
+  it.each([
+    ["name", "name"],
+    ["businessName", "business"],
+    ["website", "website"],
+    ["picture", "picture"],
+  ] as const)("shows only the selected %s field with a visible label", (field, inputName) => {
+    const state = form({ field });
+    expect(state.fields.classes()).toContain("profile-fields-single");
+    expect(state.fields.findAll("input").map((input) => input.attributes("name"))).toEqual([inputName]);
+    expect(state.fields.get("input").element.closest("label")?.textContent?.trim()).not.toBe("");
+    expect(state.fields.find("h3").exists()).toBe(false);
+    expect(state.fields.find("form").exists()).toBe(false);
+    expect(state.fields.find("img").exists()).toBe(false);
+  });
+
+  it("can default to upload mode without selecting or changing existing data", () => {
+    const state = form({ field: "picture", defaultPictureMode: "upload" });
+    expect(button(state.wrapper, "Upload an image").attributes("aria-pressed")).toBe("true");
+    expect(state.fields.find("input").exists()).toBe(false);
+    expect(state.fields.text()).toContain(profileCopy("en", "localHelp"));
+    expect(state.profile.value.picture).toBe("https://agency.example/old-logo.png");
+    expect(api.selectProfilePicture).not.toHaveBeenCalled();
+  });
+
+  it("requires HTTPS websites only when requested", async () => {
+    const state = form({ field: "website", requiredWebsite: true });
+    const input = state.fields.get("input");
+    expect(input.element.required).toBe(true);
+    expect(input.element.closest("label")?.textContent).toContain(profileCopy("en", "required"));
+    for (const value of ["", "ftp://agency.example", "http://agency.example", "HTTP://agency.example", "agency.example"]) {
+      await input.setValue(value);
+      expect(input.element.checkValidity()).toBe(false);
+    }
+    for (const value of ["https://agency.example", "HTTPS://agency.example", "hTtPs://agency.example"]) {
+      await input.setValue(value);
+      expect(input.element.checkValidity()).toBe(true);
+    }
+  });
+
   it("groups business and contact fields without the global form-grid layout", () => {
     const { fields } = form();
     expect(fields.classes()).toContain("profile-fields");

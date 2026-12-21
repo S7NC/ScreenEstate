@@ -15,10 +15,12 @@ The release tag is `v0.3.1`. The tag workflow creates a draft only after every p
 - Node.js **24.24.0** and Rust **1.100.1** (`rust-toolchain.toml` pins Rust).
 - Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. Linux needs WebKitGTK 4.1, OpenSSL, D-Bus development libraries, a compiler, pkg-config, librsvg, and patchelf; no tray/AppIndicator dependency is required. Windows needs MSVC build tools and WebView2.
 - An available, unlocked OS credential store is required for identities. Native dialogs and credentials require the desktop application, not a browser preview.
+- Building the included local inference runtime also requires Git, CMake 3.19+ and native C/C++ build tools. These are build-machine requirements, not end-user dependencies.
 
 ```sh
 npm ci
 cargo fetch --manifest-path src-tauri/Cargo.toml --locked
+npm run prepare:local-ai
 npm run tauri dev
 ```
 
@@ -40,13 +42,19 @@ Default connections, editable in Settings:
 2. **Use an existing identity:** log in with an `nsec` or a valid 24-word BIP39 phrase, with its optional passphrase (NIP-06 derivation). Load your own relay listings, inspect and edit a listing or your public profile, then review and explicitly approve publication. An `npub` is not a login secret.
 3. **Keep listings current:** reopen and unlock the same identity, rescan the website, review field-by-field changes, and approve only the intended revisions. Incomplete scans are visibly flagged; disappearance is not an automatic deletion. Inspect delivery results and explicitly retry pending work rather than creating replacements.
 
-New users start with an animated welcome and language choice. Full-width indicators separate account setup from the listing workflow: **Connect → Domain identity (optional) → Review → Publish**. The domain step can be skipped without blocking listings; the interface keeps its unverified status visible and setup remains available from the profile.
+New users start with an animated welcome and language choice. Public profile setup asks for one item per screen: **Name → Broker firm → HTTPS website → Image (optional)**. The website is required for new setup and becomes the scraper's editable default; the image can be skipped. Key backup and explicit profile/terms approval follow these screens. Existing accounts keep their saved profiles.
+
+Full-width indicators separate account setup from the listing workflow: **Connect → Review → Publish → Domain identity (optional)**. Domain setup is offered after successful publication rather than interrupting the first scan. It remains available from the profile and can be skipped without blocking listings.
 
 On first use, the language is suggested from device language preferences, with a coarse timezone fallback for unambiguous supported regions. There is no GPS permission or IP-location service. Saved settings always take precedence, and Continue confirms the editable suggestion. Compact progress rows and full-width forms share the same content rail.
 
-After a scan, check **Include in upload** to visibly select listings for review, including incomplete drafts. **Select visible listings** respects the current filter and **Clear selection** clears every check. Review selected listings, correct details with **Save & next**, then approve the exact selected revisions. Missing required inputs block final publication, not private draft saving; missing optional facts stay absent. The editor uses the same pinned 230-field catalogue as Vastgoed.net, with contextual essentials and collapsed optional groups. New listings have readable previews; updates show individual field changes. Existing, unchecked and missing-source listings are not changed automatically.
+After a scan, the overview counts all pending changes, independently of search filters, and offers **Publish all** or **Publish ready listings** with an explicit count. Clicking this action approves the exact eligible revisions shown by that summary; incomplete drafts and listings with an existing pending delivery are excluded and explained. Nothing publishes automatically after a scan.
+
+For a custom batch, check **Include in upload** to visibly select listings for review, including incomplete drafts. **Select visible listings** respects the current filter and **Clear selection** clears every check. Review selected listings, correct details with **Save & next**, then approve the exact selected revisions. Missing required inputs block final publication, not private draft saving; missing optional facts stay absent. The editor uses the same pinned 230-field catalogue as Vastgoed.net, with contextual essentials and collapsed optional groups. New listings have readable previews; updates show individual field changes. Existing listings without approved changes and missing-source listings are not changed automatically.
 
 During a scan, the animated activity view shows real sitemap, page, listing, comparison and preview updates from Rust, including the current public URL and elapsed time. Page totals may grow as links are discovered; there is no invented overall percentage. Updates are scoped to the requesting window and scan ID, exclude URL credentials/query strings, and stop on completion or failure. Reduced-motion preferences are respected.
+
+Publication has its own restrained property-card animation driven by actual preparation and finished delivery attempts, scoped to the requesting window and batch ID. The command returns an authoritative batch summary even if live events are unavailable. A quiet success check appears only when every selected listing and its images have completed; partial, held, rejected and image-pending outcomes remain explicit. Result-screen retries reuse only that batch's eligible existing deliveries. Animation respects reduced-motion preferences and has no confetti or artificial completion delay.
 
 The terms cover public uploads under **CC0-1.0**, not private keys. Only upload content and images you have the right to publish. Public publication is not confidential and cannot be guaranteed removable from other people's relays or caches.
 
@@ -56,11 +64,29 @@ Never commit key exports or local client data. The default key-export filename, 
 
 ## Scraping And Protocol
 
-The Rust scanner fetches static HTTPS HTML and JSON-LD, follows same-origin links, and reads XML sitemaps, nested sitemap indexes, and gzip sitemaps. It respects robots and bounded network/discovery limits. Unresolved pages and JavaScript-only sites are reported, not invented; there is no headless browser, JavaScript execution, or AI extraction. Review inferred property facts before publishing.
+The Rust scanner fetches static HTTPS HTML and JSON-LD, follows same-origin links, and reads XML sitemaps, nested sitemap indexes, and gzip sitemaps. It resolves bounded document-local structured-data references and reads multilingual tables, definition lists, explicit references and scoped property text. It respects robots and bounded network/discovery limits. JavaScript-only content still requires a source the static scanner can read: local AI does not execute page scripts or retrieve hidden information. Review extracted and assisted property facts before publishing.
+
+When a better parser discovers references missing from an older scan, exact source aliases preserve private draft and accepted listing identifiers. Ambiguous assignments remain held rather than being merged by address or title. Rescans do not silently rebase a saved draft over another client's newer public revision. Missing source values never automatically delete public fields.
+
+Cover previews can use the site's exact exposed rendition of the same cover photo, associated with both its property link and strong image identity. Renditions remain private preview metadata: gallery order, original publication URLs and prepared publication-media caches are unchanged. Per-cover failures distinguish policy, download, decoding and cache problems; card and batch-review retries are available. An accessible thumbnail does not establish access to, or permission to republish, the original gallery.
+
+For source information that genuinely is absent, **Complete shared missing details** lets you explicitly confirm country/region and, where appropriate, building presence across eligible private imports. Choices start unanswered, affected drafts are listed, and existing facts are not overwritten. Mixed land and development inventories need individual judgment. Saving these answers does not publish or approve anything.
 
 Listings use NIP-99 kind `30402` and the [vastgoed.org](https://vastgoed.org) **`0.2.0-draft`** schema: `vastgoed-schema`, `vastgoed-language`, and property facts as `["vastgoed", "field", "value"]` tags. Prices remain exact decimal strings; descriptions are Markdown. Existing own listings retain their original `d` identifier and unknown tags when edited. Profile writes preserve unknown metadata fields.
 
 Signed deliveries are persisted before sending and retries reuse the exact signed event. The property listing must be accepted by the configured relay (Vastgoed by default) **before** Blossom image `PUT` requests. Image failure remains `pending-images` and can be retried without re-signing the listing. Relay acceptance is not independent-reader visibility or proof that every image is available.
+
+## In-App Local AI
+
+**Settings > Local AI interpretation** enables an optional, one-time model download of about 2.5 GB. No Ollama, Python, cloud account or separately installed AI service is required. The model stays in the app-data `local-ai` directory until removed. Allow at least 3 GB of free disk space and several GB of available RAM; inference has bounded context, output and CPU threads, but no fixed RAM ceiling.
+
+Each desktop installer includes a native, commit-pinned llama.cpp runtime. The same pinned Qwen3-4B Q4_K_M model works on macOS ARM64/Intel, Windows x64 and Linux x64; macOS builds use Metal with a CPU startup fallback, while CPU is the baseline elsewhere. End-user setup is entirely in the app, with download progress, cancellation, enable/disable and removal. Downloads go only to fixed Hugging Face model/CDN endpoints and are installed atomically after exact size and SHA-256 verification. Disabling AI retains the model. Scanning while it downloads uses ordinary extraction without cancelling the download.
+
+Interpretation receives only bounded public property evidence and selected field definitions, never profiles, private keys or database handles. It uses its own authenticated loopback process, no AI cloud requests, tools or generated-code execution. The runtime is reused within a scan and terminated/reaped afterward. At most 128 eligible listings are interpreted by default; `SCREEN_ESTATE_LOCAL_AI_MAX_CALLS` can lower that budget or raise it up to 256 on the desktop host. Identical recent requests reuse a bounded in-memory cache. **Continue without local AI** cancels the entire interpretation stage without discarding deterministic extraction.
+
+Only missing fields with matching source quotes and valid types/units/options are accepted. Ranges, conflicting facts, fabricated evidence, amenity/property-type confusion and unsupported location inferences are rejected. Accepted values remain explicitly marked with their source evidence on listing cards and in review. Local AI cannot approve publication or choose an existing listing's identity. Missing optional facts stay absent. Model failure does not invent a successful scan or clear existing safety holds. Review remains necessary; valid structured JSON is not a guarantee of factual correctness.
+
+The runtime source revision, model revision, size, digest and licenses are recorded in `src-tauri/local-ai-manifest.json`. Build helpers are prepared by `npm run prepare:local-ai` on each native target; generated binaries and model weights are not committed. Release CI prepares and bundles each target runtime, including nested macOS signing. Windows, Linux and Intel-Mac runtime behavior still requires native-runner validation; Apple Silicon runtime and evidence-backed extraction have been exercised locally.
 
 ## Profile Images And Domain Identity
 
@@ -79,6 +105,7 @@ npm run check
 npm test
 cargo test --manifest-path src-tauri/Cargo.toml --locked --no-default-features
 npm run build
+npm run prepare:local-ai
 npm run test:offline
 npx playwright install chromium
 npm run test:e2e

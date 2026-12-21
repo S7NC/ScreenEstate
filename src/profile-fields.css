@@ -263,6 +263,15 @@
   font-size: 12px;
 }
 
+.profile-fields-single .profile-field-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.profile-fields-single .profile-picture-field {
+  border-top: 0;
+  padding-top: 0;
+}
+
 @media (max-width: 640px) {
   .profile-fields .profile-field-grid {
     grid-template-columns: minmax(0, 1fr);

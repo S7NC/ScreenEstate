@@ -124,6 +124,9 @@ pub struct Change {
     pub draft: Listing,
     pub revision: String,
     pub can_publish: bool,
+    // Computed from the outbox when reading state, not part of revision approval.
+    #[serde(default)]
+    pub publication_blocker: Option<String>,
     pub issues: Vec<String>,
 }
 
@@ -143,6 +146,113 @@ pub struct Delivery {
     pub status: String,
     pub error: Option<String>,
     pub event_id: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum PublishPhase {
+    #[default]
+    Preparing,
+    Publishing,
+    Complete,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum PublishStatus {
+    Accepted,
+    PendingImages,
+    Failed,
+    Rejected,
+    Held,
+    #[default]
+    NotAttempted,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishOutcome {
+    // Before queueing this is the change ID; afterwards it is the retryable job ID.
+    pub id: String,
+    pub title: String,
+    pub status: PublishStatus,
+    pub event_id: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishProgress {
+    // Bound to the caller's validated UUID at the desktop boundary.
+    pub batch_id: String,
+    pub phase: PublishPhase,
+    pub total: usize,
+    // Finished delivery attempts, not validation/preparation steps.
+    pub processed: usize,
+    pub accepted: usize,
+    pub pending_images: usize,
+    pub failed: usize,
+    pub rejected: usize,
+    pub held: usize,
+    pub not_attempted: usize,
+    pub current_title: Option<String>,
+    pub message: String,
+    pub outcomes: Vec<PublishOutcome>,
+}
+impl PublishProgress {
+    pub(crate) fn new(approvals: &[Approval]) -> Self {
+        Self {
+            total: approvals.len(),
+            outcomes: approvals
+                .iter()
+                .map(|approval| PublishOutcome {
+                    id: approval.id.clone(),
+                    title: approval.id.clone(),
+                    status: PublishStatus::NotAttempted,
+                    event_id: None,
+                    error: None,
+                })
+                .collect(),
+            not_attempted: approvals.len(),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn emit(
+        &mut self,
+        phase: PublishPhase,
+        message: &str,
+        callback: &mut dyn FnMut(Self),
+    ) {
+        self.phase = phase;
+        self.message = message.into();
+        self.accepted = 0;
+        self.pending_images = 0;
+        self.failed = 0;
+        self.rejected = 0;
+        self.held = 0;
+        self.not_attempted = 0;
+        for outcome in &self.outcomes {
+            match outcome.status {
+                PublishStatus::Accepted => self.accepted += 1,
+                PublishStatus::PendingImages => self.pending_images += 1,
+                PublishStatus::Failed => self.failed += 1,
+                PublishStatus::Rejected => self.rejected += 1,
+                PublishStatus::Held => self.held += 1,
+                PublishStatus::NotAttempted => self.not_attempted += 1,
+            }
+        }
+        callback(self.clone());
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishResponse {
+    // Null only if the final local state could not be read (or desktop work failed).
+    pub state: Option<AppState>,
+    pub summary: PublishProgress,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -169,6 +279,7 @@ pub enum ScanPhase {
     Robots,
     Sitemap,
     Page,
+    Interpreting,
     Matching,
     Thumbnails,
     Complete,
@@ -191,6 +302,10 @@ pub struct ScanProgress {
     pub errors: usize,
     pub thumbnails_processed: usize,
     pub thumbnails_total: usize,
+    #[serde(default)]
+    pub interpreted: usize,
+    #[serde(default)]
+    pub interpretation_total: usize,
     pub complete: Option<bool>,
     pub message: String,
     pub last_error: Option<String>,
@@ -273,11 +388,58 @@ pub struct AppState {
     pub changes: Vec<Change>,
     pub deliveries: Vec<Delivery>,
     pub previews: BTreeMap<String, String>,
+    #[serde(default)]
+    pub preview_errors: BTreeMap<String, String>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn publish_contract_has_exact_fields_statuses_and_nullable_state() {
+        let mut summary = PublishProgress::new(&[Approval {
+            id: "change".into(),
+            revision: "revision".into(),
+        }]);
+        summary.batch_id = "550e8400-e29b-41d4-a716-446655440000".into();
+        assert_eq!(
+            serde_json::to_value(PublishResponse {
+                state: None,
+                summary
+            })
+            .unwrap(),
+            serde_json::json!({
+                "state": null,
+                "summary": {
+                    "batchId": "550e8400-e29b-41d4-a716-446655440000",
+                    "phase": "preparing", "total": 1, "processed": 0,
+                    "accepted": 0, "pendingImages": 0, "failed": 0,
+                    "rejected": 0, "held": 0, "notAttempted": 1,
+                    "currentTitle": null, "message": "",
+                    "outcomes": [{"id": "change", "title": "change",
+                        "status": "not-attempted", "eventId": null, "error": null}]
+                }
+            })
+        );
+        for (phase, expected) in [
+            (PublishPhase::Preparing, "preparing"),
+            (PublishPhase::Publishing, "publishing"),
+            (PublishPhase::Complete, "complete"),
+            (PublishPhase::Failed, "failed"),
+        ] {
+            assert_eq!(serde_json::to_value(phase).unwrap(), expected);
+        }
+        for (status, expected) in [
+            (PublishStatus::Accepted, "accepted"),
+            (PublishStatus::PendingImages, "pending-images"),
+            (PublishStatus::Failed, "failed"),
+            (PublishStatus::Rejected, "rejected"),
+            (PublishStatus::Held, "held"),
+            (PublishStatus::NotAttempted, "not-attempted"),
+        ] {
+            assert_eq!(serde_json::to_value(status).unwrap(), expected);
+        }
+    }
     #[test]
     fn progress_contract_has_exact_fields_phases_and_nullable_values() {
         let progress = ScanProgress {
@@ -291,13 +453,15 @@ mod tests {
                 "phase": "robots", "currentUrl": null, "sitemapsRead": 0,
                 "pagesDiscovered": 0, "pagesScanned": 0, "listingPages": 0,
                 "uniqueListings": 0, "errors": 0, "thumbnailsProcessed": 0,
-                "thumbnailsTotal": 0, "complete": null, "message": "", "lastError": null
+                "thumbnailsTotal": 0, "interpreted": 0, "interpretationTotal": 0,
+                "complete": null, "message": "", "lastError": null
             })
         );
         for (phase, expected) in [
             (ScanPhase::Robots, "robots"),
             (ScanPhase::Sitemap, "sitemap"),
             (ScanPhase::Page, "page"),
+            (ScanPhase::Interpreting, "interpreting"),
             (ScanPhase::Matching, "matching"),
             (ScanPhase::Thumbnails, "thumbnails"),
             (ScanPhase::Complete, "complete"),

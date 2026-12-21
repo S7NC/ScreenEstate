@@ -1,14 +1,131 @@
 use crate::{
-    AppState, Approval, Listing, PictureAttachment, Profile, ScanPhase, ScanProgress, Settings,
-    Store,
+    AppState, Approval, Listing, PictureAttachment, Profile, PublishPhase, PublishProgress,
+    PublishResponse, ScanPhase, ScanProgress, Settings, Store,
 };
-use std::sync::{Arc, Mutex};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+};
 use tauri::{Emitter, EventTarget, Manager, State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use zeroize::Zeroizing;
 
 struct Backend(Arc<Mutex<Store>>);
+struct AiBackend(Arc<AiManager>);
+struct AiManager {
+    directory: PathBuf,
+    runtime: PathBuf,
+    engine: Mutex<Option<Arc<crate::local_ai::LocalAi>>>,
+    session: Mutex<()>,
+}
+impl AiManager {
+    fn get(&self) -> Result<Arc<crate::local_ai::LocalAi>, String> {
+        let mut engine = self
+            .engine
+            .lock()
+            .map_err(|_| "Local AI lock unavailable")?;
+        if let Some(engine) = engine.as_ref() {
+            return Ok(Arc::clone(engine));
+        }
+        let ready = Arc::new(crate::local_ai::LocalAi::new(
+            &self.directory,
+            &self.runtime,
+        )?);
+        *engine = Some(Arc::clone(&ready));
+        Ok(ready)
+    }
+    fn cancel(&self) {
+        if let Ok(engine) = self.engine.lock() {
+            if let Some(engine) = engine.as_ref() {
+                engine.cancel();
+            }
+        }
+    }
+
+    fn scan_session(&self) -> Result<(MutexGuard<'_, ()>, Option<AiSession>), String> {
+        // Reject before Store begins a scan or advances its generation. Never let
+        // an overlapping request silently run without AI or close another child.
+        let admission = self.session.try_lock().map_err(|_| {
+            "A website scan is already running. Wait for it to finish before starting another scan.".to_owned()
+        })?;
+        let engine = self.get()?;
+        let status = engine.status();
+        let session = if status.enabled
+            && status.model_ready
+            && status.runtime_available
+            && !status.downloading
+        {
+            engine.begin_session()?;
+            Some(AiSession(engine))
+        } else {
+            None
+        };
+        Ok((admission, session))
+    }
+}
+struct AiSession(Arc<crate::local_ai::LocalAi>);
+impl Drop for AiSession {
+    fn drop(&mut self) {
+        self.0.finish_session();
+    }
+}
+
+#[tauri::command]
+async fn local_ai_status(ai: State<'_, AiBackend>) -> Result<crate::local_ai::AiStatus, String> {
+    let manager = Arc::clone(&ai.0);
+    tauri::async_runtime::spawn_blocking(move || Ok(manager.get()?.status()))
+        .await
+        .map_err(|_| "Local AI status task could not finish".to_owned())?
+}
+#[tauri::command]
+async fn set_local_ai_enabled(
+    enabled: bool,
+    ai: State<'_, AiBackend>,
+) -> Result<crate::local_ai::AiStatus, String> {
+    let manager = Arc::clone(&ai.0);
+    tauri::async_runtime::spawn_blocking(move || manager.get()?.set_enabled(enabled))
+        .await
+        .map_err(|_| "Local AI settings task could not finish".to_owned())?
+}
+#[tauri::command]
+async fn download_local_ai(
+    window: WebviewWindow,
+    ai: State<'_, AiBackend>,
+) -> Result<crate::local_ai::AiStatus, String> {
+    let manager = Arc::clone(&ai.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        manager.get()?.download(|status| {
+            let _ = window.emit_to(
+                EventTarget::webview_window(window.label()),
+                "local-ai-progress",
+                &status,
+            );
+        })
+    })
+    .await
+    .map_err(|_| "Local AI download task could not finish".to_owned())?
+}
+#[tauri::command]
+async fn cancel_local_ai_download(
+    ai: State<'_, AiBackend>,
+) -> Result<crate::local_ai::AiStatus, String> {
+    let manager = Arc::clone(&ai.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        let engine = manager.get()?;
+        engine.cancel();
+        Ok(engine.status())
+    })
+    .await
+    .map_err(|_| "Local AI cancellation task could not finish".to_owned())?
+}
+#[tauri::command]
+async fn remove_local_ai(ai: State<'_, AiBackend>) -> Result<crate::local_ai::AiStatus, String> {
+    let manager = Arc::clone(&ai.0);
+    tauri::async_runtime::spawn_blocking(move || manager.get()?.remove())
+        .await
+        .map_err(|_| "Local AI removal task could not finish".to_owned())?
+}
 async fn work<T: Send + 'static>(
     backend: State<'_, Backend>,
     task: impl FnOnce(&mut Store) -> crate::Result<T> + Send + 'static,
@@ -193,6 +310,7 @@ async fn scan_website(
     scan_id: String,
     window: WebviewWindow,
     backend: State<'_, Backend>,
+    ai: State<'_, AiBackend>,
 ) -> Result<AppState, String> {
     validate_scan_id(&scan_id)?;
     let latest = Arc::new(Mutex::new(ScanProgress {
@@ -201,21 +319,39 @@ async fn scan_website(
     }));
     let snapshot = Arc::clone(&latest);
     let caller = window.clone();
-    let result = work(backend, move |store| {
-        store.scan_website_with_progress(&url, |mut progress| {
-            progress.scan_id = scan_id.clone();
-            if let Ok(mut snapshot) = snapshot.lock() {
-                *snapshot = progress.clone();
-            }
-            // A closed/unsubscribed WebView must never abort the scan.
-            let _ = caller.emit_to(
-                EventTarget::webview_window(caller.label()),
-                "scan-progress",
-                &progress,
-            );
-        })
+    let store = Arc::clone(&backend.0);
+    let manager = Arc::clone(&ai.0);
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        let (_admission, session) = manager.scan_session()?;
+        Store::scan_website_shared(
+            &store,
+            &url,
+            |mut progress| {
+                progress.scan_id = scan_id.clone();
+                if let Ok(mut snapshot) = snapshot.lock() {
+                    *snapshot = progress.clone();
+                }
+                // A closed/unsubscribed WebView must never abort the scan.
+                let _ = caller.emit_to(
+                    EventTarget::webview_window(caller.label()),
+                    "scan-progress",
+                    &progress,
+                );
+            },
+            |scan, progress, callback| {
+                if let Some(session) = &session {
+                    crate::interpret::assist(scan, progress, callback, |prompt, schema| {
+                        session.0.infer(prompt, schema).map_err(crate::fail)
+                    })?;
+                }
+                Ok(())
+            },
+        )
+        .map_err(|error| error.to_string())
     })
-    .await;
+    .await
+    .map_err(|_| "Website scan task could not finish".to_owned())
+    .and_then(|result| result);
     if result.is_err() {
         let mut progress = latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if progress.phase != ScanPhase::Failed {
@@ -270,9 +406,53 @@ async fn discard_changes(
 #[tauri::command]
 async fn publish_changes(
     approvals: Vec<Approval>,
+    batch_id: String,
+    window: WebviewWindow,
     backend: State<'_, Backend>,
-) -> Result<AppState, String> {
-    work(backend, move |s| s.publish_changes(approvals)).await
+) -> Result<PublishResponse, String> {
+    validate_batch_id(&batch_id)?;
+    let mut initial = PublishProgress::new(&approvals);
+    initial.batch_id = batch_id.clone();
+    let latest = Arc::new(Mutex::new(initial));
+    let snapshot = Arc::clone(&latest);
+    let caller = window.clone();
+    match work(backend, move |store| {
+        let mut response = store.publish_changes_with_progress(approvals, |mut progress| {
+            progress.batch_id = batch_id.clone();
+            *snapshot.lock().unwrap_or_else(|e| e.into_inner()) = progress.clone();
+            // Event delivery is best effort; the command response is authoritative.
+            let _ = caller.emit_to(
+                EventTarget::webview_window(caller.label()),
+                "publish-progress",
+                &progress,
+            );
+        });
+        response.summary.batch_id = batch_id;
+        Ok(response)
+    })
+    .await
+    {
+        Ok(response) => Ok(response),
+        Err(message) => {
+            let mut summary = latest.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            summary.current_title = None;
+            summary.emit(PublishPhase::Failed, &message, &mut |progress| {
+                let _ = window.emit_to(
+                    EventTarget::webview_window(window.label()),
+                    "publish-progress",
+                    &progress,
+                );
+            });
+            Ok(PublishResponse {
+                state: None,
+                summary,
+            })
+        }
+    }
+}
+
+fn validate_batch_id(value: &str) -> Result<(), String> {
+    validate_scan_id(value).map_err(|_| "A valid batch UUID is required".into())
 }
 #[tauri::command]
 async fn cancel_profile_upload(
@@ -320,13 +500,24 @@ pub fn run() {
         )
         .setup(|app| {
             let directory = app.path().app_data_dir()?;
-            let store = Store::open(directory)?;
+            let store = Store::open(&directory)?;
             app.manage(Backend(Arc::new(Mutex::new(store))));
+            app.manage(AiBackend(Arc::new(AiManager {
+                directory,
+                runtime: app.path().resource_dir()?.join("local-ai"),
+                engine: Mutex::new(None),
+                session: Mutex::new(()),
+            })));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             client_state,
             check_for_updates,
+            local_ai_status,
+            set_local_ai_enabled,
+            download_local_ai,
+            cancel_local_ai_download,
+            remove_local_ai,
             create_identity,
             login_identity,
             unlock_identity,
@@ -350,13 +541,132 @@ pub fn run() {
             logout,
             open_external
         ])
-        .run(tauri::generate_context!())
-        .expect("Screen Estate desktop runtime failed");
+        .build(tauri::generate_context!())
+        .expect("Screen Estate desktop runtime failed")
+        .run(|app, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                app.state::<AiBackend>().0.cancel();
+            }
+        });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scan_admission_rejects_overlap_before_engine_initialization() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = AiManager {
+            directory: directory.path().join("unused-data"),
+            runtime: directory.path().join("missing-runtime"),
+            engine: Mutex::new(None),
+            session: Mutex::new(()),
+        };
+        let admission = manager.session.lock().unwrap();
+        let error = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    manager
+                        .scan_session()
+                        .err()
+                        .expect("overlapping scan must be rejected")
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(error.contains("already running") && error.contains("Wait"));
+        assert!(manager.engine.lock().unwrap().is_none());
+        assert!(!manager.directory.exists());
+        assert!(manager.session.try_lock().is_err());
+        drop(admission);
+        assert!(manager.scan_session().is_ok());
+    }
+
+    #[test]
+    fn disabled_or_unready_ai_does_not_create_a_teardown_guard() {
+        let directory = tempfile::tempdir().unwrap();
+        let manager = AiManager {
+            directory: directory.path().to_path_buf(),
+            runtime: directory.path().join("missing-runtime"),
+            engine: Mutex::new(None),
+            session: Mutex::new(()),
+        };
+        let engine = manager.get().unwrap();
+        for enabled in [false, true] {
+            engine.set_enabled(enabled).unwrap();
+            let (admission, session) = manager.scan_session().unwrap();
+            assert!(session.is_none());
+            assert!(manager
+                .scan_session()
+                .err()
+                .unwrap()
+                .contains("already running"));
+            drop(session);
+            drop(admission);
+            assert_eq!(engine.status().enabled, enabled);
+            assert!(engine.status().error.is_none());
+        }
+    }
+
+    /// Exercise the actual desktop scan admission/guard with scratch model storage.
+    #[test]
+    #[ignore = "requires LOCAL_AI_SMOKE_DATA and LOCAL_AI_SMOKE_RUNTIME with verified model/runtime"]
+    fn real_ai_scan_admission_smoke() {
+        let manager = AiManager {
+            directory: std::env::var_os("LOCAL_AI_SMOKE_DATA")
+                .expect("scratch data directory")
+                .into(),
+            runtime: std::env::var_os("LOCAL_AI_SMOKE_RUNTIME")
+                .expect("prepared runtime directory")
+                .into(),
+            engine: Mutex::new(None),
+            session: Mutex::new(()),
+        };
+        let engine = manager.get().unwrap();
+        engine.set_enabled(true).unwrap();
+        let (admission, session) = manager.scan_session().unwrap();
+        let session = session.expect("enabled, verified model must get an inference guard");
+        let schema = serde_json::json!({"type":"object", "properties":{"bedrooms":{"type":"integer"}}, "required":["bedrooms"], "additionalProperties":false});
+        assert_eq!(
+            session
+                .0
+                .infer("Public listing: 6 bedrooms. Extract bedrooms.", &schema)
+                .unwrap(),
+            serde_json::json!({"bedrooms":6})
+        );
+        assert!(manager
+            .scan_session()
+            .err()
+            .unwrap()
+            .contains("already running"));
+        assert_eq!(
+            session
+                .0
+                .infer("Public listing: 7 bedrooms. Extract bedrooms.", &schema)
+                .unwrap(),
+            serde_json::json!({"bedrooms":7})
+        );
+        engine.cancel();
+        assert!(session
+            .0
+            .infer("Public listing: 6 bedrooms. Extract bedrooms.", &schema)
+            .unwrap_err()
+            .contains("cancelled"));
+        drop(session);
+        drop(admission);
+        let (_admission, next) = manager.scan_session().unwrap();
+        assert_eq!(
+            next.as_ref()
+                .unwrap()
+                .0
+                .infer("Public listing: 6 bedrooms. Extract bedrooms.", &schema)
+                .unwrap(),
+            serde_json::json!({"bedrooms":6})
+        );
+        drop(next);
+        engine.set_enabled(false).unwrap();
+    }
 
     #[test]
     fn scan_tokens_require_hyphenated_uuids_without_echoing_invalid_input() {
@@ -365,6 +675,7 @@ mod tests {
             "550E8400-E29B-41D4-A716-446655440000",
         ] {
             assert!(validate_scan_id(valid).is_ok());
+            assert!(validate_batch_id(valid).is_ok());
         }
         for invalid in [
             "",
@@ -377,6 +688,10 @@ mod tests {
             assert_eq!(
                 validate_scan_id(invalid).unwrap_err(),
                 "A valid scan UUID is required"
+            );
+            assert_eq!(
+                validate_batch_id(invalid).unwrap_err(),
+                "A valid batch UUID is required"
             );
         }
     }

@@ -94,6 +94,18 @@ pub(crate) fn fetch_preview<F: Fetch>(
     thumbnail(&reply.body)
 }
 
+pub(crate) fn preview_error(error: &crate::Error) -> String {
+    let message = error.to_string().to_ascii_lowercase();
+    // Never return remote text, URLs, credentials or local filesystem paths to the UI.
+    if message.contains("robots") {
+        "The source blocks this cover via robots.txt. Choose another cover or ask the website owner to allow access."
+    } else if ["image", "decode", "format", "thumbnail"].iter().any(|word| message.contains(word)) {
+        "The cover could not be decoded as a supported JPEG, PNG or WebP image within size limits. Replace the cover and retry."
+    } else {
+        "The cover could not be downloaded safely. Check source access and your connection, then retry or replace the cover."
+    }.into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ImageJob {
     pub digest: String,
@@ -279,9 +291,41 @@ impl Cache {
         reader.decode().ok()?;
         Some(format!("data:image/jpeg;base64,{}", STANDARD.encode(bytes)))
     }
-    pub(crate) fn preview(&self, source: &str, protected: &HashSet<String>) -> Result<String> {
-        self.preview_using(source, protected, Network::for_url)
+    pub(crate) fn cached_preview_for(&self, source: &str, rendition: &str) -> Option<String> {
+        let provenance = std::fs::read(
+            self.root
+                .join(format!("thumb-{}.json", hash(source.as_bytes()))),
+        );
+        match provenance {
+            Ok(bytes) => {
+                let (stored, digest): (String, String) = serde_json::from_slice(&bytes).ok()?;
+                let preview = self.cached_preview(source)?;
+                (stored == rendition && digest == hash(preview.as_bytes())).then_some(preview)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && source == rendition => {
+                self.cached_preview(source)
+            }
+            _ => None,
+        }
     }
+    pub(crate) fn store_preview_for(
+        &self,
+        source: &str,
+        rendition: &str,
+        preview: &str,
+        protected: &HashSet<String>,
+    ) -> Result<()> {
+        // A thumbnail can never create a publication source-*.json cache entry.
+        // Bind the bytes as well as the URL, so an interrupted two-file replacement
+        // cannot serve an old rendition with new provenance (or the reverse).
+        self.space(preview.len() + 4096, protected)?;
+        self.save(
+            &format!("thumb-{}.json", hash(source.as_bytes())),
+            &serde_json::to_vec(&(rendition, hash(preview.as_bytes())))?,
+        )?;
+        self.store_preview(source, preview, protected)
+    }
+    #[cfg(test)]
     pub(crate) fn preview_using<F: Fetch>(
         &self,
         source: &str,
@@ -458,6 +502,50 @@ impl Uploader for LiveUploader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rendition_provenance_binds_exact_bytes_without_crossing_publication_cache() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache = Cache::new(directory.path()).unwrap();
+        let source = "https://agency.be/original.jpg?signature=original";
+        let rendition = "https://cdn.agency.be/small.jpg?signature=small";
+        let mut bytes = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(5, 3)
+            .write_to(&mut bytes, image::ImageFormat::Jpeg)
+            .unwrap();
+        let publication = cache
+            .store_prepared(
+                &format!("source-{}.json", hash(source.as_bytes())),
+                "https://blossom.agency.be",
+                bytes.get_ref().clone(),
+                "jpg".into(),
+                &HashSet::new(),
+            )
+            .unwrap();
+        let preview = thumbnail(bytes.get_ref()).unwrap();
+        cache
+            .store_preview_for(source, rendition, &preview, &HashSet::new())
+            .unwrap();
+        assert_eq!(
+            cache.cached_preview_for(source, rendition),
+            Some(preview.clone())
+        );
+        assert!(cache.cached_preview_for(source, source).is_none());
+        assert!(cache.cached_preview_for(rendition, rendition).is_none());
+        let reused = cache
+            .prepare(source, "https://other-blossom.agency.be", &HashSet::new())
+            .unwrap();
+        assert_eq!(reused.digest, publication.digest);
+        assert_eq!(cache.read(&reused).unwrap(), *bytes.get_ref());
+        // Simulate interruption between provenance and thumbnail replacement.
+        cache
+            .save(
+                &format!("thumb-{}.json", hash(source.as_bytes())),
+                &serde_json::to_vec(&(rendition, "different-digest")).unwrap(),
+            )
+            .unwrap();
+        assert!(cache.cached_preview_for(source, rendition).is_none());
+        assert_eq!(cache.read(&publication).unwrap(), *bytes.get_ref());
+    }
     #[test]
     fn profile_picture_preparation_uses_real_bytes_sanitized_cache_and_bounded_local_reads() {
         let dir = tempfile::tempdir().unwrap();

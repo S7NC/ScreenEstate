@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import App from "./App.vue";
 import * as api from "./api";
+import * as localAi from "./local-ai-api";
 import {
   defaultSettings,
   type AppState,
   type Listing,
+  type PublishProgress,
+  type PublishResponse,
   type ScanProgress,
 } from "./types";
 
@@ -33,12 +36,61 @@ vi.mock("./api", () => ({
   edit: vi.fn(),
   discard: vi.fn(),
   publish: vi.fn(),
+  onPublishProgress: vi.fn(),
   retry: vi.fn(),
   cancelProfileUpload: vi.fn(),
   logout: vi.fn(),
   openExternal: vi.fn(),
 }));
+vi.mock("./local-ai-api", () => ({
+  available: () => true,
+  status: vi.fn(),
+  onProgress: vi.fn(),
+  setEnabled: vi.fn(),
+  download: vi.fn(),
+  cancelDownload: vi.fn(),
+  remove: vi.fn(),
+}));
 const clone = <T>(value: T): T => JSON.parse(JSON.stringify(value));
+function publishSummary(
+  batchId: string,
+  outcomes: PublishProgress["outcomes"],
+  values: Partial<PublishProgress> = {},
+): PublishProgress {
+  const count = (status: PublishProgress["outcomes"][number]["status"]) =>
+    outcomes.filter((outcome) => outcome.status === status).length;
+  return {
+    batchId,
+    phase: "complete",
+    total: outcomes.length,
+    processed: outcomes.filter((outcome) => !["held", "not-attempted"].includes(outcome.status)).length,
+    accepted: count("accepted"),
+    pendingImages: count("pending-images"),
+    failed: count("failed"),
+    rejected: count("rejected"),
+    held: count("held"),
+    notAttempted: count("not-attempted"),
+    currentTitle: null,
+    message: "",
+    outcomes,
+    ...values,
+  };
+}
+function acceptedPublication(
+  approved: { id: string; revision: string }[],
+  batchId: string,
+): PublishResponse {
+  const outcomes = approved.map(({ id }) => ({
+    id,
+    title: data.changes.find((change) => change.id === id)!.title,
+    status: "accepted" as const,
+    eventId: `event-${id}`,
+    error: null,
+  }));
+  data.changes = data.changes.filter((change) => !approved.some(({ id }) => id === change.id));
+  data.deliveries.push(...outcomes.map((outcome) => ({ ...outcome, kind: "listing" as const })));
+  return { state: clone(data), summary: publishSummary(batchId, outcomes) };
+}
 function listing(id: string, title: string): Listing {
   return {
     id,
@@ -107,6 +159,7 @@ function fixture(): AppState {
     })),
     deliveries: [],
     previews: {},
+    previewErrors: {},
   };
 }
 let data: AppState;
@@ -127,6 +180,13 @@ async function review() {
   await button(
     `Review selected (${wrapper.findAll(".listing-card.selected").length})`,
   ).trigger("click");
+}
+async function profilePictureStep() {
+  for (const name of ["name", "business", "website"]) {
+    expect(wrapper.find(`.profile-setup input[name="${name}"]`).exists()).toBe(true);
+    await wrapper.find(".profile-setup").trigger("submit");
+  }
+  expect(wrapper.find(".profile-setup-counter").text()).toBe("Profile 4 of 4");
 }
 async function beginScan() {
   await button("Sync website").trigger("click");
@@ -153,6 +213,17 @@ beforeEach(() => {
   vi.mocked(api.load).mockImplementation(async () => clone(data));
   vi.mocked(api.loadPreviews).mockImplementation(async () => clone(data));
   vi.mocked(api.onScanProgress).mockResolvedValue(() => {});
+  vi.mocked(api.onPublishProgress).mockResolvedValue(() => {});
+  vi.mocked(localAi.status).mockResolvedValue({
+    enabled: false, runtimeAvailable: true, modelReady: false, downloading: false,
+    downloadedBytes: 0, totalBytes: 0, modelName: "Fixture local model",
+  });
+  vi.mocked(localAi.onProgress).mockResolvedValue(() => {});
+  vi.mocked(localAi.cancelDownload).mockResolvedValue({
+    enabled: false, runtimeAvailable: true, modelReady: false, downloading: false,
+    downloadedBytes: 0, totalBytes: 0, modelName: "Fixture local model",
+  });
+  vi.mocked(api.publish).mockImplementation(async (approved, batchId) => acceptedPublication(approved, batchId));
   vi.mocked(api.saveSettings).mockImplementation(async (settings) => {
     data.settings = clone(settings);
     data.languageChosen = true;
@@ -304,20 +375,25 @@ describe("welcome and account setup", () => {
     await flushPromises();
     expect(api.createIdentity).toHaveBeenCalledOnce();
     expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 3");
-    expect(wrapper.find(".account-heading h2").text()).toBe("Public profile");
-    expect(wrapper.findAll(".profile-section-heading").map((item) => item.text()))
-      .toEqual(["Business details", "Contact details", "Profile image optional"]);
+    expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
     for (const name of ["name", "business"]) {
       const input = wrapper.find(`input[name="${name}"]`);
       expect(input.attributes("required")).toBeDefined();
       expect((input.element as HTMLInputElement).checkValidity()).toBe(false);
       await input.setValue(name === "name" ? "Fixture broker" : "Fixture agency");
       expect((input.element as HTMLInputElement).checkValidity()).toBe(true);
+      await wrapper.find(".profile-setup").trigger("submit");
     }
-    for (const name of ["website", "phone", "picture"])
-      expect(wrapper.find(`input[name="${name}"]`).attributes("required")).toBeUndefined();
+    expect(wrapper.find('.profile-setup input[name="website"]').attributes("required")).toBeDefined();
+    await wrapper.find(".profile-setup").trigger("submit");
+    expect(wrapper.find('.profile-setup input[name="website"]').attributes("aria-invalid")).toBe("true");
+    expect(wrapper.find(".terms").exists()).toBe(false);
+    await wrapper.find('input[name="website"]').setValue("agency.be");
+    await wrapper.find(".profile-setup").trigger("submit");
+    expect(wrapper.find(".profile-setup-counter").text()).toBe("Profile 4 of 4");
+    expect(wrapper.find('input[name="phone"]').exists()).toBe(false);
     expect(api.saveProfile).not.toHaveBeenCalled();
-    await wrapper.find(".wizard-card form").trigger("submit");
+    await button("Skip image").trigger("click");
     expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
     expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
     expect(wrapper.findAll('.terms input[type="checkbox"]')).toHaveLength(3);
@@ -344,7 +420,7 @@ describe("welcome and account setup", () => {
     await approve.trigger("click");
     await flushPromises();
     expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith({
-      name: "Fixture broker", businessName: "Fixture agency", website: "", phone: "", picture: null,
+      name: "Fixture broker", businessName: "Fixture agency", website: "https://agency.be", phone: "", picture: null,
     }, true, null);
     expect(wrapper.find(".connect-card h2").text()).toBe("Import Listing Scan");
     expect(api.scan).not.toHaveBeenCalled();
@@ -367,7 +443,7 @@ describe("welcome and account setup", () => {
     await wrapper.find(".wizard-card form").trigger("submit");
     await flushPromises();
     expect(api.login).toHaveBeenCalledExactlyOnceWith("fixture-secret-not-a-real-key", "fixture-passphrase");
-    expect(wrapper.find(".account-heading h2").text()).toBe("Public profile");
+    expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
     await button("Back").trigger("click");
     expect((wrapper.find('textarea[name="secret"]').element as HTMLTextAreaElement).value).toBe("");
     expect((wrapper.find('input[name="passphrase"]').element as HTMLInputElement).value).toBe("");
@@ -382,10 +458,10 @@ describe("welcome and account setup", () => {
     expect(wrapper.find(".topbar .wordmark").exists()).toBe(true);
     expect(wrapper.find(".topbar .business-label").text()).toBe("Agency");
     expect(wrapper.find(".topbar .language-picker").exists()).toBe(true);
-    expect(wrapper.find("main > .journey-progress > .workflow-steps .workflow-current").text()).toBe("Step 3 of 4");
+    expect(wrapper.find("main > .journey-progress > .workflow-steps .workflow-current").text()).toBe("Step 2 of 4");
     expect(wrapper.find(".portfolio .workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".verification-badge").text()).toBe("NIP-05: Skipped / not verified");
-    expect(wrapper.findAll(".workflow-list li")[1]!.classes()).toContain("skipped");
+    expect(wrapper.findAll(".workflow-list li")[3]!.classes()).toContain("skipped");
     expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
@@ -400,25 +476,43 @@ describe("welcome and account setup", () => {
   });
 });
 
-describe("optional domain identity after scanning", () => {
-  async function firstScan() {
+describe("optional domain identity after first publishing", () => {
+  async function firstPublication() {
     data.nip05.setup = "not-started";
     data.listings[0]!.images = ["https://images.agency.be/first.jpg", "https://images.agency.be/second.jpg"];
+    data.changes.push({
+      ...clone(data.changes[0]!), id: "extra-update", listingId: "extra", kind: "update",
+      title: "Existing listing", draft: clone(data.listings[2]!), revision: "extra-revision",
+    });
     vi.mocked(api.scan).mockImplementation(async () => clone(data));
     await open();
-    await check("one");
     await beginScan();
-    expect(wrapper.find(".verification-card").exists()).toBe(true);
-    expect(wrapper.find("main > .journey-progress .workflow-current").text()).toBe("Step 2 of 4");
-    expect(wrapper.find(".verification-card .workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".verification-card").exists()).toBe(false);
+    expect(wrapper.find(".portfolio").exists()).toBe(true);
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
     expect(api.publish).not.toHaveBeenCalled();
+    await check("extra");
+    await review();
+    expect(wrapper.find('.modal .workflow-current').text()).toBe("Step 3 of 4");
+    await button("Approve & publish", wrapper.find('[role="dialog"]')).trigger("click");
+    await flushPromises();
+    expect(button("Connect your domain (optional)").exists()).toBe(true);
+    await button("View listings").trigger("click");
+    await check("one");
+    await wrapper.find('button[aria-label="Settings"]').trigger("click");
+    await button("Brokerage profile").trigger("click");
+    await wrapper.find(".modal .verification-badge").trigger("click");
+    expect(wrapper.find(".verification-card").exists()).toBe(true);
+    expect(wrapper.find("main > .journey-progress .workflow-current").text()).toBe("Step 4 of 4");
+    expect(wrapper.find(".verification-card .workflow-steps").exists()).toBe(false);
+    expect(api.publish).toHaveBeenCalledExactlyOnceWith([{ id: "extra-update", revision: "extra-revision" }], expect.any(String));
     expect(api.saveProfile).not.toHaveBeenCalled();
     expect(api.publishNip05).not.toHaveBeenCalled();
   }
 
   it("generates current-key JSON and exports locally without checking, publishing or changing state", async () => {
     vi.mocked(api.exportNip05).mockResolvedValue(false);
-    await firstScan();
+    await firstPublication();
     const before = clone(data);
     await button("Generate file").trigger("click");
     await flushPromises();
@@ -441,7 +535,7 @@ describe("optional domain identity after scanning", () => {
       data.nip05 = { setup: "not-started", identifier, checkedAt: Math.floor(Date.now() / 1000) - 1, status: "match", message: null };
       return clone(data);
     });
-    await firstScan();
+    await firstPublication();
     expect(button("Publish identifier").attributes("disabled")).toBeDefined();
     await button("Check live mapping").trigger("click");
     await flushPromises();
@@ -454,15 +548,15 @@ describe("optional domain identity after scanning", () => {
     await flushPromises();
     expect(api.skipNip05).toHaveBeenCalledOnce();
     expect(wrapper.find(".verification-badge").text()).toContain("Skipped / not verified");
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 4");
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
     expect(card("one").classes()).toContain("selected");
     expect(data.changes.map(({ id }) => id)).toEqual(["one", "two"]);
     expect(data.listings[0]!.images).toHaveLength(2);
-    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenCalledOnce();
   });
 
   it("skips explicitly, keeps the selected drafts and does not prompt again on the next scan", async () => {
-    await firstScan();
+    await firstPublication();
     await button("Skip for now").trigger("click");
     await flushPromises();
     expect(api.skipNip05).toHaveBeenCalledOnce();
@@ -473,23 +567,23 @@ describe("optional domain identity after scanning", () => {
     expect(api.scan).toHaveBeenCalledTimes(2);
     expect(wrapper.find(".verification-card").exists()).toBe(false);
     expect(card("one").classes()).toContain("selected");
-    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenCalledOnce();
     expect(api.publishNip05).not.toHaveBeenCalled();
   });
 
   it("does not leave optional setup when persisting a skip fails", async () => {
     vi.mocked(api.skipNip05).mockRejectedValue(new Error("Skip could not be saved"));
-    await firstScan();
+    await firstPublication();
     await button("Skip for now").trigger("click");
     await flushPromises();
     expect(wrapper.find(".verification-card").exists()).toBe(true);
     expect(wrapper.find('[role="alert"]').text()).toContain("Skip could not be saved");
     expect(data.nip05.setup).toBe("not-started");
-    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenCalledOnce();
   });
 
   it("publishes a checked identifier only on its explicit button and continues without marking it skipped", async () => {
-    await firstScan();
+    await firstPublication();
     data.nip05 = { setup: "not-started", identifier: "agency@agency.be", checkedAt: Math.floor(Date.now() / 1000) - 1, status: "match", message: null };
     vi.mocked(api.checkNip05).mockImplementation(async () => clone(data));
     vi.mocked(api.publishNip05).mockImplementation(async (identifier) => {
@@ -509,7 +603,7 @@ describe("optional domain identity after scanning", () => {
     expect(api.skipNip05).not.toHaveBeenCalled();
     expect(wrapper.find(".verification-badge").text()).toContain("Domain linked to profile");
     expect(card("one").classes()).toContain("selected");
-    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenCalledOnce();
   });
 });
 
@@ -529,6 +623,8 @@ describe("real scan activity", () => {
     errors: 0,
     thumbnailsProcessed: 0,
     thumbnailsTotal: 0,
+    interpreted: 0,
+    interpretationTotal: 0,
     complete: null,
     message: "Reading property page",
     lastError: null,
@@ -582,6 +678,19 @@ describe("real scan activity", () => {
     expect(wrapper.find("progress").attributes("value")).toBe("4");
     expect(wrapper.find("progress").attributes("max")).toBe("11");
     expect(wrapper.find(".scan-progress").text()).not.toMatch(/\d+%/);
+    update(progress(id, { phase: "interpreting", interpreted: 2, interpretationTotal: 5 }));
+    await flushPromises();
+    expect(wrapper.findAll(".scan-stages li")).toHaveLength(5);
+    expect(wrapper.find('.scan-stages [aria-current="step"]').text()).toContain("Interpreting property details locally");
+    expect(wrapper.find("progress").attributes("value")).toBe("2");
+    expect(wrapper.find("progress").attributes("max")).toBe("5");
+    await button("Continue without local AI").trigger("click");
+    await flushPromises();
+    expect(localAi.cancelDownload).toHaveBeenCalledOnce();
+    expect(wrapper.find(".scan-progress").exists()).toBe(true);
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
     finish(clone(data));
     await flushPromises();
     expect(stop).toHaveBeenCalledOnce();
@@ -760,6 +869,36 @@ describe("visible, selected-only listing review", () => {
     ).toBeDefined();
     expect(api.publish).not.toHaveBeenCalled();
   });
+  it("excludes selected pending deliveries from readiness and explains their publication blocker in review", async () => {
+    data.changes[0]!.publicationBlocker = "pending-delivery";
+    data.deliveries = [{ id: "approved-one", kind: "listing", title: "Garden house", status: "pending-images", eventId: "signed-one", error: "Image upload pending" }];
+    await open();
+    await check("one");
+    expect(card("one").classes()).toContain("selected");
+    expect(wrapper.find(".selection-readiness").text()).toContain("0 ready");
+    expect(wrapper.find(".selection-readiness").text()).toContain("1 need details");
+    await check("two");
+    expect(wrapper.find(".selection-readiness").text()).toContain("1 ready");
+    expect(wrapper.find(".selection-readiness").text()).toContain("1 need details");
+    await check("two", false);
+    expect(wrapper.find(".selection-readiness").text()).toContain("0 ready");
+    await review();
+    const dialog = wrapper.find('[role="dialog"]');
+    expect(dialog.findAll(".diff-card")).toHaveLength(1);
+    expect(dialog.find(".diff-card h3").text()).toContain("Garden house");
+    expect(dialog.find(".diff-card .inline-warning").text()).toBe(
+      "An approved delivery is already pending. Retry that delivery before publishing a new revision.",
+    );
+    const approve = button("Approve & publish", dialog);
+    expect(approve.attributes("disabled")).toBeDefined();
+    expect(approve.attributes("aria-describedby")).toBe("batch-blockers");
+    await approve.trigger("click");
+    await flushPromises();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(card("one").classes()).toContain("selected");
+  });
   it("keeps selection while correcting missing data and approves the new revision only", async () => {
     data.listings[0]!.price = null;
     Object.assign(data.changes[0]!, {
@@ -774,12 +913,6 @@ describe("visible, selected-only listing review", () => {
         issues: [],
         revision: "corrected-revision",
       });
-      return clone(data);
-    });
-    vi.mocked(api.publish).mockImplementation(async (approved) => {
-      data.changes = data.changes.filter(
-        (c) => !approved.some((a) => a.id === c.id),
-      );
       return clone(data);
     });
     await open();
@@ -812,15 +945,9 @@ describe("visible, selected-only listing review", () => {
     await flushPromises();
     expect(api.publish).toHaveBeenCalledExactlyOnceWith([
       { id: "one", revision: "corrected-revision" },
-    ]);
+    ], expect.any(String));
   });
   it("publishes exactly the checked revisions and leaves unchecked/existing listings alone", async () => {
-    vi.mocked(api.publish).mockImplementation(async (approved) => {
-      data.changes = data.changes.filter(
-        (c) => !approved.some((a) => a.id === c.id),
-      );
-      return clone(data);
-    });
     await open();
     await check("two");
     await review();
@@ -833,17 +960,22 @@ describe("visible, selected-only listing review", () => {
     await flushPromises();
     expect(api.publish).toHaveBeenCalledExactlyOnceWith([
       { id: "two", revision: "revision-two" },
-    ]);
+    ], expect.any(String));
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    await button("View listings").trigger("click");
     expect(card("extra").text()).toContain("Existing listing");
     expect(card("one").find('input[type="checkbox"]').exists()).toBe(true);
   });
   it("keeps held listings selected and does not report a held batch as published", async () => {
-    vi.mocked(api.publish).mockImplementation(async () => {
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
       Object.assign(data.changes[0]!, {
         canPublish: false,
         issues: ["Remote revision changed"],
       });
-      return clone(data);
+      return {
+        state: clone(data),
+        summary: publishSummary(batchId, [{ id: "one", title: "Garden house", status: "held", eventId: null, error: "Remote revision changed" }]),
+      };
     });
     await open();
     await check("one");
@@ -853,10 +985,12 @@ describe("visible, selected-only listing review", () => {
     );
     await flushPromises();
     expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
-    expect(wrapper.text()).toContain(
-      "Some selected listings are still pending or need review",
-    );
+    expect(wrapper.find(".publish-heading h2").text()).toBe("0 published, 1 needs attention");
+    expect(wrapper.find(".publish-results").text()).toContain("Remote revision changed");
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
     expect(card("one").classes()).toContain("selected");
+    await button("Close", wrapper.find(".publish-activity")).trigger("click");
+    await review();
     expect(
       button("Approve & publish", wrapper.find('[role="dialog"]')).attributes(
         "disabled",
@@ -888,12 +1022,978 @@ describe("visible, selected-only listing review", () => {
   });
 });
 
+describe("shared import context integration", () => {
+  function importedDrafts(count: number) {
+    const template = clone(data.changes[0]!);
+    const drafts = Array.from({ length: count }, (_, index) => {
+      const draft = listing(`import-${index}`, `Imported property ${index + 1}`);
+      delete draft.facts.jurisdiction;
+      delete draft.facts.has_building;
+      draft.facts.category = index % 2 ? "land" : "residential";
+      draft.facts.offered_scope = index % 3 ? "unit" : "project";
+      return draft;
+    });
+    data.listings = [...clone(drafts), data.listings[2]!];
+    data.changes = drafts.map((draft) => ({
+      ...clone(template), id: `change-${draft.id}`, listingId: draft.id, title: draft.title,
+      draft, revision: `revision-${draft.id}`, canPublish: false,
+      issues: ["Missing jurisdiction", "Missing has_building"],
+    }));
+    return clone(drafts);
+  }
+  function save(draft: Listing) {
+    data.listings = data.listings.map((item) => item.id === draft.id ? clone(draft) : item);
+    const change = data.changes.find((item) => item.listingId === draft.id)!;
+    Object.assign(change, {
+      draft: clone(draft), revision: `completed-${draft.id}`, canPublish: true, issues: [],
+    });
+    return clone(data);
+  }
+  async function choose(building = "true") {
+    const panel = wrapper.find(".publication-overview .import-context");
+    await panel.find('[name="country"]').setValue("BE");
+    await panel.find('[name="jurisdiction"]').setValue("BE-VLG");
+    await panel.find('[name="has_building"]').setValue(building);
+    return panel;
+  }
+  function expectPrivateOnly() {
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(data.deliveries).toEqual([]);
+  }
+
+  it.each([2, 3, 55])("confirms missing fields across all %s mixed imports, including hidden drafts, without publishing", async (count) => {
+    const original = importedDrafts(count);
+    const existing = clone(data.listings.at(-1)!);
+    vi.mocked(api.edit).mockImplementation(async (draft) => save(draft));
+    await open();
+    const panel = wrapper.find(".publication-overview .import-context");
+    expect(panel.attributes("open")).toBeUndefined();
+    for (const select of panel.findAll("select")) expect(select.element.value).toBe("");
+    await check("import-0");
+    await wrapper.find(".search input").setValue("Imported property 1");
+    expect(card(`import-${count - 1}`).exists()).toBe(false);
+    expect(panel.find(".import-context-scope").text()).toBe(`${count} imported drafts with absent details across ${count} pending changes, including listings hidden by search.`);
+    await choose();
+    expect(panel.findAll("[data-change-id]")).toHaveLength(count);
+    expect(panel.find(`[data-change-id="change-import-${count - 1}"]`).text()).toContain(`Imported property ${count}`);
+    expect(panel.find(".import-context-count").text()).toBe(`${count} drafts will receive the listed missing fields.`);
+    expect(panel.find('button[type="submit"]').attributes("disabled")).toBeDefined();
+    await panel.find("form").trigger("submit");
+    expect(api.edit).not.toHaveBeenCalled();
+    expect(data.changes.map(({ draft }) => draft)).toEqual(original);
+    await panel.find('[name="acknowledged"]').setValue(true);
+    await panel.find("form").trigger("submit");
+    await flushPromises();
+    expect(api.edit).toHaveBeenCalledTimes(count);
+    for (const [index, draft] of original.entries()) {
+      const expected = { ...draft, facts: { ...draft.facts, jurisdiction: "BE-VLG", has_building: "true" } };
+      expect(api.edit).toHaveBeenNthCalledWith(index + 1, expected);
+      expect(data.changes[index]!.draft).toEqual(expected);
+      expect(data.changes[index]!.revision).toBe(`completed-${draft.id}`);
+    }
+    expect(data.listings.at(-1)).toEqual(existing);
+    expect(wrapper.find(".success-notice").text()).toContain(`Shared details saved to ${count} private drafts. Nothing was published.`);
+    expect(wrapper.find(".publication-readiness").text()).toBe(`${count} ready to publish`);
+    expect(panel.find('[name="acknowledged"]').element).toHaveProperty("checked", false);
+    expect(card("import-0").classes()).toContain("selected");
+    expect(wrapper.find(".busy-toast").exists()).toBe(false);
+    expectPrivateOnly();
+  });
+
+  it("preserves explicit false, blank and conflicting values and all unrelated imported content", async () => {
+    importedDrafts(3);
+    data.changes[0]!.draft.facts.extension = ["Keep", "both"];
+    data.changes[0]!.draft.warnings = ["No floor plan available"];
+    data.changes[1]!.draft.facts.has_building = "false";
+    Object.assign(data.changes[2]!.draft.facts, { jurisdiction: "BE-WAL", has_building: "" });
+    data.listings = data.changes.map(({ draft }) => clone(draft));
+    const original = clone(data.changes.map(({ draft }) => draft));
+    vi.mocked(api.edit).mockImplementation(async (draft) => save(draft));
+    await open();
+    const panel = await choose();
+    expect(panel.findAll("[data-change-id]")).toHaveLength(2);
+    expect(panel.find('[data-change-id="change-import-1"]').text()).not.toContain("Existing building");
+    expect(panel.find(".import-context-skipped").text()).toContain("Existing country or region does not exactly match");
+    await panel.find('[name="acknowledged"]').setValue(true);
+    await panel.find("form").trigger("submit");
+    await flushPromises();
+    expect(vi.mocked(api.edit).mock.calls.map(([draft]) => draft)).toEqual([
+      { ...original[0]!, facts: { ...original[0]!.facts, jurisdiction: "BE-VLG", has_building: "true" } },
+      { ...original[1]!, facts: { ...original[1]!.facts, jurisdiction: "BE-VLG" } },
+    ]);
+    expect(data.changes[2]!.draft).toEqual(original[2]);
+    expect(wrapper.find(".success-notice").text()).toContain("Shared details saved to 2 private drafts");
+    expectPrivateOnly();
+  });
+
+  it("awaits every private edit, disables actions throughout, and ignores repeated submission", async () => {
+    const original = importedDrafts(3);
+    const pending: (() => void)[] = [];
+    vi.mocked(api.edit).mockImplementation((draft) => new Promise((resolve) => {
+      pending.push(() => resolve(save(draft)));
+    }));
+    await open();
+    const panel = await choose();
+    await panel.find('[name="acknowledged"]').setValue(true);
+    await panel.find("form").trigger("submit");
+    for (let index = 0; index < original.length; index++) {
+      expect(api.edit).toHaveBeenCalledTimes(index + 1);
+      expect(panel.find("form").attributes("aria-busy")).toBe("true");
+      expect(panel.find("fieldset").attributes("disabled")).toBeDefined();
+      expect(button("Refresh from Nostr").attributes("disabled")).toBeDefined();
+      expect(wrapper.find('.publication-overview-actions button').attributes("disabled")).toBeDefined();
+      expect(wrapper.find(".busy-toast").text()).toContain("Completing shared private draft details...");
+      await panel.find("form").trigger("submit");
+      expect(api.edit).toHaveBeenCalledTimes(index + 1);
+      pending.shift()!();
+      await flushPromises();
+    }
+    expect(panel.find("form").attributes("aria-busy")).toBe("false");
+    expect(wrapper.find(".busy-toast").exists()).toBe(false);
+    expect(api.state).toHaveBeenCalledOnce();
+    expectPrivateOnly();
+  });
+
+  it.each(["edit error", "recovery error", "stale revision", "changed id"])("keeps completed private edits and stops the remaining scope after %s", async (failure) => {
+    const original = importedDrafts(3);
+    vi.mocked(api.edit).mockImplementationOnce(async (draft) => {
+      save(draft);
+      if (failure === "stale revision") data.changes[1]!.revision = "newer-import-revision";
+      if (failure === "changed id") data.changes[1]!.id = "replacement-change";
+      return clone(data);
+    }).mockRejectedValueOnce(new Error("Private draft save failed"));
+    await open();
+    if (failure === "edit error") vi.mocked(api.state).mockImplementationOnce(async () => ({
+      ...clone(data), profile: { ...clone(data.profile!), businessName: "Recovered agency" },
+    }));
+    if (failure === "recovery error") vi.mocked(api.state).mockRejectedValueOnce(new Error("Recovery unavailable"));
+    const panel = await choose();
+    await panel.find('[name="acknowledged"]').setValue(true);
+    await panel.find("form").trigger("submit");
+    await flushPromises();
+    const stale = failure === "stale revision" || failure === "changed id";
+    expect(api.edit).toHaveBeenCalledTimes(stale ? 1 : 2);
+    expect(api.state).toHaveBeenCalledTimes(stale ? 1 : 2);
+    if (!stale) expect(vi.mocked(api.edit).mock.invocationCallOrder[1]).toBeLessThan(vi.mocked(api.state).mock.invocationCallOrder[1]!);
+    expect(wrapper.find('[role="alert"]').text()).toContain(stale
+      ? "A draft changed while saving. Review the current missing details before trying again." : "Private draft save failed");
+    expect(wrapper.find(".success-notice").text()).toContain("Shared details saved to 1");
+    expect(wrapper.find(".success-notice").text()).toContain("Nothing was published.");
+    if (failure === "edit error") expect(wrapper.find(".topbar .business-label").text()).toBe("Recovered agency");
+    expect(data.changes[0]!.draft.facts).toEqual({ ...original[0]!.facts, jurisdiction: "BE-VLG", has_building: "true" });
+    expect(data.changes.slice(1).map(({ draft }) => draft)).toEqual(original.slice(1));
+    expect(panel.find(".import-context-count").text()).toBe("2 drafts will receive the listed missing fields.");
+    expect(panel.find('[name="acknowledged"]').element).toHaveProperty("checked", false);
+    expect(panel.find('button[type="submit"]').attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".busy-toast").exists()).toBe(false);
+    expectPrivateOnly();
+  });
+
+  it("discloses each AI suggestion with its source quote on cards and selected review, while counting assisted drafts globally", async () => {
+    importedDrafts(3);
+    const evidence = [
+      "Local AI suggestion: bedrooms=3; source: Three bedrooms overlooking the garden.",
+      "Local AI suggestion: living_area=125; source: Living area 125 m2.",
+    ];
+    data.changes[0]!.draft.warnings = [...evidence, "No floor plan available"];
+    data.changes[1]!.draft.warnings = ["Local AI suggestion: bedrooms=2; source: Two bedrooms beside the canal."];
+    data.changes[2]!.draft.warnings = ["No floor plan available"];
+    data.listings = data.changes.map(({ draft }) => clone(draft));
+    const original = clone(data);
+    await open();
+    const note = "Local AI suggested fields for 2 listings. Review the source evidence before approving publication.";
+    expect(wrapper.find(".publication-scan-warning").text()).toBe(note);
+    expect(card("import-0").find(".ai-evidence summary").text()).toBe("Local AI suggestions and source evidence");
+    expect(card("import-0").findAll(".ai-evidence p").map((item) => item.text())).toEqual(evidence);
+    expect(card("import-2").find(".ai-evidence").exists()).toBe(false);
+    await wrapper.find(".search input").setValue("Imported property 3");
+    expect(wrapper.findAll(".listing-card .ai-evidence")).toHaveLength(0);
+    expect(wrapper.find(".publication-scan-warning").text()).toBe(note);
+    await wrapper.find(".search input").setValue("");
+    await check("import-0");
+    await check("import-2");
+    await review();
+    const drafts = wrapper.findAll('[role="dialog"] .diff-card');
+    expect(drafts).toHaveLength(2);
+    expect(drafts[0]!.findAll(".ai-evidence p").map((item) => item.text())).toEqual(evidence);
+    expect(drafts[1]!.find(".ai-evidence").exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').text()).not.toContain("Two bedrooms beside the canal");
+    expect(api.edit).not.toHaveBeenCalled();
+    expect(data).toEqual(original);
+    expectPrivateOnly();
+  });
+});
+
+describe("Publish all integration", () => {
+  it.each([false, true])("uses singular overview and success copy with another blocked change: %s", async (blocked) => {
+    if (blocked) data.changes[1]!.canPublish = false;
+    else data.changes = data.changes.slice(0, 1);
+    await open();
+    expect(wrapper.find(".publication-readiness").text()).toContain("1 ready to publish");
+    if (blocked) expect(wrapper.find(".publication-readiness").text()).toContain("1 needs attention");
+    await button(blocked ? "Publish 1 ready listing" : "Publish 1 listing").trigger("click");
+    await flushPromises();
+    expect(api.publish).toHaveBeenCalledExactlyOnceWith([{ id: "one", revision: "revision-one" }], expect.any(String));
+    expect(wrapper.find(".publish-success-count").text()).toBe("1 listing accepted by your relay.");
+  });
+
+  it("publishes every globally eligible pending revision with an explicit count, independent of filters or selection", async () => {
+    const update = { ...listing("updated", "Updated villa"), eventId: "previous-villa-event" };
+    data.listings.push(update);
+    data.changes.push({
+      ...clone(data.changes[0]!), id: "villa-change", listingId: update.id,
+      title: update.title, draft: update, kind: "update", revision: "villa-revision",
+    });
+    for (const id of ["incomplete", "no-fields", "pending-delivery"]) {
+      const draft = listing(id, id);
+      data.listings.push(draft);
+      data.changes.push({
+        ...clone(data.changes[0]!), id, listingId: id, title: id, draft,
+        revision: `revision-${id}`,
+        canPublish: id !== "incomplete",
+        fields: id === "no-fields" ? [] : clone(data.changes[0]!.fields),
+        publicationBlocker: id === "pending-delivery" ? "pending-delivery" : null,
+        issues: id === "incomplete" ? ["Missing required details"] : [],
+      });
+    }
+    data.deliveries = [{ id: "older-pending-delivery", kind: "listing", title: "pending-delivery", status: "pending-images", eventId: "already-approved-event", error: "Image server unavailable" }];
+    await open();
+    await check("one");
+    await wrapper.findAll(".tabs button")[1]!.trigger("click");
+    await wrapper.find(".search input").setValue("Canal");
+    expect(wrapper.findAll(".listing-card")).toHaveLength(1);
+    expect(wrapper.find(".hidden-selection").text()).toBe("1 selected outside this view");
+    expect(wrapper.find(".publication-readiness").text()).toContain("3 ready to publish");
+    expect(wrapper.find(".publication-readiness").text()).toContain("3 need attention");
+    expect(wrapper.find(".publication-scope").text()).toContain("all pending changes, regardless of your current filters");
+    expect(wrapper.find(".publication-target").text()).toContain(data.settings.relayUrl);
+    expect(wrapper.find(".publication-blockers").text()).toContain("Retry that delivery before publishing a new revision");
+    const publish = button("Publish 3 ready listings");
+    expect(publish.attributes("disabled")).toBeUndefined();
+    expect(api.publish).not.toHaveBeenCalled();
+    await publish.trigger("click");
+    await flushPromises();
+    expect(api.publish).toHaveBeenCalledExactlyOnceWith([
+      { id: "one", revision: "revision-one" },
+      { id: "two", revision: "revision-two" },
+      { id: "villa-change", revision: "villa-revision" },
+    ], expect.stringMatching(/^[a-f0-9-]{36}$/));
+    expect(data.changes.map(({ id }) => id)).toEqual(["incomplete", "no-fields", "pending-delivery"]);
+    expect(data.deliveries[0]!.eventId).toBe("already-approved-event");
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(wrapper.find(".publish-success-count").text()).toBe("3 listings accepted by your relay.");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    await button("View listings").trigger("click");
+    await wrapper.find(".search input").setValue("");
+    expect(wrapper.findAll(".listing-card")).toHaveLength(7);
+    expect(card("extra").text()).toContain("Existing listing");
+    expect(wrapper.find(".selection-summary").text()).toContain("0 selected");
+  });
+
+  it.each(["canPublish", "fields", "publicationBlocker"] as const)(
+    "disables Publish all when every pending change is blocked by %s", async (reason) => {
+      for (const change of data.changes) {
+        if (reason === "canPublish") change.canPublish = false;
+        if (reason === "fields") change.fields = [];
+        if (reason === "publicationBlocker") change.publicationBlocker = "pending-delivery";
+      }
+      await open();
+      expect(wrapper.find(".publication-readiness").text()).toContain("0 ready to publish");
+      const publish = button("Publish 0 ready listings");
+      expect(publish.attributes("disabled")).toBeDefined();
+      await publish.trigger("click");
+      expect(api.onPublishProgress).not.toHaveBeenCalled();
+      expect(api.publish).not.toHaveBeenCalled();
+      expect(api.retry).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["locked identity", "missing consent"])("blocks both publication paths for %s", async (reason) => {
+    if (reason === "locked identity") data.identity.locked = true;
+    else data.termsAccepted = false;
+    await open();
+    expect(button("Publish all 2 listings").attributes("disabled")).toBeDefined();
+    await button("Publish all 2 listings").trigger("click");
+    await check("one");
+    await review();
+    const approve = button("Approve & publish", wrapper.find('[role="dialog"]'));
+    expect(approve.attributes("disabled")).toBeDefined();
+    await approve.trigger("click");
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+  });
+
+  it("snapshots exact revisions before listener registration and guards duplicate clicks while registration or publishing is pending", async () => {
+    let registered!: (stop: () => void) => void;
+    let finish!: (response: PublishResponse) => void;
+    const stop = vi.fn();
+    vi.mocked(api.onPublishProgress).mockReturnValue(new Promise((resolve) => { registered = resolve; }));
+    vi.mocked(api.publish).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    const publish = button("Publish all 2 listings");
+    const firstClick = publish.trigger("click");
+    const secondClick = publish.trigger("click");
+    await Promise.all([firstClick, secondClick]);
+    expect(api.onPublishProgress).toHaveBeenCalledOnce();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(wrapper.find(".publish-attempt-count").text()).toBe("0 / 2 attempts processed");
+    data.changes[0]!.revision = "newer-native-revision";
+    data.changes.push({
+      ...clone(data.changes[1]!), id: "later-change", listingId: "extra", title: "Existing listing",
+      draft: clone(data.listings[2]!), revision: "later-revision",
+    });
+    registered(stop);
+    await flushPromises();
+    expect(api.publish).toHaveBeenCalledExactlyOnceWith([
+      { id: "one", revision: "revision-one" },
+      { id: "two", revision: "revision-two" },
+    ], expect.stringMatching(/^[a-f0-9-]{36}$/));
+    expect(vi.mocked(api.onPublishProgress).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.publish).mock.invocationCallOrder[0]!);
+    expect(publish.attributes("disabled")).toBeDefined();
+    await publish.trigger("click");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await wrapper.find(".modal-backdrop").trigger("click");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    expect(api.publish).toHaveBeenCalledOnce();
+    const batchId = vi.mocked(api.publish).mock.calls[0]![1];
+    data.changes = data.changes.filter(({ id }) => id !== "two");
+    finish({ state: clone(data), summary: publishSummary(batchId, [
+      { id: "one", title: "Garden house", status: "held", eventId: null, error: "Revision changed" },
+      { id: "two", title: "Canal apartment", status: "accepted", eventId: "event-two", error: null },
+    ]) });
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("1 published, 1 needs attention");
+    expect(wrapper.findAll(".publish-results li")).toHaveLength(2);
+    expect(wrapper.find(".publish-results").text()).not.toContain("later-change");
+    expect(api.publish).toHaveBeenCalledOnce();
+  });
+
+  it("subscribes before publishing, renders matching live counters, ignores stale events and keeps the terminal response until close", async () => {
+    let update!: (progress: PublishProgress) => void;
+    let finish!: (response: PublishResponse) => void;
+    const stop = vi.fn();
+    vi.mocked(api.onPublishProgress).mockImplementation(async (handler) => { update = handler; return stop; });
+    vi.mocked(api.publish).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    const [approved, batchId] = vi.mocked(api.publish).mock.calls[0]!;
+    expect(vi.mocked(api.onPublishProgress).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.publish).mock.invocationCallOrder[0]!);
+    expect(wrapper.find(".publish-stage").text()).toBe("Preparing your listings");
+    update(publishSummary("old-batch", [], { total: 999, processed: 998, phase: "publishing", currentTitle: "Wrong batch" }));
+    await flushPromises();
+    expect(wrapper.find(".publish-attempt-count").text()).toBe("0 / 2 attempts processed");
+    expect(wrapper.find(".publish-activity").text()).not.toContain("Wrong batch");
+    update(publishSummary(batchId, [
+      { id: "one", title: "Garden house", status: "pending-images", eventId: "event-one", error: "Upload pending" },
+      { id: "two", title: "Canal apartment", status: "not-attempted", eventId: null, error: null },
+    ], { phase: "publishing", currentTitle: "Canal apartment" }));
+    await flushPromises();
+    expect(wrapper.find(".publish-progress-bar").attributes()).toMatchObject({ value: "1", max: "2" });
+    expect(wrapper.find(".publish-count-accepted dd").text()).toBe("0");
+    expect(wrapper.find(".publish-count-pendingImages dd").text()).toBe("1");
+    expect(wrapper.find(".publish-current").text()).toContain("Canal apartment");
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    expect(wrapper.find("main").attributes("inert")).toBeDefined();
+    finish(acceptedPublication(approved, batchId));
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("Your portfolio is published");
+    expect(wrapper.find(".publish-success-count").text()).toBe("2 listings accepted by your relay.");
+    expect(wrapper.find(".publish-progress-bar").exists()).toBe(false);
+    expect(wrapper.find(".busy-toast").exists()).toBe(false);
+    update(publishSummary(batchId, [], { phase: "failed", message: "Late failure must be ignored" }));
+    await flushPromises();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("Your portfolio is published");
+    expect(wrapper.find(".publish-activity").text()).not.toContain("Late failure");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    await button("View listings").trigger("click");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect([undefined, "false"]).toContain(wrapper.find("main").attributes("inert"));
+    expect(api.publish).toHaveBeenCalledOnce();
+    wrapper.unmount();
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it("still publishes and uses the terminal command response when the progress listener is unavailable", async () => {
+    let finish!: (response: PublishResponse) => void;
+    vi.mocked(api.onPublishProgress).mockRejectedValue(new Error("Event permission unavailable"));
+    vi.mocked(api.publish).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    expect(api.publish).toHaveBeenCalledOnce();
+    expect(wrapper.find(".publish-stage").text()).toBe("Preparing your listings");
+    expect(wrapper.find(".publish-attempt-count").text()).toBe("0 / 2 attempts processed");
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    const [approved, batchId] = vi.mocked(api.publish).mock.calls[0]!;
+    finish(acceptedPublication(approved, batchId));
+    await flushPromises();
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.find(".publish-success-count").text()).toBe("2 listings accepted by your relay.");
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+  });
+
+  it.each(["accepted", "held", "pending-images"] as const)(
+    "treats a terminal %s summary as authoritative even when state is null", async (status) => {
+      let update!: (progress: PublishProgress) => void;
+      const before = clone(data);
+      vi.mocked(api.onPublishProgress).mockImplementation(async (handler) => { update = handler; return () => {}; });
+      vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
+        const outcomes = before.changes.map(({ id, title }) => ({
+          id, title, status, eventId: status === "held" ? null : `event-${id}`,
+          error: status === "held" ? "Revision held for review" : status === "pending-images" ? "Image upload pending" : null,
+        }));
+        update(publishSummary(batchId, outcomes.map((outcome) => ({
+          ...outcome, status: status === "accepted" ? "held" : "accepted", error: null,
+        }))));
+        await flushPromises();
+        return { state: null, summary: publishSummary(batchId, outcomes) };
+      });
+      await open();
+      await check("one");
+      await button("Publish all 2 listings").trigger("click");
+      await flushPromises();
+      expect(wrapper.find(".publish-heading h2").text()).toBe(status === "accepted" ? "Your portfolio is published" : "0 published, 2 need attention");
+      expect(wrapper.find(".publish-activity.is-success").exists()).toBe(status === "accepted");
+      expect(wrapper.findAll(`.publish-outcome-status.status-${status}`)).toHaveLength(2);
+      expect(wrapper.findAll(".publish-results li")).toHaveLength(2);
+      if (status === "pending-images") {
+        expect(wrapper.find(".publish-note").text()).toContain("not counted as published");
+        expect(button("Retry eligible deliveries (2)").exists()).toBe(true);
+      }
+      expect(api.state).toHaveBeenCalledOnce();
+      expect(api.retry).not.toHaveBeenCalled();
+      expect(data).toEqual(before);
+      expect(card("one").classes()).toContain("selected");
+      await button(status === "accepted" ? "View listings" : "Close", wrapper.find(".publish-activity")).trigger("click");
+      expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+      expect(wrapper.findAll(".listing-card")).toHaveLength(3);
+      expect(wrapper.find(".publication-readiness").text()).toContain("2 ready to publish");
+    },
+  );
+
+  it("offers optional domain setup only after a successful explicit publication and enters workflow step 4", async () => {
+    data.nip05.setup = "not-started";
+    vi.mocked(api.scan).mockImplementation(async () => clone(data));
+    await open();
+    await beginScan();
+    expect(wrapper.find(".verification-card").exists()).toBe(false);
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.find(".verification-card").exists()).toBe(false);
+    await button("Connect your domain (optional)").trigger("click");
+    expect(wrapper.find(".publish-activity").exists()).toBe(false);
+    expect(wrapper.find(".verification-card").exists()).toBe(true);
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 4 of 4");
+    expect(api.checkNip05).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.skipNip05).not.toHaveBeenCalled();
+    expect(api.publish).toHaveBeenCalledOnce();
+  });
+
+  it("loads existing listings directly after profile setup without prompting verification or publishing listings", async () => {
+    data.onboarded = false;
+    data.nip05.setup = "not-started";
+    vi.mocked(api.saveProfile).mockImplementation(async () => {
+      data.onboarded = true;
+      return clone(data);
+    });
+    await open();
+    await profilePictureStep();
+    await button("Skip image").trigger("click");
+    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) await input.setValue(true);
+    await button("Publish brokerage profile").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".connect-card").exists()).toBe(true);
+    await button("Skip for now", wrapper.find(".connect-card")).trigger("click");
+    await flushPromises();
+    expect(api.load).toHaveBeenCalledOnce();
+    expect(wrapper.find(".portfolio").exists()).toBe(true);
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".verification-card").exists()).toBe(false);
+    expect(api.scan).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+    expect(api.skipNip05).not.toHaveBeenCalled();
+  });
+
+  it("leaves a newly scanned portfolio ready for explicit approval without automatically publishing or verifying", async () => {
+    const scanned = clone(data);
+    scanned.nip05.setup = "not-started";
+    scanned.scan = { pagesDiscovered: 5, pagesScanned: 3, listingPages: 2, complete: false, errors: [{ url: "https://agency.be/property/missing", message: "Page unavailable" }] };
+    data.nip05.setup = "not-started";
+    data.listings = [];
+    data.changes = [];
+    vi.mocked(api.scan).mockResolvedValue(scanned);
+    await open();
+    expect(wrapper.find(".publication-overview").exists()).toBe(false);
+    await beginScan();
+    expect(wrapper.find(".portfolio").exists()).toBe(true);
+    expect(wrapper.find(".verification-card").exists()).toBe(false);
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".publication-readiness").text()).toContain("2 ready to publish");
+    expect(wrapper.find(".publication-scan-warning").text()).toContain("scan is incomplete");
+    expect(button("Publish all 2 listings").attributes("disabled")).toBeUndefined();
+    expect(wrapper.findAll(".listing-card.selected")).toHaveLength(0);
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.checkNip05).not.toHaveBeenCalled();
+    expect(api.skipNip05).not.toHaveBeenCalled();
+  });
+
+  it("retries only existing eligible deliveries from this batch, reuses their exact IDs and never republishes revisions", async () => {
+    const statuses = ["accepted", "pending-images", "failed", "rejected", "held", "not-attempted", "not-attempted"] as const;
+    const outcomes: PublishProgress["outcomes"] = statuses.map((status, i) => ({
+      id: `batch-delivery-${i}`, title: `Batch listing ${i}`, status,
+      eventId: status === "held" || i === 5 ? null : `original-signed-event-${i}`,
+      error: status === "accepted" ? null : `Delivery ${i} needs attention`,
+    }));
+    const base = clone(data.changes[0]!);
+    data.listings = outcomes.map(({ id, title }) => listing(id, title));
+    data.changes = data.listings.map((draft) => ({ ...clone(base), id: draft.id, listingId: draft.id, title: draft.title, draft, revision: `revision-${draft.id}` }));
+    const unrelated = [
+      { id: "unrelated-profile", kind: "profile" as const, title: "Older profile", status: "failed" as const, eventId: "older-profile-event", error: "Offline" },
+      { id: "unrelated-listing", kind: "listing" as const, title: "Older listing", status: "pending-images" as const, eventId: "older-listing-event", error: "Upload pending" },
+    ];
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
+      data.deliveries = [
+        ...outcomes.filter((outcome) => !["held", "not-attempted"].includes(outcome.status)).map((outcome) => ({ ...outcome, status: outcome.status as "accepted" | "pending-images" | "failed" | "rejected", kind: "listing" as const })),
+        { ...outcomes[6]!, status: "failed", kind: "listing" },
+        ...unrelated,
+      ];
+      return { state: clone(data), summary: publishSummary(batchId, clone(outcomes)) };
+    });
+    let finishRetry!: (state: AppState) => void;
+    vi.mocked(api.retry).mockReturnValue(new Promise((resolve) => { finishRetry = resolve; }));
+    await open();
+    await button("Publish all 7 listings").trigger("click");
+    await flushPromises();
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("1 published, 6 need attention");
+    const retry = button("Retry eligible deliveries (3)", wrapper.find(".publish-activity"));
+    expect(wrapper.find(".publish-retry-note").text()).toContain("The original delivery is reused");
+    const firstClick = retry.trigger("click");
+    const secondClick = retry.trigger("click");
+    await Promise.all([firstClick, secondClick]);
+    expect(api.retry).toHaveBeenCalledExactlyOnceWith(["batch-delivery-1", "batch-delivery-2", "batch-delivery-6"]);
+    expect(retry.attributes("disabled")).toBeDefined();
+    expect(button("Close", wrapper.find(".publish-activity")).attributes("disabled")).toBeDefined();
+    for (const delivery of data.deliveries) {
+      if (["batch-delivery-1", "batch-delivery-2", "batch-delivery-6"].includes(delivery.id)) {
+        delivery.status = "accepted";
+        delivery.error = null;
+      }
+    }
+    finishRetry(clone(data));
+    await flushPromises();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("4 published, 3 need attention");
+    expect(wrapper.findAll(".publish-results li")).toHaveLength(7);
+    expect(wrapper.findAll(".publish-outcome-status.status-accepted")).toHaveLength(4);
+    expect(wrapper.findAll(".publish-outcome-status.status-held")).toHaveLength(1);
+    expect(wrapper.findAll(".publish-outcome-status.status-rejected")).toHaveLength(1);
+    expect(wrapper.findAll(".publish-outcome-status.status-not-attempted")).toHaveLength(1);
+    expect(wrapper.find(".publish-activity").text()).not.toContain("Older profile");
+    expect(wrapper.find(".publish-activity").text()).not.toContain("Older listing");
+    expect(wrapper.find(".publish-activity").text()).not.toContain("Retry eligible deliveries");
+    expect(data.deliveries.filter(({ id }) => id.startsWith("unrelated-"))).toEqual(unrelated);
+    expect(data.deliveries.find(({ id }) => id === "batch-delivery-1")!.eventId).toBe("original-signed-event-1");
+    expect(data.deliveries.find(({ id }) => id === "batch-delivery-2")!.eventId).toBe("original-signed-event-2");
+    expect(data.deliveries.find(({ id }) => id === "batch-delivery-6")!.eventId).toBe("original-signed-event-6");
+    expect(api.publish).toHaveBeenCalledOnce();
+    expect(api.onPublishProgress).toHaveBeenCalledOnce();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.edit).not.toHaveBeenCalled();
+  });
+
+  it("updates a retried batch to success only after every original delivery is accepted", async () => {
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
+      const outcomes = data.changes.map(({ id, title }, i) => ({
+        id: `approved-${id}`, title, status: i === 0 ? "pending-images" as const : "failed" as const,
+        eventId: `signed-${id}`, error: "Delivery not accepted yet",
+      }));
+      data.deliveries = outcomes.map((outcome) => ({ ...outcome, kind: "listing" }));
+      data.changes = [];
+      return { state: clone(data), summary: publishSummary(batchId, outcomes) };
+    });
+    vi.mocked(api.retry).mockImplementation(async (ids) => {
+      for (const delivery of data.deliveries) {
+        if (ids.includes(delivery.id)) { delivery.status = "accepted"; delivery.error = null; }
+      }
+      return clone(data);
+    });
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    await button("Retry eligible deliveries (2)").trigger("click");
+    await flushPromises();
+    expect(api.retry).toHaveBeenCalledExactlyOnceWith(["approved-one", "approved-two"]);
+    expect(api.publish).toHaveBeenCalledOnce();
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.find(".publish-success-count").text()).toBe("2 listings accepted by your relay.");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    expect(data.deliveries.map(({ eventId }) => eventId)).toEqual(["signed-one", "signed-two"]);
+  });
+
+  it("retains partial retry acceptance recovered after an error and retries only the unresolved delivery next", async () => {
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
+      const outcomes = data.changes.map(({ id, title }, i) => ({
+        id: `approved-${id}`, title, status: i === 0 ? "pending-images" as const : "failed" as const,
+        eventId: `signed-${id}`, error: "Delivery not accepted yet",
+      }));
+      data.deliveries = outcomes.map((outcome) => ({ ...outcome, kind: "listing" }));
+      data.changes = [];
+      return { state: clone(data), summary: publishSummary(batchId, outcomes) };
+    });
+    vi.mocked(api.retry).mockImplementationOnce(async () => {
+      data.deliveries[0]!.status = "accepted";
+      data.deliveries[0]!.error = null;
+      data.deliveries[1]!.error = "Second delivery still disconnected";
+      throw new Error("Retry stopped after first acceptance");
+    }).mockImplementationOnce(async (ids) => {
+      for (const delivery of data.deliveries) {
+        if (ids.includes(delivery.id)) { delivery.status = "accepted"; delivery.error = null; }
+      }
+      return clone(data);
+    });
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("0 published, 2 need attention");
+    expect(api.state).toHaveBeenCalledOnce();
+    await button("Retry eligible deliveries (2)").trigger("click");
+    await flushPromises();
+    expect(api.retry).toHaveBeenCalledExactlyOnceWith(["approved-one", "approved-two"]);
+    expect(api.state).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(api.retry).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.state).mock.invocationCallOrder[1]!);
+    expect(wrapper.find(".publish-heading h2").text()).toBe("1 published, 1 needs attention");
+    expect(wrapper.find(".publish-count-accepted dd").text()).toBe("1");
+    expect(wrapper.find(".publish-count-failedStatus dd").text()).toBe("1");
+    expect(wrapper.find(".publish-count-pendingImages").exists()).toBe(false);
+    expect(wrapper.find(".publish-stage").text()).toBe("Publishing stopped");
+    expect(wrapper.find(".publish-message").text()).toContain("Retry stopped after first acceptance");
+    const results = wrapper.findAll(".publish-results li");
+    expect(results).toHaveLength(2);
+    expect(results[0]!.find("strong").text()).toBe("Garden house");
+    expect(results[0]!.find(".status-accepted").exists()).toBe(true);
+    expect(results[0]!.find(".publish-outcome-error").exists()).toBe(false);
+    expect(results[1]!.find(".status-failed").exists()).toBe(true);
+    expect(results[1]!.find(".publish-outcome-error").text()).toBe("Second delivery still disconnected");
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    const retry = button("Retry eligible delivery (1)", wrapper.find(".publish-activity"));
+    expect(retry.attributes("disabled")).toBeUndefined();
+    await retry.trigger("click");
+    await flushPromises();
+    expect(api.retry).toHaveBeenCalledTimes(2);
+    expect(api.retry).toHaveBeenNthCalledWith(2, ["approved-two"]);
+    expect(api.state).toHaveBeenCalledTimes(2);
+    expect(wrapper.findAll(".publish-results .status-accepted")).toHaveLength(2);
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.find(".publish-success-count").text()).toBe("2 listings accepted by your relay.");
+    expect(wrapper.find(".publish-message").exists()).toBe(false);
+    expect(wrapper.find(".publish-activity").text()).not.toContain("Retry eligible deliveries");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    expect(data.deliveries.map(({ eventId }) => eventId)).toEqual(["signed-one", "signed-two"]);
+    expect(api.publish).toHaveBeenCalledOnce();
+    expect(api.onPublishProgress).toHaveBeenCalledOnce();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original terminal summary and shows retry errors inside the dialog without republishing", async () => {
+    data.changes = data.changes.slice(0, 1);
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => ({
+      state: null,
+      summary: publishSummary(batchId, [{ id: "approved-one", title: "Garden house", status: "failed", eventId: "signed-one", error: "Relay disconnected" }], { phase: "failed" }),
+    }));
+    vi.mocked(api.retry).mockRejectedValue(new Error("Retry connection failed"));
+    await open();
+    await button("Publish 1 listing").trigger("click");
+    await flushPromises();
+    await button("Retry eligible delivery (1)").trigger("click");
+    await flushPromises();
+    expect(api.retry).toHaveBeenCalledExactlyOnceWith(["approved-one"]);
+    expect(wrapper.find(".publish-heading h2").text()).toBe("0 published, 1 needs attention");
+    expect(wrapper.find(".publish-results").text()).toContain("Relay disconnected");
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    expect(button("Retry eligible delivery (1)").attributes("disabled")).toBeUndefined();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    expect(api.publish).toHaveBeenCalledOnce();
+    expect(wrapper.find('main [role="alert"]').text()).toContain("Retry connection failed");
+    expect(wrapper.find("main").attributes("inert")).toBeDefined();
+    expect(wrapper.find(".publish-modal").text()).toContain("Retry connection failed");
+  });
+
+  it("preserves live results on a command failure and cleans up even if state recovery also fails", async () => {
+    let update!: (progress: PublishProgress) => void;
+    let fail!: (cause: Error) => void;
+    const stop = vi.fn();
+    vi.mocked(api.onPublishProgress).mockImplementation(async (handler) => { update = handler; return stop; });
+    vi.mocked(api.publish).mockReturnValue(new Promise((_resolve, reject) => { fail = reject; }));
+    await open();
+    vi.mocked(api.state).mockRejectedValue(new Error("State unavailable"));
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    const batchId = vi.mocked(api.publish).mock.calls[0]![1];
+    update(publishSummary(batchId, [
+      { id: "one", title: "Garden house", status: "accepted", eventId: "event-one", error: null },
+      { id: "two", title: "Canal apartment", status: "not-attempted", eventId: null, error: null },
+    ], { phase: "publishing" }));
+    fail(new Error("Publish connection failed"));
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("1 published, 1 needs attention");
+    expect(wrapper.find(".publish-message").text()).toContain("Publish connection failed");
+    expect(wrapper.find(".publish-stage").text()).toBe("Publishing stopped");
+    expect(wrapper.findAll(".publish-results li")).toHaveLength(2);
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    expect(wrapper.find(".busy-toast").exists()).toBe(false);
+    expect(wrapper.findAll(".listing-card")).toHaveLength(3);
+    expect(api.retry).not.toHaveBeenCalled();
+    await button("Close", wrapper.find(".publish-activity")).trigger("click");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
+
+  it("does not start publishing after unmounting during listener registration", async () => {
+    let registered!: (stop: () => void) => void;
+    const stop = vi.fn();
+    vi.mocked(api.onPublishProgress).mockReturnValue(new Promise((resolve) => { registered = resolve; }));
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    expect(api.publish).not.toHaveBeenCalled();
+    wrapper.unmount();
+    registered(stop);
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("unregisters once on unmount and ignores subsequent progress and command responses", async () => {
+    let update!: (progress: PublishProgress) => void;
+    let finish!: (response: PublishResponse) => void;
+    const stop = vi.fn();
+    vi.mocked(api.onPublishProgress).mockImplementation(async (handler) => { update = handler; return stop; });
+    vi.mocked(api.publish).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    const [approved, batchId] = vi.mocked(api.publish).mock.calls[0]!;
+    wrapper.unmount();
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    update(publishSummary(batchId, [], { phase: "failed", message: "Late event" }));
+    finish(acceptedPublication(approved, batchId));
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(api.state).toHaveBeenCalledOnce();
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(document.body.style.overflow).toBe("");
+  });
+
+  it("ignores a queued callback from a previous batch while a new batch is publishing", async () => {
+    const handlers: ((progress: PublishProgress) => void)[] = [];
+    const stops = [vi.fn(), vi.fn()];
+    let finish!: (response: PublishResponse) => void;
+    vi.mocked(api.onPublishProgress).mockImplementation(async (handler) => {
+      handlers.push(handler);
+      return stops[handlers.length - 1]!;
+    });
+    vi.mocked(api.publish).mockImplementationOnce(async (_approved, batchId) => ({
+      state: null,
+      summary: publishSummary(batchId, data.changes.map(({ id, title }) => ({ id, title, status: "held", eventId: null, error: "Review required" }))),
+    })).mockImplementationOnce(() => new Promise((resolve) => { finish = resolve; }));
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    const firstBatchId = vi.mocked(api.publish).mock.calls[0]![1];
+    expect(stops[0]).toHaveBeenCalledOnce();
+    await button("Close", wrapper.find(".publish-activity")).trigger("click");
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    const [approved, secondBatchId] = vi.mocked(api.publish).mock.calls[1]!;
+    expect(secondBatchId).not.toBe(firstBatchId);
+    handlers[0]!(publishSummary(firstBatchId, [], { phase: "failed", message: "Stale previous batch" }));
+    handlers[1]!(publishSummary(firstBatchId, [], { phase: "failed", message: "Wrong batch on current listener" }));
+    await flushPromises();
+    const title = wrapper.find(".publish-heading h2").text();
+    const attempts = wrapper.find(".publish-attempt-count").text();
+    const message = wrapper.find(".publish-activity").text();
+    finish(acceptedPublication(approved, secondBatchId));
+    await flushPromises();
+    expect(title).toBe("Publishing your listings");
+    expect(attempts).toBe("0 / 2 attempts processed");
+    expect(message).not.toContain("Stale previous batch");
+    expect(message).not.toContain("Wrong batch on current listener");
+    expect(stops[1]).toHaveBeenCalledOnce();
+  });
+});
+
+describe("embedded local AI settings", () => {
+  it.each([false, true])("shows model readiness in settings without automatic opt-in (ready: %s)", async (modelReady) => {
+    const stop = vi.fn();
+    vi.mocked(localAi.onProgress).mockResolvedValue(stop);
+    vi.mocked(localAi.status).mockResolvedValue({
+      enabled: false, runtimeAvailable: true, modelReady, downloading: false,
+      downloadedBytes: 0, totalBytes: 0, modelName: "Fixture local model",
+    });
+    const before = clone(data);
+    await open();
+    expect(localAi.status).not.toHaveBeenCalled();
+    await wrapper.find('button[aria-label="Settings"]').trigger("click");
+    await flushPromises();
+    const settings = wrapper.find(".modal .local-ai-settings");
+    expect(settings.find("h3").text()).toBe("Local AI interpretation");
+    expect(settings.find(".local-ai-readiness").text()).toBe(modelReady
+      ? "Model ready. Local interpretation is off." : "Model not downloaded. Local AI is not ready.");
+    expect(settings.find('input[type="checkbox"]').exists()).toBe(modelReady);
+    expect(localAi.status).toHaveBeenCalledOnce();
+    expect(localAi.onProgress).toHaveBeenCalledOnce();
+    expect(localAi.setEnabled).not.toHaveBeenCalled();
+    expect(localAi.download).not.toHaveBeenCalled();
+    expect(localAi.cancelDownload).not.toHaveBeenCalled();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(data).toEqual(before);
+    await wrapper.find('.modal button[aria-label="Close"]').trigger("click");
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(localAi.cancelDownload).not.toHaveBeenCalled();
+  });
+});
+
 describe("first-photo preview requests", () => {
   const first = "https://images.agency.be/first.jpg";
   const second = "https://images.agency.be/second.jpg";
   function withCover() {
     data.listings[0]!.images = [first, second];
   }
+  it("shows backend preview failures on the card and batch without reporting a render failure, and retries", async () => {
+    withCover();
+    vi.mocked(api.loadPreviews).mockImplementationOnce(async () => {
+      data.previewErrors.one = "Photo server returned HTTP 503";
+      return clone(data);
+    }).mockImplementationOnce(async () => {
+      data.previews.one = "data:image/jpeg;base64,recovered";
+      delete data.previewErrors.one;
+      return clone(data);
+    });
+    await open();
+    expect(card("one").find(".preview-failure").text()).toBe("Photo server returned HTTP 503");
+    await card("one").find("img").trigger("error");
+    expect(card("one").find(".preview-failure").text()).toBe("Photo server returned HTTP 503");
+    expect(api.loadPreviews).toHaveBeenCalledOnce();
+    await check("one");
+    await review();
+    const dialog = wrapper.find('[role="dialog"]');
+    expect(dialog.find(".preview-failure").text()).toContain("Photo server returned HTTP 503");
+    await button("Retry", dialog).trigger("click");
+    await flushPromises();
+    expect(api.loadPreviews).toHaveBeenNthCalledWith(2, ["one"]);
+    expect(card("one").find(".preview-failure").exists()).toBe(false);
+    expect(dialog.find(".preview-failure").exists()).toBe(false);
+    expect(dialog.find(".cover-photo img").attributes("src")).toBe("data:image/jpeg;base64,recovered");
+    expect(card("one").classes()).toContain("selected");
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+  it.each(["card", "batch"])("clears a broken truthy preview rendered in the %s and permits an explicit retry without looping", async (view) => {
+    withCover();
+    data.previews.one = "data:image/jpeg;base64,broken";
+    vi.mocked(api.loadPreviews).mockImplementation(async () => {
+      data.previews.one = "data:image/jpeg;base64,replacement";
+      return clone(data);
+    });
+    await open();
+    await check("one");
+    await review();
+    const dialog = wrapper.find('[role="dialog"]');
+    const scope = view === "card" ? card("one") : dialog;
+    expect(scope.find(".cover-photo img").attributes("src")).toBe("data:image/jpeg;base64,broken");
+    await scope.find(".cover-photo img").trigger("error");
+    await flushPromises();
+    for (const target of [card("one"), dialog]) {
+      expect(target.find(".cover-photo img").attributes("src")).toMatch(/^data:image\/svg\+xml,/);
+      expect(target.find(".preview-failure").text()).toContain("No photo available");
+      await target.find(".cover-photo img").trigger("error");
+    }
+    expect(api.loadPreviews).not.toHaveBeenCalled();
+    await button("Retry", scope).trigger("click");
+    await flushPromises();
+    expect(api.loadPreviews).toHaveBeenCalledExactlyOnceWith(["one"]);
+    expect(card("one").find("img").attributes("src")).toBe("data:image/jpeg;base64,replacement");
+    expect(dialog.find(".preview-failure").exists()).toBe(false);
+    expect(data.listings[0]!.images).toEqual([first, second]);
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+  it.each(["response", "rejection"])("merges a current preview %s failure without replacing newer drafts or selection", async (kind) => {
+    withCover();
+    let finish!: (value: AppState) => void;
+    let fail!: (reason: Error) => void;
+    const stale = clone(data);
+    stale.previewErrors.one = "Backend image decode failed";
+    vi.mocked(api.loadPreviews).mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+    await open();
+    await check("one");
+    data.listings[0]!.title = "Newer garden house";
+    data.changes[0]!.revision = "newer-revision";
+    await button("Refresh from Nostr").trigger("click");
+    await flushPromises();
+    if (kind === "response") finish(stale);
+    else fail(new Error("IPC failed"));
+    await flushPromises();
+    expect(card("one").find(".preview-failure").text()).toContain(kind === "response" ? "Backend image decode failed" : "No photo available");
+    expect(card("one").text()).toContain("Newer garden house");
+    expect(card("one").classes()).toContain("selected");
+    await review();
+    await button("Approve & publish", wrapper.find('[role="dialog"]')).trigger("click");
+    await flushPromises();
+    expect(api.publish).toHaveBeenCalledExactlyOnceWith([{ id: "one", revision: "newer-revision" }], expect.any(String));
+  });
+  it.each([
+    ["identity", "response"], ["identity", "rejection"],
+    ["source", "response"], ["source", "rejection"],
+    ["removed listing", "response"], ["removed listing", "rejection"],
+  ])("ignores a late preview error after a changed %s (%s)", async (change, kind) => {
+    withCover();
+    const stale = clone(data);
+    stale.previewErrors.one = "Stale backend failure";
+    let finish!: (value: AppState) => void;
+    let fail!: (reason: Error) => void;
+    vi.mocked(api.loadPreviews).mockReturnValueOnce(new Promise((resolve, reject) => { finish = resolve; fail = reject; }));
+    await open();
+    if (change === "identity") data.identity.publicKey = "b".repeat(64);
+    if (change === "source") data.listings[0]!.images = [second];
+    if (change === "removed listing") {
+      data.listings = data.listings.filter(({ id }) => id !== "one");
+      data.changes = data.changes.filter(({ id }) => id !== "one");
+    } else data.previews.one = "data:image/jpeg;base64,current";
+    await button("Refresh from Nostr").trigger("click");
+    await flushPromises();
+    if (kind === "response") finish(stale);
+    else fail(new Error("Stale IPC failure"));
+    await flushPromises();
+    expect(wrapper.find(".preview-failure").exists()).toBe(false);
+    if (change !== "removed listing") expect(card("one").find("img").attributes("src")).toBe("data:image/jpeg;base64,current");
+    else expect(card("one").exists()).toBe(false);
+    expect(api.loadPreviews).toHaveBeenCalledOnce();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
   it("loads covers in bounded batches beyond the first 24 listings", async () => {
     data.listings = Array.from({ length: 30 }, (_, i) => ({
       ...listing(`cover-${i}`, `Property ${i}`),
@@ -913,7 +2013,7 @@ describe("first-photo preview requests", () => {
     expect(data.listings[29]!.images).toHaveLength(2);
     expect(api.publish).not.toHaveBeenCalled();
   });
-  it("shows just the first link and allows a failed cover request to be retried", async () => {
+  it("shows no photo links when a cover fails and allows the preview to be retried", async () => {
     withCover();
     vi.mocked(api.loadPreviews).mockReset()
       .mockRejectedValueOnce(new Error("Image unavailable"))
@@ -922,12 +2022,11 @@ describe("first-photo preview requests", () => {
         return clone(data);
       });
     await open();
-    expect(card("one").findAll(".cover-link")).toHaveLength(1);
-    expect(card("one").find(".cover-link").text()).toContain(first);
+    expect(card("one").findAll(".cover-link")).toHaveLength(0);
+    expect(card("one").text()).not.toContain(first);
     expect(card("one").text()).not.toContain(second);
-    expect(card("one").text()).toContain("Preview unavailable");
-    await card("one").find(".cover-link").trigger("click");
-    expect(api.openExternal).toHaveBeenCalledWith(first);
+    expect(card("one").text()).toContain("No photo available");
+    expect(api.openExternal).not.toHaveBeenCalled();
     await button("Retry", card("one")).trigger("click");
     await flushPromises();
     expect(api.loadPreviews).toHaveBeenNthCalledWith(1, ["one"]);
@@ -1020,13 +2119,15 @@ describe("profile image approval", () => {
       return clone(data);
     });
     await open();
+    await profilePictureStep();
     await choosePicture();
-    await wrapper.find(".wizard-card form").trigger("submit");
+    await wrapper.find(".profile-setup").trigger("submit");
     expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
     expect(api.saveProfile).not.toHaveBeenCalled();
     await button("Back").trigger("click");
+    await profilePictureStep();
     expect(wrapper.find(".picture-preview").text()).toContain("brokerage.png");
-    await wrapper.find(".wizard-card form").trigger("submit");
+    await wrapper.find(".profile-setup").trigger("submit");
     for (const input of wrapper.findAll('.terms input[type="checkbox"]')) await input.setValue(true);
     await button("Publish brokerage profile").trigger("click");
     await flushPromises();
@@ -1048,6 +2149,34 @@ describe("profile image approval", () => {
     await flushPromises();
     expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith({ ...data.profile, name: "Approved broker" }, false, attachment.id);
     expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+  });
+
+  it("discards a locally selected signup image on Skip image and never uploads it on later profile approval", async () => {
+    data.onboarded = false;
+    data.termsAccepted = false;
+    vi.mocked(api.saveProfile).mockImplementation(async (profile, acceptTerms) => {
+      data.profile = clone(profile);
+      data.termsAccepted = acceptTerms;
+      data.onboarded = true;
+      return clone(data);
+    });
+    await open();
+    await profilePictureStep();
+    await choosePicture();
+    await button("Skip image").trigger("click");
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
+    await button("Back").trigger("click");
+    await profilePictureStep();
+    expect(wrapper.find(".picture-preview").exists()).toBe(false);
+    await button("Skip image").trigger("click");
+    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) await input.setValue(true);
+    await button("Publish brokerage profile").trigger("click");
+    await flushPromises();
+    expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith({ ...data.profile, picture: null }, true, null);
+    expect(api.selectProfilePicture).toHaveBeenCalledOnce();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(wrapper.find(".connect-card").exists()).toBe(true);
   });
 
   it("clears the local attachment when an image link is chosen and explicitly saves null", async () => {
@@ -1168,7 +2297,8 @@ describe("truthful profile delivery results", () => {
     data.termsAccepted = false;
     await open();
     expect(wrapper.find('.workflow-setup [aria-current="step"]').text()).toContain("Public profile");
-    await wrapper.find(".wizard-card form").trigger("submit");
+    await profilePictureStep();
+    await button("Skip image").trigger("click");
     for (const input of wrapper.findAll('.terms input[type="checkbox"]'))
       await input.setValue(true);
   }

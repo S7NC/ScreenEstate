@@ -32,6 +32,7 @@ function fixture(): AppState {
     changes: [],
     deliveries: [],
     previews: {},
+    previewErrors: {},
   };
 }
 function matched(): AppState {

@@ -12,6 +12,7 @@
     "build": "npm run check && vite build",
     "preview": "vite preview --host 127.0.0.1",
     "tauri": "tauri",
+    "prepare:local-ai": "node scripts/prepare-local-ai.mjs",
     "test": "vitest run",
     "test:offline": "node scripts/test-offline.mjs",
     "test:e2e": "playwright test"

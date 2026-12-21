@@ -1,0 +1,98 @@
+import type { Language } from "./types";
+
+const en = {
+  counter: "Profile {current} of {total}",
+  nameHeading: "Start with your name.",
+  nameHelp: "A familiar name for your future clients.",
+  businessHeading: "Your business, by name.",
+  businessHelp: "Help people recognise the agency behind the listings.",
+  websiteHeading: "A place to find you.",
+  websiteHelp: "Add your business website. We can add https:// for you.",
+  pictureHeading: "Give it a familiar face.",
+  pictureHelp: "Add a logo or photo, or leave this for later.",
+  back: "Back",
+  continue: "Continue",
+  review: "Review profile",
+  skip: "Skip image",
+  reviewHelp: "Nothing is published yet. You will review your profile next.",
+  nameRequired: "Enter your public contact name.",
+  businessRequired: "Enter your business name.",
+  websiteInvalid: "Enter a public HTTPS website, for example https://your-agency.be. Use port 443 or no port, with no login details or #fragment.",
+  pictureInvalid: "Enter a full public HTTPS image link with port 443 or no port, no login details and no #fragment, or skip the image.",
+};
+
+type SetupCopyKey = keyof typeof en;
+
+const messages: Record<Language, Record<SetupCopyKey, string>> = {
+  en,
+  nl: {
+    counter: "Profiel {current} van {total}",
+    nameHeading: "Begin met je naam.",
+    nameHelp: "Een vertrouwde naam voor je toekomstige klanten.",
+    businessHeading: "Je bedrijf bij naam.",
+    businessHelp: "Laat zien welk kantoor achter de zoekertjes staat.",
+    websiteHeading: "Hier vinden klanten je.",
+    websiteHelp: "Voeg je bedrijfswebsite toe. Wij kunnen https:// toevoegen.",
+    pictureHeading: "Geef je profiel een gezicht.",
+    pictureHelp: "Voeg een logo of foto toe, of doe dit later.",
+    back: "Terug",
+    continue: "Verder",
+    review: "Profiel nakijken",
+    skip: "Afbeelding overslaan",
+    reviewHelp: "Er is nog niets gepubliceerd. Hierna kijk je je profiel na.",
+    nameRequired: "Vul je openbare contactnaam in.",
+    businessRequired: "Vul je bedrijfsnaam in.",
+    websiteInvalid: "Vul een openbare HTTPS-website in, bijvoorbeeld https://jouw-kantoor.be. Gebruik poort 443 of geen poort, zonder inloggegevens of #fragment.",
+    pictureInvalid: "Vul een volledige openbare HTTPS-afbeeldingslink in met poort 443 of geen poort, zonder inloggegevens of #fragment, of sla de afbeelding over.",
+  },
+  fr: {
+    counter: "Profil {current} sur {total}",
+    nameHeading: "Commen\u00e7ons par votre nom.",
+    nameHelp: "Un nom familier pour vos futurs clients.",
+    businessHeading: "Le nom de votre agence.",
+    businessHelp: "Pr\u00e9sentez l'agence qui se cache derri\u00e8re les annonces.",
+    websiteHeading: "Un endroit o\u00f9 vous trouver.",
+    websiteHelp: "Ajoutez le site de votre agence. Nous pouvons ajouter https://.",
+    pictureHeading: "Un visage pour votre profil.",
+    pictureHelp: "Ajoutez un logo ou une photo, ou faites-le plus tard.",
+    back: "Retour",
+    continue: "Continuer",
+    review: "V\u00e9rifier le profil",
+    skip: "Passer l'image",
+    reviewHelp: "Rien n'est encore publi\u00e9. Vous v\u00e9rifierez votre profil ensuite.",
+    nameRequired: "Indiquez le nom du contact public.",
+    businessRequired: "Indiquez le nom de votre agence.",
+    websiteInvalid: "Indiquez un site HTTPS public, par exemple https://votre-agence.be. Utilisez le port 443 ou aucun port, sans identifiants ni #fragment.",
+    pictureInvalid: "Indiquez un lien d'image HTTPS public complet avec le port 443 ou aucun port, sans identifiants ni #fragment, ou passez l'image.",
+  },
+  de: {
+    counter: "Profil {current} von {total}",
+    nameHeading: "Beginnen wir mit deinem Namen.",
+    nameHelp: "Ein vertrauter Name f\u00fcr deine k\u00fcnftigen Kunden.",
+    businessHeading: "Dein Unternehmen beim Namen.",
+    businessHelp: "Zeige, welches Maklerb\u00fcro hinter den Angeboten steht.",
+    websiteHeading: "Hier findet man dich.",
+    websiteHelp: "F\u00fcge deine Firmenwebsite hinzu. Wir k\u00f6nnen https:// erg\u00e4nzen.",
+    pictureHeading: "Gib deinem Profil ein Gesicht.",
+    pictureHelp: "F\u00fcge ein Logo oder Foto hinzu, oder erledige das sp\u00e4ter.",
+    back: "Zur\u00fcck",
+    continue: "Weiter",
+    review: "Profil pr\u00fcfen",
+    skip: "Bild \u00fcberspringen",
+    reviewHelp: "Noch ist nichts ver\u00f6ffentlicht. Als N\u00e4chstes pr\u00fcfst du dein Profil.",
+    nameRequired: "Gib deinen \u00f6ffentlichen Kontaktnamen ein.",
+    businessRequired: "Gib deinen Firmennamen ein.",
+    websiteInvalid: "Gib eine \u00f6ffentliche HTTPS-Website ein, zum Beispiel https://dein-buero.be. Nutze Port 443 oder keinen Port, ohne Anmeldedaten oder #Fragment.",
+    pictureInvalid: "Gib einen vollst\u00e4ndigen \u00f6ffentlichen HTTPS-Bildlink mit Port 443 oder ohne Port, ohne Anmeldedaten und ohne #Fragment ein, oder \u00fcberspringe das Bild.",
+  },
+};
+
+export function profileSetupCopy(
+  language: Language,
+  key: SetupCopyKey,
+  values: Record<string, string> = {},
+): string {
+  return messages[language][key].replace(/\{(\w+)\}/g, (placeholder, name: string) =>
+    values[name] ?? placeholder,
+  );
+}

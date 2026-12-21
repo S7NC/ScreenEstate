@@ -105,7 +105,22 @@ struct Nip05Request {
 
 struct PreviewRequest {
     public: String,
-    covers: Vec<(String, String, Option<String>)>,
+    session: u64,
+    covers: Vec<PreviewCover>,
+}
+struct PreviewCover {
+    id: String,
+    source: String,
+    rendition: String,
+    source_revision: String,
+    outcome: Option<std::result::Result<String, String>>,
+}
+struct ScanSnapshot {
+    public: String,
+    session: u64,
+    settings: Settings,
+    generation: u64,
+    revision: String,
 }
 impl PreviewRequest {
     fn download<F: crate::net::Fetch>(
@@ -113,8 +128,11 @@ impl PreviewRequest {
         mut network: impl FnMut(&url::Url) -> Result<F>,
     ) -> Self {
         // Only native fetch/decode happens here; this request has no cache or Store handle.
-        for (_, source, preview) in &mut self.covers {
-            *preview = crate::media::fetch_preview(source, &mut network).ok();
+        for cover in &mut self.covers {
+            cover.outcome = Some(
+                crate::media::fetch_preview(&cover.rendition, &mut network)
+                    .map_err(|error| crate::media::preview_error(&error)),
+            );
         }
         self
     }
@@ -126,6 +144,7 @@ pub struct Store {
     active: Option<String>,
     keys: Option<Keys>,
     nip05_session: u64,
+    scan_generation: u64,
     settings: Settings,
     vault: Box<dyn Vault>,
     relay: Box<dyn Relay>,
@@ -160,6 +179,8 @@ impl Store {
             CREATE TABLE IF NOT EXISTS scans(pubkey TEXT PRIMARY KEY, report TEXT NOT NULL, inventory TEXT NOT NULL, complete_inventory TEXT);
             CREATE TABLE IF NOT EXISTS outbox(pubkey TEXT NOT NULL, id TEXT PRIMARY KEY, listing_id TEXT, raw TEXT NOT NULL, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS profile_pictures(pubkey TEXT PRIMARY KEY, id TEXT NOT NULL, blossom TEXT NOT NULL, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS preview_sources(pubkey TEXT NOT NULL, source TEXT NOT NULL, rendition TEXT NOT NULL, PRIMARY KEY(pubkey,source));
+            CREATE TABLE IF NOT EXISTS preview_errors(pubkey TEXT NOT NULL, listing_id TEXT NOT NULL, source TEXT NOT NULL, rendition TEXT NOT NULL, source_revision TEXT NOT NULL, message TEXT NOT NULL, PRIMARY KEY(pubkey,listing_id));
             CREATE TRIGGER IF NOT EXISTS immutable_outbox BEFORE UPDATE OF raw ON outbox BEGIN SELECT RAISE(ABORT,'Signed outbox events are immutable'); END;")?;
         let active = db
             .query_row("SELECT value FROM config WHERE key='active'", [], |r| {
@@ -180,6 +201,7 @@ impl Store {
             active,
             keys: None,
             nip05_session: 0,
+            scan_generation: 0,
             settings,
             vault,
             relay,
@@ -345,6 +367,7 @@ impl Store {
             changes: vec![],
             deliveries: vec![],
             previews: BTreeMap::new(),
+            preview_errors: BTreeMap::new(),
         };
         if self.active.is_none() {
             return Ok(state);
@@ -368,20 +391,50 @@ impl Store {
                 listings.entry(listing.id.clone()).or_insert(listing);
             }
         }
-        for draft in self.rows::<Draft>("drafts")? {
+        for mut draft in self.rows::<Draft>("drafts")? {
+            draft.change.publication_blocker = self
+                .has_pending(&draft.change.listing_id)?
+                .then(|| "pending-delivery".into());
             listings.insert(draft.change.listing_id.clone(), draft.change.draft.clone());
             state.changes.push(draft.change);
         }
         state.listings = listings.into_values().collect();
         // State reads only hydrate local covers, keyed by each listing's current first URL.
         for listing in &state.listings {
-            if let Some(preview) = listing
-                .images
-                .first()
-                .and_then(|source| self.cache.cached_preview(source))
-            {
-                state.previews.insert(listing.id.clone(), preview);
+            if let Some(source) = listing.images.first() {
+                let rendition = self.preview_source(source)?;
+                if let Some(preview) = self.cache.cached_preview_for(source, &rendition) {
+                    state.previews.insert(listing.id.clone(), preview);
+                }
             }
+        }
+        let mut stmt = self.db.prepare("SELECT listing_id,source,rendition,source_revision,message FROM preview_errors WHERE pubkey=?1")?;
+        let errors = stmt
+            .query_map([self.public()?], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        for (id, source, rendition, source_revision, message) in errors {
+            let current = state.listings.iter().find(|listing| listing.id == id);
+            if let Some(listing) = current.filter(|listing| listing.images.first() == Some(&source))
+            {
+                if self.preview_context(listing)? == source_revision
+                    && self.preview_source(&source)? == rendition
+                {
+                    state.preview_errors.insert(id, message);
+                    continue;
+                }
+            }
+            self.db.execute(
+                "DELETE FROM preview_errors WHERE pubkey=?1 AND listing_id=?2",
+                params![self.public()?, id],
+            )?;
         }
         let mut stmt = self.db.prepare(
             "SELECT id,value FROM outbox WHERE pubkey=?1 AND (
@@ -479,6 +532,7 @@ impl Store {
         }
         self.db.execute("INSERT INTO config VALUES('settings',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [serde_json::to_string(&settings)?])?;
         self.settings = settings;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         if self.active.is_some() {
             for mut draft in self.rows::<Draft>("drafts")? {
                 let refreshed = self.build_draft(
@@ -729,6 +783,9 @@ impl Store {
             if profile.name.trim().is_empty() || profile.business_name.trim().is_empty() {
                 return Err(fail("Public contact name and business name are required"));
             }
+            if accept_terms && profile.website.trim().is_empty() {
+                return Err(fail("A brokerage website is required to finish setup"));
+            }
             if !profile.website.is_empty() {
                 crate::net::https_url(&profile.website)?;
             }
@@ -949,6 +1006,11 @@ impl Store {
             })
         });
         let mut issues = nostr::issues(&listing, old.as_ref(), profile);
+        if self.baseline(&listing.id)?.as_ref().map(|event| event.id)
+            != baseline.as_ref().map(|event| event.id)
+        {
+            issues.push("Remote revision changed; this draft keeps its previous signed baseline. Discard the draft, reload/reimport the listing, and reapply your edits before approving".into());
+        }
         for translation in &translations {
             if translation.len() != 5
                 || !nostr::language(&translation[1])
@@ -1001,6 +1063,7 @@ impl Store {
             fields,
             revision,
             can_publish: issues.is_empty(),
+            publication_blocker: None,
             issues,
             draft: listing,
         };
@@ -1014,6 +1077,7 @@ impl Store {
     }
     pub fn edit_listing(&mut self, mut listing: Listing) -> Result<AppState> {
         self.unlocked()?;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         let existing = self.draft(&listing.id)?;
         let baseline = match &existing {
             Some(d) => d.baseline.clone(),
@@ -1051,6 +1115,12 @@ impl Store {
                 }
             }
             nostr::revalidate_warnings(previous, &mut listing);
+            if let Some(source) = existing.as_ref().and_then(|draft| draft.source.as_ref()) {
+                // Post-edit values distinguish an explicit recurrence removal from
+                // a missing-source recurrence that ingestion must preserve.
+                let edited = listing.clone();
+                refresh_ai_provenance(&mut listing, &edited, &[source], source, false);
+            }
         }
         let needs_matching = listing.warnings.iter().any(|warning| {
             warning.starts_with("Own relay inventory unavailable")
@@ -1105,7 +1175,10 @@ impl Store {
             existing.map(|d| d.translations).unwrap_or_default(),
             true,
         )?;
-        if draft.baseline.is_some() && draft.change.fields.is_empty() {
+        if draft.baseline.is_some()
+            && draft.change.fields.is_empty()
+            && draft.change.issues.is_empty()
+        {
             self.db.execute(
                 "DELETE FROM drafts WHERE pubkey=?1 AND id=?2",
                 params![self.public()?, draft.change.id],
@@ -1116,6 +1189,7 @@ impl Store {
         self.client_state()
     }
     pub fn discard_changes(&mut self, ids: Vec<String>) -> Result<AppState> {
+        self.scan_generation = self.scan_generation.wrapping_add(1);
         for id in ids {
             self.db.execute(
                 "DELETE FROM drafts WHERE pubkey=?1 AND id=?2",
@@ -1170,34 +1244,90 @@ impl Store {
                     .ok_or_else(|| fail("Unknown preview listing for this identity"))
             })
             .collect::<Result<Vec<_>>>()?;
-        let covers = listings
-            .into_iter()
-            .filter(|listing| !state.previews.contains_key(&listing.id))
-            .filter_map(|listing| {
-                listing
-                    .images
-                    .first()
-                    .map(|source| (listing.id.clone(), source.clone(), None))
+        let mut covers = Vec::new();
+        for listing in listings {
+            if state.previews.contains_key(&listing.id) {
+                continue;
+            }
+            if let Some(source) = listing.images.first() {
+                covers.push(PreviewCover {
+                    id: listing.id.clone(),
+                    source: source.clone(),
+                    rendition: self.preview_source(source)?,
+                    source_revision: self.preview_context(listing)?,
+                    outcome: None,
+                });
+            }
+        }
+        Ok(PreviewRequest {
+            public,
+            session: self.nip05_session,
+            covers,
+        })
+    }
+    fn preview_source(&self, source: &str) -> Result<String> {
+        let rendition = self
+            .db
+            .query_row(
+                "SELECT rendition FROM preview_sources WHERE pubkey=?1 AND source=?2",
+                params![self.public()?, source],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(rendition
+            .filter(|rendition| {
+                crate::net::https_url(source).is_ok() && crate::net::https_url(rendition).is_ok()
             })
-            .collect();
-        Ok(PreviewRequest { public, covers })
+            .unwrap_or_else(|| source.into()))
+    }
+    fn preview_context(&self, listing: &Listing) -> Result<String> {
+        let source = self
+            .draft(&listing.id)?
+            .and_then(|draft| draft.source)
+            .map(|source| (source.id, source.source_url));
+        Ok(crate::media::hash(&serde_json::to_vec(&(
+            listing.source_url.as_ref(),
+            source,
+        ))?))
     }
     fn finish_preview_request(&self, request: PreviewRequest) -> Result<AppState> {
         let state = self.client_state()?;
-        if self.active.as_ref() != Some(&request.public) {
+        if self.active.as_ref() != Some(&request.public) || self.nip05_session != request.session {
             return Ok(state);
         }
         // Foreground operations may have approved new jobs while downloads were unlocked.
         let protected = self.protected()?;
-        for (id, source, preview) in request.covers {
-            if let Some(preview) = preview {
-                if state
-                    .listings
-                    .iter()
-                    .any(|listing| listing.id == id && listing.images.first() == Some(&source))
-                {
-                    // Failures remain absent and retryable; never attach an obsolete cover.
-                    let _ = self.cache.store_preview(&source, &preview, &protected);
+        for cover in request.covers {
+            let current = state.listings.iter().find(|listing| {
+                listing.id == cover.id && listing.images.first() == Some(&cover.source)
+            });
+            let Some(current) = current else {
+                continue;
+            };
+            if self.preview_context(current)? != cover.source_revision
+                || self.preview_source(&cover.source)? != cover.rendition
+            {
+                continue;
+            }
+            // A newer successful request already satisfied this same cover. A late
+            // network failure must not replace that success with a stale error.
+            if state.previews.contains_key(&cover.id) {
+                continue;
+            }
+            let Some(outcome) = cover.outcome else {
+                continue;
+            };
+            let outcome = outcome.and_then(|preview| self.cache.store_preview_for(&cover.source, &cover.rendition, &preview, &protected)
+                .map_err(|_| "The cover was downloaded but could not be cached. Free disk space or resolve pending image deliveries, then retry.".to_owned()));
+            match outcome {
+                Ok(()) => {
+                    self.db.execute(
+                        "DELETE FROM preview_errors WHERE pubkey=?1 AND listing_id=?2",
+                        params![request.public, cover.id],
+                    )?;
+                }
+                Err(message) => {
+                    self.db.execute("INSERT INTO preview_errors VALUES(?1,?2,?3,?4,?5,?6) ON CONFLICT(pubkey,listing_id) DO UPDATE SET source=excluded.source,rendition=excluded.rendition,source_revision=excluded.source_revision,message=excluded.message", params![request.public, cover.id, cover.source, cover.rendition, cover.source_revision, message])?;
                 }
             }
         }
@@ -1215,6 +1345,224 @@ impl Store {
     ) -> Result<AppState> {
         self.scan_website_using(url, &mut callback, crate::net::Network::for_url)
     }
+    /// Extraction and optional local interpretation run before ingestion, without the
+    /// Store mutex. Every callback is also outside that mutex, including terminal ones.
+    pub(crate) fn scan_website_shared(
+        store: &std::sync::Mutex<Self>,
+        url: &str,
+        mut callback: impl FnMut(ScanProgress),
+        assist: impl FnMut(
+            &mut crate::scrape::Scan,
+            &mut ScanProgress,
+            &mut dyn FnMut(ScanProgress),
+        ) -> Result<()>,
+    ) -> Result<AppState> {
+        Self::scan_website_shared_using(
+            store,
+            url,
+            &mut callback,
+            assist,
+            crate::net::Network::for_url,
+            crate::net::Network::for_url,
+        )
+    }
+    fn scan_revision(&self) -> Result<String> {
+        let mut values = Vec::new();
+        for (table, column) in [
+            ("drafts", "value"),
+            (
+                "mappings",
+                "source_id || ':' || listing_id || ':' || snapshot",
+            ),
+            ("events", "raw"),
+            ("scans", "report || inventory"),
+            ("outbox", "raw || value"),
+        ] {
+            let mut statement = self.db.prepare(&format!(
+                "SELECT {column} FROM {table} WHERE pubkey=?1 ORDER BY rowid"
+            ))?;
+            values.push(
+                statement
+                    .query_map([self.public()?], |row| row.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?,
+            );
+        }
+        Ok(crate::media::hash(&serde_json::to_vec(&values)?))
+    }
+    fn begin_scan(&mut self) -> Result<ScanSnapshot> {
+        let public = self.public()?;
+        self.scan_generation = self.scan_generation.wrapping_add(1);
+        Ok(ScanSnapshot {
+            public,
+            session: self.nip05_session,
+            settings: self.settings.clone(),
+            generation: self.scan_generation,
+            revision: self.scan_revision()?,
+        })
+    }
+    fn check_scan(&self, snapshot: &ScanSnapshot) -> Result<()> {
+        if self.active.as_ref() != Some(&snapshot.public)
+            || self.nip05_session != snapshot.session
+            || self.settings != snapshot.settings
+            || self.scan_generation != snapshot.generation
+            || self.scan_revision()? != snapshot.revision
+        {
+            return Err(fail("Identity, settings, listing drafts or a newer scan changed while scanning; scan again to review current changes"));
+        }
+        Ok(())
+    }
+    fn scan_website_shared_using<F: crate::net::Fetch, P: crate::net::Fetch>(
+        shared: &std::sync::Mutex<Self>,
+        url: &str,
+        callback: &mut dyn FnMut(ScanProgress),
+        mut assist: impl FnMut(
+            &mut crate::scrape::Scan,
+            &mut ScanProgress,
+            &mut dyn FnMut(ScanProgress),
+        ) -> Result<()>,
+        network: impl FnOnce(&url::Url) -> Result<F>,
+        mut previews: impl FnMut(&url::Url) -> Result<P>,
+    ) -> Result<AppState> {
+        let lock = || {
+            shared
+                .lock()
+                .map_err(|_| fail("Client lock unavailable; restart the application"))
+        };
+        let mut progress = ScanProgress::default();
+        progress.emit(ScanPhase::Robots, None, "Starting website scan", callback);
+        let result = (|| {
+            let snapshot = lock()?.begin_scan()?;
+            let url = crate::net::https_url(url)?;
+            let mut network = network(&url)?;
+            let mut scan = crate::scrape::scan_with_progress(
+                &mut network,
+                &url,
+                &snapshot.settings.language,
+                &mut progress,
+                callback,
+            )?;
+            progress.emit(
+                ScanPhase::Interpreting,
+                None,
+                "Reviewing extracted source evidence",
+                callback,
+            );
+            if assist(&mut scan, &mut progress, callback).is_err() {
+                const WARNING: &str = "Unresolved local interpretation: local AI could not finish; review the extracted source before publishing";
+                progress.record_error(
+                    "Local interpretation could not finish; extracted listings need review",
+                );
+                scan.report.errors.push(ScanError {
+                    url: String::new(),
+                    message: WARNING.into(),
+                });
+                for listing in &mut scan.listings {
+                    listing.warnings.push(WARNING.into());
+                }
+            }
+            progress.emit(
+                ScanPhase::Matching,
+                None,
+                "Reading own relay inventory for matching",
+                callback,
+            );
+            let (request, covers, relay_failed) = {
+                let mut store = lock()?;
+                store.check_scan(&snapshot)?;
+                // Relay reads precede the short SQLite transaction. No callbacks here.
+                let relay_url = store.settings.relay_url.clone();
+                let events = nostr::inventory(store.relay.as_mut(), &relay_url, &snapshot.public);
+                let relay_failed = events.is_err();
+                if relay_failed {
+                    for listing in &mut scan.listings {
+                        listing
+                            .warnings
+                            .push("Own relay inventory unavailable; matching needs review".into());
+                    }
+                }
+                let transaction = store.db.unchecked_transaction()?;
+                if let Ok(events) = events {
+                    for event in events {
+                        store.save_event(&event)?;
+                    }
+                }
+                store.ingest_scan(scan)?;
+                transaction.commit()?;
+                let covers: Vec<_> = store
+                    .client_state()?
+                    .listings
+                    .into_iter()
+                    .take(24)
+                    .filter(|listing| !listing.images.is_empty())
+                    .map(|listing| (listing.id, listing.images[0].clone()))
+                    .collect();
+                let request = store
+                    .prepare_preview_request(covers.iter().map(|(id, _)| id.clone()).collect())?;
+                (request, covers, relay_failed)
+            };
+            if relay_failed {
+                progress
+                    .record_error("Own relay inventory could not be read; matching needs review");
+            }
+            progress.emit(
+                ScanPhase::Matching,
+                None,
+                "Listing comparison finished",
+                callback,
+            );
+            progress.thumbnails_total = covers.len();
+            progress.emit(
+                ScanPhase::Thumbnails,
+                None,
+                "Processing cover thumbnails",
+                callback,
+            );
+            let mut request = request;
+            let mut download_errors = HashSet::new();
+            let attempted: Vec<_> = request
+                .covers
+                .iter()
+                .map(|cover| cover.id.clone())
+                .collect();
+            for (id, source) in covers {
+                progress.emit(
+                    ScanPhase::Thumbnails,
+                    Some(&source),
+                    "Processing cover thumbnail",
+                    callback,
+                );
+                if let Some(cover) = request.covers.iter_mut().find(|cover| cover.id == id) {
+                    let outcome = crate::media::fetch_preview(&cover.rendition, &mut previews)
+                        .map_err(|error| crate::media::preview_error(&error));
+                    if outcome.is_err() {
+                        download_errors.insert(id.clone());
+                        progress.record_error("A cover thumbnail could not be processed");
+                    }
+                    cover.outcome = Some(outcome);
+                }
+                progress.thumbnails_processed += 1;
+                progress.emit(
+                    ScanPhase::Thumbnails,
+                    Some(&source),
+                    "Cover thumbnail attempt processed",
+                    callback,
+                );
+            }
+            let state = lock()?.finish_preview_request(request)?;
+            for id in attempted {
+                if state.preview_errors.contains_key(&id) && !download_errors.contains(&id) {
+                    progress.record_error("A cover thumbnail could not be cached");
+                }
+            }
+            progress.complete = state.scan.as_ref().map(|report| report.complete);
+            progress.emit(ScanPhase::Complete, None, "Website scan finished", callback);
+            Ok(state)
+        })();
+        if result.is_err() {
+            progress.failed(callback);
+        }
+        result
+    }
     fn scan_website_using<F: crate::net::Fetch>(
         &mut self,
         url: &str,
@@ -1224,7 +1572,7 @@ impl Store {
         let mut progress = ScanProgress::default();
         progress.emit(ScanPhase::Robots, None, "Starting website scan", callback);
         let result = (|| {
-            let public = self.public()?;
+            let public = self.begin_scan()?.public;
             let url = crate::net::https_url(url)?;
             let mut network = network(&url)?;
             let mut scan = crate::scrape::scan_with_progress(
@@ -1272,6 +1620,7 @@ impl Store {
             // A hard postprocessing failure must not replace the last stored inventory.
             let transaction = self.db.unchecked_transaction()?;
             self.ingest_scan(scan)?;
+            transaction.commit()?;
             progress.emit(
                 ScanPhase::Matching,
                 None,
@@ -1284,7 +1633,8 @@ impl Store {
                 .listings
                 .into_iter()
                 .take(24)
-                .filter_map(|listing| listing.images.first().cloned())
+                .filter(|listing| !listing.images.is_empty())
+                .map(|listing| (listing.id, listing.images[0].clone()))
                 .collect();
             progress.thumbnails_total = covers.len();
             progress.emit(
@@ -1293,15 +1643,16 @@ impl Store {
                 "Processing cover thumbnails",
                 callback,
             );
-            let protected = self.protected()?;
-            for image in covers {
+            for (id, image) in covers {
                 progress.emit(
                     ScanPhase::Thumbnails,
                     Some(&image),
                     "Processing cover thumbnail",
                     callback,
                 );
-                if self.cache.preview(&image, &protected).is_err() {
+                let state =
+                    self.load_previews_using(vec![id.clone()], crate::net::Network::for_url)?;
+                if state.preview_errors.contains_key(&id) {
                     progress.record_error("A cover thumbnail could not be processed");
                 }
                 progress.thumbnails_processed += 1;
@@ -1313,7 +1664,6 @@ impl Store {
                 );
             }
             let state = self.client_state()?;
-            transaction.commit()?;
             progress.emit(ScanPhase::Complete, None, "Website scan finished", callback);
             Ok(state)
         })();
@@ -1324,73 +1674,254 @@ impl Store {
     }
     fn ingest_scan(&self, scan: crate::scrape::Scan) -> Result<()> {
         let events = self.events()?;
-        let mut inventory = Vec::new();
-        for source in scan.listings {
-            let mapping = self
-                .db
-                .query_row(
-                    "SELECT listing_id,snapshot FROM mappings WHERE pubkey=?1 AND source_id=?2",
-                    params![self.public()?, source.id],
-                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-                )
-                .optional()?;
-            let matches: Vec<_> = events
-                .iter()
-                .filter(|e| {
-                    nostr::parse(e).is_ok_and(|l| {
-                        source.reference.as_deref().is_some_and(|reference| {
-                            l.reference.as_deref() == Some(reference)
-                                || l.facts
-                                    .get("reference")
-                                    .is_some_and(|fact| fact.values().contains(&reference))
-                        })
+        let drafts = self.rows::<Draft>("drafts")?;
+        let mut stmt = self
+            .db
+            .prepare("SELECT source_id,listing_id,snapshot FROM mappings WHERE pubkey=?1")?;
+        let mappings = stmt
+            .query_map([self.public()?], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        // Resolve only exact IDs/aliases and exact references, before writing anything.
+        // Preflight the whole scan so two sources cannot silently claim one stable d.
+        let mut plans = Vec::new();
+        let mut assignments = BTreeMap::<String, usize>::new();
+        for source in &scan.listings {
+            let mut ids = HashSet::from([source.id.as_str()]);
+            ids.extend(
+                scan.source_aliases
+                    .get(&source.id)
+                    .into_iter()
+                    .flatten()
+                    .map(String::as_str),
+            );
+            let mut candidates = BTreeMap::<String, Option<Listing>>::new();
+            for (source_id, listing_id, snapshot) in &mappings {
+                if ids.contains(source_id.as_str()) {
+                    candidates.insert(listing_id.clone(), Some(serde_json::from_str(snapshot)?));
+                }
+            }
+            for draft in &drafts {
+                if ids.contains(draft.change.listing_id.as_str())
+                    || draft
+                        .source
+                        .as_ref()
+                        .is_some_and(|old| ids.contains(old.id.as_str()))
+                {
+                    candidates
+                        .entry(draft.change.listing_id.clone())
+                        .or_insert_with(|| draft.source.clone());
+                }
+            }
+            for event in &events {
+                let live = nostr::parse(event)?;
+                if ids.contains(live.id.as_str())
+                    || source.reference.as_deref().is_some_and(|reference| {
+                        live.reference.as_deref() == Some(reference)
+                            || live
+                                .facts
+                                .get("reference")
+                                .is_some_and(|fact| fact.values().contains(&reference))
                     })
-                })
-                .collect();
+                {
+                    candidates.entry(live.id).or_insert(None);
+                }
+            }
+            let target = if candidates.len() == 1 {
+                candidates.keys().next().unwrap().clone()
+            } else {
+                source.id.clone()
+            };
+            if candidates.is_empty() {
+                *assignments.entry(target.clone()).or_default() += 1;
+            } else {
+                for id in candidates.keys() {
+                    *assignments.entry(id.clone()).or_default() += 1;
+                }
+            }
+            plans.push((target, candidates));
+        }
+        let mut inventory = Vec::new();
+        for (source, (target, candidates)) in scan.listings.into_iter().zip(plans) {
+            if let Some(cover) = source
+                .images
+                .first()
+                .filter(|cover| crate::net::https_url(cover).is_ok())
+            {
+                if let Some(rendition) = scan
+                    .preview_sources
+                    .get(cover)
+                    .filter(|url| crate::net::https_url(url).is_ok())
+                {
+                    self.db.execute("INSERT INTO preview_sources VALUES(?1,?2,?3) ON CONFLICT(pubkey,source) DO UPDATE SET rendition=excluded.rendition", params![self.public()?, cover, rendition])?;
+                } else {
+                    self.db.execute(
+                        "DELETE FROM preview_sources WHERE pubkey=?1 AND source=?2",
+                        params![self.public()?, cover],
+                    )?;
+                }
+            }
+            let ambiguous = candidates.len() > 1
+                || assignments.get(&target).is_some_and(|count| *count > 1)
+                || candidates.keys().any(|id| assignments[id] > 1);
             let mut listing = source.clone();
-            let mut baseline = None;
-            if let Some((id, previous)) = &mapping {
-                listing.id = id.clone();
-                baseline = self.baseline(id)?;
-                let previous: Listing = serde_json::from_str(previous)?;
-                if nostr::fields(Some(&previous), &source).is_empty() {
-                    inventory.push(
-                        baseline
+            let existing = self.draft(if ambiguous { &source.id } else { &target })?;
+            // Reusing draft contents is not a rebase onto a newly observed event.
+            // build_draft holds the old revision until the user reconciles it.
+            let baseline = match &existing {
+                Some(draft) => draft.baseline.clone(),
+                None if !ambiguous => self.baseline(&target)?,
+                None => None,
+            };
+            let previous = candidates.get(&target).and_then(Option::as_ref);
+            if !ambiguous {
+                listing.id = target.clone();
+                if let Some(draft) = &existing {
+                    if draft.manual {
+                        listing = draft.change.draft.clone();
+                        if let Some(previous) = &draft.source {
+                            let mut updates = source.clone();
+                            updates.warnings.clear();
+                            listing = merge_source(listing, previous, &updates, true);
+                        }
+                        // Keep user corrections, but refresh source safety holds.
+                        let raw_warnings = baseline
                             .as_ref()
                             .map(nostr::parse)
                             .transpose()?
-                            .unwrap_or(listing),
+                            .map(|listing| listing.warnings)
+                            .unwrap_or_default();
+                        listing.warnings.retain(|warning| {
+                            raw_warnings.contains(warning)
+                                || !draft
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|old| old.warnings.contains(warning))
+                                || source.warnings.contains(warning)
+                        });
+                        for warning in &source.warnings {
+                            if !listing.warnings.contains(warning)
+                                && !draft
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|old| old.warnings.contains(warning))
+                            {
+                                listing.warnings.push(warning.clone());
+                            }
+                        }
+                    } else {
+                        let mut live = draft.change.draft.clone();
+                        let raw_warnings = baseline
+                            .as_ref()
+                            .map(nostr::parse)
+                            .transpose()?
+                            .map(|listing| listing.warnings)
+                            .unwrap_or_default();
+                        live.warnings.retain(|warning| {
+                            raw_warnings.contains(warning)
+                                || !draft
+                                    .source
+                                    .as_ref()
+                                    .is_some_and(|old| old.warnings.contains(warning))
+                        });
+                        listing = merge_source(
+                            live,
+                            draft
+                                .source
+                                .as_ref()
+                                .or(previous)
+                                .unwrap_or(&Listing::default()),
+                            &source,
+                            false,
+                        );
+                    }
+                } else if let Some(event) = &baseline {
+                    listing = merge_source(
+                        nostr::parse(event)?,
+                        previous.unwrap_or(&Listing::default()),
+                        &source,
+                        false,
                     );
-                    continue;
                 }
-                if let Some(event) = &baseline {
-                    listing = merge_source(nostr::parse(event)?, &previous, &source);
+                // Carry accepted URL-derived mappings forward without advancing their
+                // accepted source snapshot until a newly approved event is accepted.
+                if let Some(previous) = previous.filter(|_| {
+                    mappings.iter().any(|(id, listing_id, _)| {
+                        listing_id == &target
+                            && (id == &source.id
+                                || scan
+                                    .source_aliases
+                                    .get(&source.id)
+                                    .is_some_and(|aliases| aliases.contains(id)))
+                    })
+                }) {
+                    self.db.execute("INSERT INTO mappings VALUES(?1,?2,?3,?4) ON CONFLICT(pubkey,source_id) DO NOTHING", params![self.public()?, source.id, target, serde_json::to_string(previous)?])?;
                 }
-            } else if matches.len() == 1 {
-                baseline = Some(matches[0].clone());
-                let live = nostr::parse(matches[0])?;
-                listing = merge_source(live, &Listing::default(), &source);
-            } else if matches.len() > 1 {
+            } else {
+                if let Some(draft) = &existing {
+                    listing = draft.change.draft.clone();
+                }
                 listing.warnings.push(
-                    "Conflicting own listings with this reference; map manually before authoring"
+                    "Conflicting exact source identity matches; ambiguous one-to-one assignment requires manual review"
                         .into(),
                 );
+                for id in candidates.keys() {
+                    if let Some(mut draft) = self.draft(id)? {
+                        draft.change.draft.warnings.push("Conflicting source aliases; ambiguous one-to-one assignment requires manual review".into());
+                        let held = self.build_draft(
+                            draft.change.draft,
+                            draft.baseline,
+                            draft.source,
+                            draft.translations,
+                            draft.manual,
+                        )?;
+                        self.save_draft(&held)?;
+                    }
+                }
             }
             if let Some(event) = &baseline {
                 listing.event_id = Some(event.id.to_hex());
                 listing.updated_at = Some(event.created_at.as_secs());
             }
-            inventory.push(listing.clone());
-            if self.draft(&listing.id)?.is_some_and(|d| d.manual) {
-                continue;
+            let manual = existing.as_ref().is_some_and(|draft| draft.manual);
+            if !ambiguous {
+                let before = existing
+                    .as_ref()
+                    .map(|draft| draft.change.draft.clone())
+                    .or(baseline.as_ref().map(nostr::parse).transpose()?)
+                    .unwrap_or_default();
+                let history: Vec<_> = existing
+                    .as_ref()
+                    .and_then(|draft| draft.source.as_ref())
+                    .into_iter()
+                    .chain(previous)
+                    .collect();
+                refresh_ai_provenance(
+                    &mut listing,
+                    &before,
+                    &history,
+                    &source,
+                    !manual && baseline.is_none() && self.baseline(&target)?.is_none(),
+                );
             }
-            let translations = scan
+            inventory.push(listing.clone());
+            let mut translations = scan
                 .translations
                 .get(&source.id)
                 .cloned()
                 .unwrap_or_default();
-            let draft = self.build_draft(listing, baseline, Some(source), translations, false)?;
-            if !draft.change.fields.is_empty() {
+            if let Some(existing) = &existing {
+                let mut retained = existing.translations.clone();
+                nostr::patch_translations(&mut retained, &translations);
+                translations = retained;
+            }
+            let draft = self.build_draft(listing, baseline, Some(source), translations, manual)?;
+            if !draft.change.fields.is_empty() || !draft.change.issues.is_empty() {
                 self.save_draft(&draft)?;
             } else {
                 self.db.execute(
@@ -1464,113 +1995,221 @@ impl Store {
         Ok(())
     }
     pub fn publish_changes(&mut self, approvals: Vec<Approval>) -> Result<AppState> {
-        self.terms()?;
-        let mut selected = Vec::new();
-        let mut ids = HashSet::new();
-        for approval in approvals {
-            if !ids.insert(approval.id.clone()) {
-                return Err(fail("Duplicate approval ID"));
-            }
-            let draft = self
-                .draft(&approval.id)?
-                .ok_or_else(|| fail("The change no longer exists; review again"))?;
-            if draft.change.revision != approval.revision
-                || !draft.change.can_publish
-                || draft.change.fields.is_empty()
-            {
-                return Err(fail("The approved revision changed or still has unresolved issues; nothing was sent"));
-            }
-            if self.has_pending(&draft.change.listing_id)? {
-                return Err(fail("An immutable approved delivery for this listing is pending; retry that event first"));
-            }
-            selected.push(draft);
+        self.publish_changes_using(approvals, &mut |_| {}).0
+    }
+    /// Like scanning, callbacks run synchronously at real work boundaries. Headless
+    /// snapshots leave batch_id empty. Failures are returned in the terminal summary.
+    pub fn publish_changes_with_progress(
+        &mut self,
+        approvals: Vec<Approval>,
+        mut callback: impl FnMut(PublishProgress),
+    ) -> PublishResponse {
+        let (result, summary) = self.publish_changes_using(approvals, &mut callback);
+        PublishResponse {
+            state: result.ok().or_else(|| self.client_state().ok()),
+            summary,
         }
-        // Validate the entire selection before preparing or sending any selected event.
-        let public = self.public()?;
-        for draft in &mut selected {
-            let remote = nostr::latest(
-                self.relay.as_mut(),
-                &self.settings.relay_url,
-                &public,
-                30402,
-                Some(&draft.change.listing_id),
-            )?;
-            if remote.as_ref().map(|e| e.id) != draft.baseline.as_ref().map(|e| e.id) {
-                draft.change.can_publish = false;
-                draft.change.issues.push("Remote revision changed or disappeared; reload and reconcile this draft before approving".into());
-                self.save_draft(draft)?;
-                return self.client_state();
-            }
-        }
-        let mut staged = Vec::new();
-        let mut protected = self.protected()?;
-        for mut draft in selected {
-            let mut listing = draft.change.draft.clone();
-            let existing_images = draft
-                .baseline
-                .as_ref()
-                .map(nostr::parse)
-                .transpose()?
-                .map(|l| l.images)
-                .unwrap_or_default();
-            let mut images = Vec::new();
-            for image in &mut listing.images {
-                if existing_images.contains(image) {
-                    continue;
+    }
+    fn publish_changes_using(
+        &mut self,
+        approvals: Vec<Approval>,
+        callback: &mut dyn FnMut(PublishProgress),
+    ) -> (Result<AppState>, PublishProgress) {
+        let mut progress = PublishProgress::new(&approvals);
+        progress.emit(PublishPhase::Preparing, "Validating approvals", callback);
+        let mut active = None;
+        let result = (|| {
+            self.terms()?;
+            let mut selected = Vec::new();
+            let mut ids = HashSet::new();
+            for (index, approval) in approvals.into_iter().enumerate() {
+                active = Some(index);
+                if !ids.insert(approval.id.clone()) {
+                    progress.outcomes[index].status = PublishStatus::Held;
+                    return Err(fail("Duplicate approval ID"));
                 }
-                let job = match self
-                    .cache
-                    .prepare(image, &self.settings.blossom_url, &protected)
+                let draft = self.draft(&approval.id)?.ok_or_else(|| {
+                    progress.outcomes[index].status = PublishStatus::Held;
+                    fail("The change no longer exists; review again")
+                })?;
+                progress.outcomes[index].title = draft.change.title.clone();
+                if draft.change.revision != approval.revision
+                    || !draft.change.can_publish
+                    || draft.change.fields.is_empty()
                 {
-                    Ok(job) => job,
-                    Err(e) => {
-                        draft.change.can_publish = false;
-                        draft.change.issues.push(format!("Gallery image was not uploaded: {e}. Remove or replace unsupported images, then review again"));
-                        self.save_draft(&draft)?;
-                        return self.client_state();
-                    }
-                };
-                protected.insert(job.digest.clone());
-                *image = job.url.clone();
-                images.push(job);
+                    progress.outcomes[index].status = PublishStatus::Held;
+                    return Err(fail("The approved revision changed or still has unresolved issues; nothing was sent"));
+                }
+                if self.has_pending(&draft.change.listing_id)? {
+                    progress.outcomes[index].status = PublishStatus::Held;
+                    return Err(fail("An immutable approved delivery for this listing is pending; retry that event first"));
+                }
+                selected.push(draft);
             }
-            let event = if draft.translations.is_empty() {
-                nostr::sign(&listing, draft.baseline.as_ref(), self.unlocked()?)?
+            active = None;
+            // Validate the entire selection before preparing or sending any selected event.
+            let public = self.public()?;
+            for (index, draft) in selected.iter_mut().enumerate() {
+                active = Some(index);
+                progress.current_title = Some(draft.change.title.clone());
+                progress.emit(
+                    PublishPhase::Preparing,
+                    "Checking remote revision",
+                    callback,
+                );
+                let remote = nostr::latest(
+                    self.relay.as_mut(),
+                    &self.settings.relay_url,
+                    &public,
+                    30402,
+                    Some(&draft.change.listing_id),
+                )?;
+                if remote.as_ref().map(|e| e.id) != draft.baseline.as_ref().map(|e| e.id) {
+                    draft.change.can_publish = false;
+                    draft.change.issues.push("Remote revision changed or disappeared; reload and reconcile this draft before approving".into());
+                    progress.outcomes[index].status = PublishStatus::Held;
+                    progress.outcomes[index].error = draft.change.issues.last().cloned();
+                    self.save_draft(draft)?;
+                    return self.client_state();
+                }
+            }
+            active = None;
+            let mut staged = Vec::new();
+            let mut protected = self.protected()?;
+            for (index, mut draft) in selected.into_iter().enumerate() {
+                active = Some(index);
+                progress.current_title = Some(draft.change.title.clone());
+                progress.emit(
+                    PublishPhase::Preparing,
+                    "Preparing listing and images",
+                    callback,
+                );
+                let mut listing = draft.change.draft.clone();
+                let existing_images = draft
+                    .baseline
+                    .as_ref()
+                    .map(nostr::parse)
+                    .transpose()?
+                    .map(|l| l.images)
+                    .unwrap_or_default();
+                let mut images = Vec::new();
+                for image in &mut listing.images {
+                    if existing_images.contains(image) {
+                        continue;
+                    }
+                    let job = match self.cache.prepare(
+                        image,
+                        &self.settings.blossom_url,
+                        &protected,
+                    ) {
+                        Ok(job) => job,
+                        Err(e) => {
+                            draft.change.can_publish = false;
+                            draft.change.issues.push(format!("Gallery image was not uploaded: {e}. Remove or replace unsupported images, then review again"));
+                            progress.outcomes[index].status = PublishStatus::Held;
+                            progress.outcomes[index].error = draft.change.issues.last().cloned();
+                            self.save_draft(&draft)?;
+                            return self.client_state();
+                        }
+                    };
+                    protected.insert(job.digest.clone());
+                    *image = job.url.clone();
+                    images.push(job);
+                }
+                let event = if draft.translations.is_empty() {
+                    nostr::sign(&listing, draft.baseline.as_ref(), self.unlocked()?)?
+                } else {
+                    nostr::sign_extra(
+                        &listing,
+                        draft.baseline.as_ref(),
+                        self.unlocked()?,
+                        &draft.translations,
+                    )?
+                };
+                let pending = Pending {
+                    title: listing.title.clone(),
+                    target: self.settings.relay_url.clone(),
+                    blossom: self.settings.blossom_url.clone(),
+                    listing: Some(listing.clone()),
+                    profile: None,
+                    source: draft.source,
+                    images,
+                    done: HashSet::new(),
+                    attempted: false,
+                    accepted: false,
+                    baseline_id: draft.baseline.map(|e| e.id.to_hex()),
+                    revision: draft.change.revision,
+                    status: "failed".into(),
+                    error: Some("Approved event is queued; not yet confirmed".into()),
+                };
+                staged.push((event, listing.id, pending));
+            }
+            let mut queued = Vec::new();
+            for (index, (event, listing_id, pending)) in staged.into_iter().enumerate() {
+                active = Some(index);
+                self.queue(&event, &listing_id, &pending)?;
+                progress.outcomes[index].id = event.id.to_hex();
+                progress.outcomes[index].event_id = Some(event.id.to_hex());
+                queued.push(event.id.to_hex());
+            }
+            for (index, id) in queued.into_iter().enumerate() {
+                active = Some(index);
+                progress.current_title = Some(progress.outcomes[index].title.clone());
+                progress.emit(
+                    PublishPhase::Publishing,
+                    "Publishing listing and images",
+                    callback,
+                );
+                let result = self.deliver_with_outcome(&id);
+                progress.processed += 1;
+                let job = result?;
+                progress.outcomes[index].status = match job.status.as_str() {
+                    "accepted" => PublishStatus::Accepted,
+                    "pending-images" => PublishStatus::PendingImages,
+                    "rejected" => PublishStatus::Rejected,
+                    _ => PublishStatus::Failed,
+                };
+                progress.outcomes[index].error = job.error;
+                progress.emit(
+                    PublishPhase::Publishing,
+                    "Delivery attempt finished",
+                    callback,
+                );
+            }
+            active = None;
+            self.client_state()
+        })();
+        let mut message = "Publishing finished".to_owned();
+        if let Err(error) = &result {
+            message = error.to_string();
+            if let Some(index) = active {
+                let outcome = &mut progress.outcomes[index];
+                if outcome.status == PublishStatus::NotAttempted {
+                    outcome.status = PublishStatus::Failed;
+                }
+                outcome.error = Some(message.clone());
+            }
+        }
+        let complete = result.is_ok()
+            && progress
+                .outcomes
+                .iter()
+                .all(|o| o.status == PublishStatus::Accepted);
+        if result.is_ok() && !complete {
+            message =
+                "Publishing finished with unresolved outcomes; review the batch summary".into();
+        }
+        progress.current_title = None;
+        progress.emit(
+            if complete {
+                PublishPhase::Complete
             } else {
-                nostr::sign_extra(
-                    &listing,
-                    draft.baseline.as_ref(),
-                    self.unlocked()?,
-                    &draft.translations,
-                )?
-            };
-            let pending = Pending {
-                title: listing.title.clone(),
-                target: self.settings.relay_url.clone(),
-                blossom: self.settings.blossom_url.clone(),
-                listing: Some(listing.clone()),
-                profile: None,
-                source: draft.source,
-                images,
-                done: HashSet::new(),
-                attempted: false,
-                accepted: false,
-                baseline_id: draft.baseline.map(|e| e.id.to_hex()),
-                revision: draft.change.revision,
-                status: "failed".into(),
-                error: Some("Approved event is queued; not yet confirmed".into()),
-            };
-            staged.push((event, listing.id, pending));
-        }
-        let mut queued = Vec::new();
-        for (event, listing_id, pending) in staged {
-            self.queue(&event, &listing_id, &pending)?;
-            queued.push(event.id.to_hex());
-        }
-        for id in queued {
-            self.deliver(&id)?;
-        }
-        self.client_state()
+                PublishPhase::Failed
+            },
+            &message,
+            callback,
+        );
+        (result, progress)
     }
     pub fn cancel_profile_upload(&mut self, id: String) -> Result<AppState> {
         let public = self.unlocked()?.public_key();
@@ -1673,6 +2312,9 @@ impl Store {
         Ok(state)
     }
     fn deliver(&mut self, id: &str) -> Result<()> {
+        self.deliver_with_outcome(id).map(|_| ())
+    }
+    fn deliver_with_outcome(&mut self, id: &str) -> Result<Pending> {
         self.terms()?;
         let (raw, value): (String, String) = self.db.query_row(
             "SELECT raw,value FROM outbox WHERE pubkey=?1 AND id=?2",
@@ -1688,7 +2330,7 @@ impl Store {
         }
         let mut job: Pending = serde_json::from_str(&value)?;
         if ["accepted", "cancelled-images"].contains(&job.status.as_str()) {
-            return Ok(());
+            return Ok(job);
         }
         if !job.accepted {
             let outcome = self.confirm_or_send(&event, &mut job);
@@ -1712,13 +2354,13 @@ impl Store {
                     job.status = "rejected".into();
                     job.error = Some(reason);
                     self.update_job(id, &job)?;
-                    return Ok(());
+                    return Ok(job);
                 }
                 Err(e) => {
                     job.status = "failed".into();
                     job.error = Some(e.to_string());
                     self.update_job(id, &job)?;
-                    return Ok(());
+                    return Ok(job);
                 }
             }
         }
@@ -1738,7 +2380,7 @@ impl Store {
                     e.to_string()
                 });
                 self.update_job(id, &job)?;
-                return Ok(());
+                return Ok(job);
             }
             job.done.insert(image.digest.clone());
             self.update_job(id, &job)?;
@@ -1754,7 +2396,7 @@ impl Store {
         }
         transaction.commit()?;
         self.db.execute("DELETE FROM outbox WHERE pubkey=?1 AND json_extract(value,'$.status')='accepted' AND rowid NOT IN (SELECT rowid FROM outbox WHERE pubkey=?1 AND json_extract(value,'$.status')='accepted' ORDER BY rowid DESC LIMIT 200)", [self.public()?])?;
-        Ok(())
+        Ok(job)
     }
     fn confirm_or_send(&mut self, event: &Event, job: &mut Pending) -> Result<Outcome> {
         let public = self.public()?;
@@ -1783,6 +2425,13 @@ impl Store {
             self.save_event(event)?;
             if let Some(source) = &job.source {
                 self.db.execute("INSERT INTO mappings VALUES(?1,?2,?3,?4) ON CONFLICT(pubkey,source_id) DO UPDATE SET listing_id=excluded.listing_id,snapshot=excluded.snapshot", params![self.public()?, source.id, listing.id, serde_json::to_string(source)?])?;
+                // URL aliases remain usable after the canonical reference ID changes
+                // again. They must compare against the latest accepted source, not a
+                // historical snapshot that could overwrite subsequent user edits.
+                self.db.execute(
+                    "UPDATE mappings SET snapshot=?3 WHERE pubkey=?1 AND listing_id=?2",
+                    params![self.public()?, listing.id, serde_json::to_string(source)?],
+                )?;
             }
             if self
                 .draft(&listing.id)?
@@ -1808,40 +2457,192 @@ impl Store {
     }
 }
 
-fn merge_source(mut live: Listing, previous: &Listing, source: &Listing) -> Listing {
-    if previous.title != source.title && !source.title.is_empty() {
+fn refresh_ai_provenance(
+    listing: &mut Listing,
+    before: &Listing,
+    history: &[&Listing],
+    source: &Listing,
+    private: bool,
+) {
+    let mut suggestions = BTreeMap::<&str, BTreeMap<&str, String>>::new();
+    for warning in before
+        .warnings
+        .iter()
+        .chain(history.iter().flat_map(|listing| &listing.warnings))
+        .chain(&source.warnings)
+    {
+        let warning = warning.strip_prefix("Historical ").unwrap_or(warning);
+        let Some(declaration) = warning
+            .strip_prefix("Local AI suggestion: ")
+            .and_then(|text| {
+                text.split_once("; source: ")
+                    .map(|(declaration, _)| declaration)
+            })
+        else {
+            continue;
+        };
+        let Some((key, value)) = declaration.split_once('=') else {
+            continue;
+        };
+        suggestions
+            .entry(key)
+            .or_default()
+            .entry(value)
+            .or_insert_with(|| warning.to_owned());
+    }
+    for (key, suggestions) in suggestions {
+        let value = |listing: &Listing| {
+            if key == "price_frequency" {
+                listing
+                    .price
+                    .as_ref()
+                    .and_then(|price| price.frequency.clone())
+            } else {
+                listing
+                    .facts
+                    .get(key)
+                    .and_then(Fact::scalar)
+                    .map(str::to_owned)
+            }
+        };
+        let old = value(before);
+        let supported = value(source);
+        // A missing recurrence is not a source-authorized removal of an existing
+        // public/manual value when the rest of the price was refreshed.
+        if key == "price_frequency"
+            && !private
+            && supported.is_none()
+            && value(listing).is_none()
+            && old
+                .as_ref()
+                .is_some_and(|old| suggestions.contains_key(old.as_str()))
+        {
+            if let Some(price) = &mut listing.price {
+                price.frequency = old.clone();
+            }
+        }
+        let current = value(listing);
+        let remove = private
+            && supported.is_none()
+            && current == old
+            && current
+                .as_ref()
+                .is_some_and(|current| suggestions.contains_key(current.as_str()));
+        if remove {
+            if key == "price_frequency" {
+                if let Some(price) = &mut listing.price {
+                    price.frequency = None;
+                }
+            } else {
+                listing.facts.remove(key);
+            }
+        }
+        let prefix = format!("Local AI suggestion: {key}=");
+        let historical = format!("Historical {prefix}");
+        let hold = if key == "price_frequency" {
+            "Unresolved asking price: retained local AI suggestion for price_frequency".into()
+        } else {
+            format!("Unresolved {key}: retained local AI suggestion")
+        };
+        listing.warnings.retain(|warning| {
+            !warning.starts_with(&prefix)
+                && !warning.starts_with(&historical)
+                && !warning.starts_with(&hold)
+        });
+        let mut stale = false;
+        for (suggested, provenance) in suggestions {
+            if remove && current.as_deref() == Some(suggested) {
+                continue;
+            }
+            let matches = current.as_deref() == Some(suggested);
+            let fresh = matches && current == supported && source.warnings.contains(&provenance);
+            if matches && current != supported {
+                stale = true;
+            }
+            listing
+                .warnings
+                .push(if fresh || matches && current != supported {
+                    provenance
+                } else {
+                    format!("Historical {provenance}")
+                });
+        }
+        if stale {
+            listing.warnings.push(format!("{hold} is not supported by the current scan. Replace or remove this value, or rescan with fresh source evidence, before approving"));
+        }
+    }
+}
+
+fn merge_source(
+    mut live: Listing,
+    previous: &Listing,
+    source: &Listing,
+    preserve_edits: bool,
+) -> Listing {
+    if previous.title != source.title
+        && !source.title.is_empty()
+        && (!preserve_edits || live.title == previous.title)
+    {
         live.title = source.title.clone();
     }
-    if previous.summary != source.summary && source.summary.is_some() {
+    if previous.summary != source.summary
+        && source.summary.is_some()
+        && (!preserve_edits || live.summary == previous.summary)
+    {
         live.summary = source.summary.clone();
     }
-    if previous.status != source.status && source.status.is_some() {
+    if previous.status != source.status
+        && source.status.is_some()
+        && (!preserve_edits || live.status == previous.status)
+    {
         live.status = source.status.clone();
     }
-    if previous.description != source.description && !source.description.is_empty() {
+    if previous.description != source.description
+        && !source.description.is_empty()
+        && (!preserve_edits || live.description == previous.description)
+    {
         live.description = source.description.clone();
     }
-    if previous.location != source.location && !source.location.is_empty() {
+    if previous.location != source.location
+        && !source.location.is_empty()
+        && (!preserve_edits || live.location == previous.location)
+    {
         live.location = source.location.clone();
     }
-    if previous.price != source.price && source.price.is_some() {
+    if previous.price != source.price
+        && source.price.is_some()
+        && (!preserve_edits || live.price == previous.price)
+    {
         live.price = source.price.clone();
     }
-    if previous.images != source.images && !source.images.is_empty() {
+    if previous.images != source.images
+        && !source.images.is_empty()
+        && (!preserve_edits || live.images == previous.images)
+    {
         live.images = source.images.clone();
     }
-    if previous.language != source.language && !source.language.is_empty() {
+    if previous.language != source.language
+        && !source.language.is_empty()
+        && (!preserve_edits || live.language == previous.language)
+    {
         live.language = source.language.clone();
     }
-    if previous.reference != source.reference && source.reference.is_some() {
+    if previous.reference != source.reference
+        && source.reference.is_some()
+        && (!preserve_edits || live.reference == previous.reference)
+    {
         live.reference = source.reference.clone();
     }
     for (key, value) in &source.facts {
-        if previous.facts.get(key) != source.facts.get(key) {
+        if previous.facts.get(key) != source.facts.get(key)
+            && (!preserve_edits || live.facts.get(key) == previous.facts.get(key))
+        {
             live.facts.insert(key.clone(), value.clone());
         }
     }
-    live.source_url = source.source_url.clone();
+    if source.source_url.is_some() && (!preserve_edits || live.source_url == previous.source_url) {
+        live.source_url = source.source_url.clone();
+    }
     for warning in &source.warnings {
         if !live.warnings.contains(warning) {
             live.warnings.push(warning.clone());
@@ -2671,6 +3472,1120 @@ mod tests {
     }
     fn cached_progress_cover(h: &Harness) {
         cached_cover(h, "https://agency.be/cover.jpg?secret=nsec1IMAGE", 0);
+    }
+    #[test]
+    fn rescans_hold_saved_drafts_on_their_original_baseline_after_a_remote_edit() {
+        for manual in [false, true] {
+            for alias in [false, true] {
+                let mut h = Harness::new();
+                h.ready();
+                let baseline = h.seed("stable-d");
+                let mut source = listing("stable-d");
+                source
+                    .facts
+                    .insert("bedrooms".into(), Fact::One("2".into()));
+                h.store
+                    .ingest_scan(crate::scrape::Scan {
+                        listings: vec![source.clone()],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                if manual {
+                    let mut edited = h.store.draft("stable-d").unwrap().unwrap().change.draft;
+                    edited
+                        .facts
+                        .insert("bedrooms".into(), Fact::One("4".into()));
+                    h.store.edit_listing(edited).unwrap();
+                }
+                let original = h.store.draft("stable-d").unwrap().unwrap().change;
+                assert!(original.can_publish);
+                let mut remote = nostr::parse(&baseline).unwrap();
+                remote.title = "Concurrent remote title".into();
+                let remote =
+                    nostr::sign(&remote, Some(&baseline), h.store.unlocked().unwrap()).unwrap();
+                h.data.lock().unwrap().events.push(remote.clone());
+                h.store.load_listings().unwrap();
+                if alias {
+                    source.id = "new-reference-id".into();
+                }
+                let outbox = h.store.rows::<Pending>("outbox").unwrap().len();
+                for _ in 0..2 {
+                    h.store
+                        .ingest_scan(crate::scrape::Scan {
+                            listings: vec![source.clone()],
+                            source_aliases: if alias {
+                                BTreeMap::from([(source.id.clone(), vec!["stable-d".into()])])
+                            } else {
+                                BTreeMap::new()
+                            },
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    let draft = h.store.draft("stable-d").unwrap().unwrap();
+                    assert_eq!(
+                        draft.baseline.as_ref().map(|event| event.id),
+                        Some(baseline.id)
+                    );
+                    assert_eq!(draft.change.draft.event_id, Some(baseline.id.to_hex()));
+                    assert_eq!(draft.change.draft.title, original.draft.title);
+                    assert_eq!(
+                        draft.change.draft.facts.get("bedrooms"),
+                        original.draft.facts.get("bedrooms")
+                    );
+                    assert!(!draft
+                        .change
+                        .fields
+                        .iter()
+                        .any(|field| field.field == "title"));
+                    assert!(!draft.change.can_publish);
+                    assert!(draft
+                        .change
+                        .issues
+                        .iter()
+                        .any(|issue| issue.contains("Discard the draft")
+                            && issue.contains("reapply your edits")));
+                    assert_eq!(h.store.client_state().unwrap().listings.len(), 1);
+                    for revision in [&original.revision, &draft.change.revision] {
+                        assert!(h
+                            .store
+                            .publish_changes(vec![Approval {
+                                id: "stable-d".into(),
+                                revision: revision.clone()
+                            }])
+                            .is_err());
+                    }
+                    // A normal editor save cannot acknowledge or silently rebase this conflict.
+                    let state = h.store.edit_listing(draft.change.draft).unwrap();
+                    assert!(!state.changes[0].can_publish);
+                }
+                assert_eq!(h.store.baseline("stable-d").unwrap().unwrap().id, remote.id);
+                assert_eq!(h.store.rows::<Pending>("outbox").unwrap().len(), outbox);
+                assert!(h.data.lock().unwrap().sent.is_empty());
+                let state = h.store.discard_changes(vec!["stable-d".into()]).unwrap();
+                assert_eq!(state.listings[0].title, "Concurrent remote title");
+                let mut reconciled = state.listings[0].clone();
+                reconciled
+                    .facts
+                    .insert("bedrooms".into(), Fact::One("4".into()));
+                let state = h.store.edit_listing(reconciled).unwrap();
+                assert!(state.changes[0].can_publish);
+                assert!(!state.changes[0]
+                    .fields
+                    .iter()
+                    .any(|field| field.field == "title"));
+                assert_eq!(state.changes[0].draft.event_id, Some(remote.id.to_hex()));
+                assert!(h.data.lock().unwrap().sent.is_empty());
+            }
+        }
+    }
+    #[test]
+    fn missing_ai_support_removes_only_untouched_ai_facts_from_private_automatic_drafts() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("old-url-id");
+        source
+            .facts
+            .insert("bedrooms".into(), Fact::One("3".into()));
+        source
+            .facts
+            .insert("bathrooms".into(), Fact::One("2".into()));
+        source.warnings.push(
+            "Local AI suggestion: bedrooms=3; source: Three bedrooms beside the garden.".into(),
+        );
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        let old_revision = h.store.draft(&source.id).unwrap().unwrap().change.revision;
+        source.id = "new-reference-id".into();
+        source.facts.remove("bedrooms");
+        source.facts.remove("bathrooms");
+        source.warnings.clear();
+        for _ in 0..3 {
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    listings: vec![source.clone()],
+                    source_aliases: BTreeMap::from([(
+                        source.id.clone(),
+                        vec!["old-url-id".into()],
+                    )]),
+                    ..Default::default()
+                })
+                .unwrap();
+            let draft = h.store.draft("old-url-id").unwrap().unwrap();
+            assert!(!draft.manual);
+            assert!(draft.baseline.is_none());
+            assert!(!draft.change.draft.facts.contains_key("bedrooms"));
+            assert_eq!(
+                draft
+                    .change
+                    .draft
+                    .facts
+                    .get("bathrooms")
+                    .and_then(Fact::scalar),
+                Some("2")
+            );
+            assert!(!draft
+                .change
+                .draft
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("AI suggestion: bedrooms=")));
+            assert!(!draft.source.unwrap().facts.contains_key("bedrooms"));
+            assert_ne!(draft.change.revision, old_revision);
+            assert!(draft.change.can_publish);
+            assert_eq!(h.store.client_state().unwrap().listings.len(), 1);
+        }
+        assert!(h
+            .store
+            .publish_changes(vec![Approval {
+                id: "old-url-id".into(),
+                revision: old_revision
+            }])
+            .is_err());
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn stale_ai_in_manual_drafts_preserves_edits_and_offers_a_field_review_route() {
+        for edited_value in [Some("3"), Some("4"), None] {
+            let mut h = Harness::new();
+            h.ready();
+            let mut source = listing("old-url-id");
+            source
+                .facts
+                .insert("bedrooms".into(), Fact::One("3".into()));
+            let provenance =
+                "Local AI suggestion: bedrooms=3; source: Three bedrooms beside the garden.";
+            source.warnings.push(provenance.into());
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    listings: vec![source.clone()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let mut edited = h.store.draft(&source.id).unwrap().unwrap().change.draft;
+            edited.title = "Manual title".into();
+            if let Some(value) = edited_value {
+                edited
+                    .facts
+                    .insert("bedrooms".into(), Fact::One(value.into()));
+            } else {
+                edited.facts.remove("bedrooms");
+            }
+            h.store.edit_listing(edited).unwrap();
+            source.id = "new-reference-id".into();
+            source.facts.remove("bedrooms");
+            source.warnings.clear();
+            for _ in 0..2 {
+                h.store
+                    .ingest_scan(crate::scrape::Scan {
+                        listings: vec![source.clone()],
+                        source_aliases: BTreeMap::from([(
+                            source.id.clone(),
+                            vec!["old-url-id".into()],
+                        )]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let change = h.store.draft("old-url-id").unwrap().unwrap().change;
+                assert_eq!(change.draft.title, "Manual title");
+                assert_eq!(
+                    change.draft.facts.get("bedrooms").and_then(Fact::scalar),
+                    edited_value
+                );
+                assert_eq!(change.can_publish, edited_value != Some("3"));
+                if edited_value == Some("3") {
+                    assert!(change.draft.warnings.contains(&provenance.into()));
+                    assert!(change
+                        .issues
+                        .iter()
+                        .any(|issue| issue.contains("Unresolved bedrooms:")
+                            && issue.contains("Replace or remove")));
+                    assert!(h
+                        .store
+                        .publish_changes(vec![Approval {
+                            id: change.id,
+                            revision: change.revision
+                        }])
+                        .is_err());
+                } else {
+                    assert!(!change.draft.warnings.contains(&provenance.into()));
+                    assert!(change
+                        .draft
+                        .warnings
+                        .contains(&format!("Historical {provenance}")));
+                }
+            }
+            let mut edited = h.store.draft("old-url-id").unwrap().unwrap().change.draft;
+            edited.description.push_str("\nUnrelated edit");
+            let change = h.store.edit_listing(edited).unwrap().changes.remove(0);
+            assert_eq!(change.can_publish, edited_value != Some("3"));
+            let mut corrected = change.draft;
+            corrected
+                .facts
+                .insert("bedrooms".into(), Fact::One("5".into()));
+            let change = h.store.edit_listing(corrected).unwrap().changes.remove(0);
+            assert!(change.can_publish, "{:?}", change.issues);
+            assert!(change
+                .draft
+                .warnings
+                .contains(&format!("Historical {provenance}")));
+            assert!(!change.draft.warnings.contains(&provenance.into()));
+            assert!(h.data.lock().unwrap().sent.is_empty());
+        }
+    }
+    #[test]
+    fn matched_public_ai_facts_keep_the_signed_value_and_stale_provenance_until_reviewed() {
+        let mut h = Harness::new();
+        h.ready();
+        h.seed("stable-d");
+        let mut source = listing("stable-d");
+        source.id = "old-url-id".into();
+        source
+            .facts
+            .insert("bedrooms".into(), Fact::One("3".into()));
+        let provenance =
+            "Local AI suggestion: bedrooms=3; source: Three bedrooms beside the garden.";
+        source.warnings.push(provenance.into());
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        h.approve("stable-d");
+        let baseline = h.store.baseline("stable-d").unwrap().unwrap();
+        h.data.lock().unwrap().sent.clear();
+        let outbox = h.store.rows::<Pending>("outbox").unwrap().len();
+        source.id = "new-reference-id".into();
+        source.facts.remove("bedrooms");
+        source.warnings.clear();
+        for iteration in 0..3 {
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    listings: vec![source.clone()],
+                    source_aliases: BTreeMap::from([(
+                        source.id.clone(),
+                        vec!["old-url-id".into()],
+                    )]),
+                    ..Default::default()
+                })
+                .unwrap();
+            let draft = h.store.draft("stable-d").unwrap().unwrap();
+            assert_eq!(
+                draft.baseline.as_ref().map(|event| event.id),
+                Some(baseline.id)
+            );
+            assert_eq!(
+                draft
+                    .change
+                    .draft
+                    .facts
+                    .get("bedrooms")
+                    .and_then(Fact::scalar),
+                Some("3")
+            );
+            assert!(!draft.source.unwrap().facts.contains_key("bedrooms"));
+            assert!(draft.change.draft.warnings.contains(&provenance.into()));
+            assert!(draft.change.fields.is_empty());
+            assert!(!draft.change.can_publish);
+            assert!(h
+                .store
+                .publish_changes(vec![Approval {
+                    id: draft.change.id,
+                    revision: draft.change.revision
+                }])
+                .is_err());
+            let state = h.store.edit_listing(draft.change.draft).unwrap();
+            assert_eq!(
+                state.changes.len(),
+                1,
+                "A zero-diff editor save must not discard the AI hold"
+            );
+            assert!(!state.changes[0].can_publish);
+            assert_eq!(state.listings.len(), 1);
+            if iteration == 1 {
+                // Discarding and reimporting also recovers provenance from the accepted mapping.
+                h.store.discard_changes(vec!["stable-d".into()]).unwrap();
+            }
+        }
+        assert_eq!(
+            h.store.baseline("stable-d").unwrap().unwrap().as_json(),
+            baseline.as_json()
+        );
+        let mut corrected = h.store.draft("stable-d").unwrap().unwrap().change.draft;
+        corrected
+            .facts
+            .insert("bedrooms".into(), Fact::One("4".into()));
+        let state = h.store.edit_listing(corrected).unwrap();
+        assert!(
+            state.changes[0].can_publish,
+            "{:?}",
+            state.changes[0].issues
+        );
+        assert!(state.changes[0]
+            .draft
+            .warnings
+            .contains(&format!("Historical {provenance}")));
+        assert_eq!(h.store.rows::<Pending>("outbox").unwrap().len(), outbox);
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn fresh_source_support_clears_a_stale_ai_hold_without_losing_public_fields() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("stable-d");
+        source
+            .facts
+            .insert("bedrooms".into(), Fact::One("3".into()));
+        source.warnings.push(
+            "Local AI suggestion: bedrooms=3; source: Three bedrooms beside the garden.".into(),
+        );
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        h.approve("stable-d");
+        h.data.lock().unwrap().sent.clear();
+        let mut missing = source.clone();
+        missing.facts.remove("bedrooms");
+        missing.warnings.clear();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![missing],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(
+            !h.store
+                .draft("stable-d")
+                .unwrap()
+                .unwrap()
+                .change
+                .can_publish
+        );
+        source.warnings.clear(); // The current deterministic extraction now supports this field.
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source],
+                ..Default::default()
+            })
+            .unwrap();
+        let state = h.store.client_state().unwrap();
+        assert!(state.changes.is_empty());
+        assert_eq!(
+            state.listings[0]
+                .facts
+                .get("bedrooms")
+                .and_then(Fact::scalar),
+            Some("3")
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn missing_ai_recurrence_preserves_public_price_and_unrelated_edits_do_not_clear_its_hold() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("rental");
+        source
+            .facts
+            .insert("transaction".into(), Fact::One("rent".into()));
+        source.price.as_mut().unwrap().frequency = Some("month".into());
+        let provenance = "Local AI suggestion: price_frequency=month; source: Monthly rent.";
+        source.warnings.push(provenance.into());
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        h.approve("rental");
+        let baseline = h.store.baseline("rental").unwrap().unwrap();
+        h.data.lock().unwrap().sent.clear();
+        source.price.as_mut().unwrap().frequency = None;
+        source.warnings.clear();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source],
+                ..Default::default()
+            })
+            .unwrap();
+        let change = h.store.draft("rental").unwrap().unwrap().change;
+        assert!(change.fields.is_empty());
+        assert!(!change.can_publish);
+        assert_eq!(
+            change.draft.price.as_ref().unwrap().frequency.as_deref(),
+            Some("month")
+        );
+        assert!(change.draft.warnings.contains(&provenance.into()));
+        let mut edited = change.draft;
+        edited.price.as_mut().unwrap().amount = "250100.25".into();
+        let change = h.store.edit_listing(edited).unwrap().changes.remove(0);
+        assert!(
+            !change.can_publish,
+            "Changing only the amount does not review the missing recurrence evidence"
+        );
+        let mut edited = change.draft;
+        edited.price.as_mut().unwrap().frequency = Some("week".into());
+        let change = h.store.edit_listing(edited).unwrap().changes.remove(0);
+        assert!(change.can_publish, "{:?}", change.issues);
+        assert!(change
+            .draft
+            .warnings
+            .contains(&format!("Historical {provenance}")));
+        let mut edited = change.draft;
+        edited
+            .facts
+            .insert("transaction".into(), Fact::One("sale".into()));
+        edited.price.as_mut().unwrap().frequency = None;
+        let change = h.store.edit_listing(edited).unwrap().changes.remove(0);
+        assert!(change.can_publish, "{:?}", change.issues);
+        assert!(
+            change.draft.price.as_ref().unwrap().frequency.is_none(),
+            "Explicit user removals must not be restored as missing source values"
+        );
+        assert_eq!(
+            h.store.baseline("rental").unwrap().unwrap().as_json(),
+            baseline.as_json()
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn exact_source_aliases_keep_old_private_draft_ids_and_manual_edits_without_duplicates() {
+        for manual in [false, true] {
+            let mut h = Harness::new();
+            h.ready();
+            let mut original = listing("old-url-hash");
+            original.reference = None;
+            original.facts.remove("reference");
+            original
+                .facts
+                .insert("bedrooms".into(), Fact::One("2".into()));
+            original.summary = Some("Keep missing source summary".into());
+            original.source_url = Some("https://agency.be/property".into());
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    listings: vec![original.clone()],
+                    ..Default::default()
+                })
+                .unwrap();
+            if manual {
+                original.title = "User title, not the extracted title".into();
+                original.description.clear();
+                original
+                    .facts
+                    .insert("bedrooms".into(), Fact::One("4".into()));
+                original.facts.remove("country");
+                h.store.edit_listing(original.clone()).unwrap();
+            }
+            let mut source = listing("new-reference-hash");
+            source.title = "New source title".into();
+            source
+                .facts
+                .insert("bedrooms".into(), Fact::One("6".into()));
+            source.summary = None;
+            source.source_url = original.source_url.clone();
+            source
+                .warnings
+                .push("Unresolved source evidence: confirm property facts".into());
+            for _ in 0..2 {
+                h.store
+                    .ingest_scan(crate::scrape::Scan {
+                        listings: vec![source.clone()],
+                        source_aliases: BTreeMap::from([(
+                            source.id.clone(),
+                            vec![original.id.clone()],
+                        )]),
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let state = h.store.client_state().unwrap();
+                assert_eq!(state.listings.len(), 1);
+                assert_eq!(state.changes.len(), 1);
+                assert_eq!(state.changes[0].id, original.id);
+                assert_eq!(state.changes[0].draft.summary, original.summary);
+                assert_eq!(state.changes[0].draft.reference, source.reference);
+                assert_eq!(
+                    state.changes[0]
+                        .draft
+                        .facts
+                        .get("bedrooms")
+                        .and_then(Fact::scalar),
+                    Some(if manual { "4" } else { "6" })
+                );
+                if manual {
+                    assert!(state.changes[0].draft.description.is_empty());
+                    assert!(!state.changes[0].draft.facts.contains_key("country"));
+                }
+                assert_eq!(
+                    state.changes[0].draft.title,
+                    if manual {
+                        &original.title
+                    } else {
+                        &source.title
+                    }
+                    .as_str()
+                );
+                assert!(!state.changes[0].can_publish);
+                assert!(h.store.draft(&source.id).unwrap().is_none());
+                assert_eq!(
+                    h.store
+                        .draft(&original.id)
+                        .unwrap()
+                        .unwrap()
+                        .source
+                        .unwrap()
+                        .id,
+                    source.id
+                );
+            }
+            assert!(h.data.lock().unwrap().sent.is_empty());
+        }
+    }
+    #[test]
+    fn accepted_alias_mapping_keeps_the_signed_d_and_refreshes_holds_on_unchanged_fields() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut old = listing("url-derived-id");
+        old.reference = None;
+        old.facts.remove("reference");
+        old.summary = Some("Existing summary".into());
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![old.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        h.approve(&old.id);
+        let mut source = old.clone();
+        source.id = "reference-derived-id".into();
+        source.title = "Updated website title".into();
+        source.reference = Some("PUBLIC-REF".into());
+        source
+            .facts
+            .insert("reference".into(), Fact::One("PUBLIC-REF".into()));
+        source.summary = None;
+        let ingest = |store: &Store, source: Listing, aliases: bool| {
+            store
+                .ingest_scan(crate::scrape::Scan {
+                    source_aliases: if aliases {
+                        BTreeMap::from([(source.id.clone(), vec![old.id.clone()])])
+                    } else {
+                        BTreeMap::new()
+                    },
+                    listings: vec![source],
+                    ..Default::default()
+                })
+                .unwrap();
+        };
+        ingest(&h.store, source.clone(), true);
+        let state = h.store.client_state().unwrap();
+        assert_eq!(state.listings.len(), 1);
+        assert_eq!(state.changes[0].id, old.id);
+        assert_eq!(state.changes[0].draft.summary, old.summary);
+        h.approve(&old.id);
+        assert!(h.store.client_state().unwrap().changes.is_empty());
+        source
+            .warnings
+            .push("Conflicting source values: country".into());
+        ingest(&h.store, source.clone(), false);
+        let state = h.store.client_state().unwrap();
+        assert_eq!(state.listings.len(), 1);
+        assert_eq!(state.changes[0].id, old.id);
+        assert!(state.changes[0].fields.is_empty());
+        assert!(!state.changes[0].can_publish);
+        assert!(state.changes[0]
+            .issues
+            .iter()
+            .any(|issue| issue.contains("Conflicting source")));
+        source.warnings.clear();
+        ingest(&h.store, source.clone(), false);
+        assert!(h.store.client_state().unwrap().changes.is_empty());
+        let mut edited = nostr::parse(&h.store.baseline(&old.id).unwrap().unwrap()).unwrap();
+        edited.title = "Later user edit".into();
+        h.store.edit_listing(edited).unwrap();
+        h.approve(&old.id);
+        source.id = "another-reference-id".into();
+        source.reference = Some("CORRECTED-REF".into());
+        source
+            .facts
+            .insert("reference".into(), Fact::One("CORRECTED-REF".into()));
+        ingest(&h.store, source, true);
+        let state = h.store.client_state().unwrap();
+        assert_eq!(state.listings.len(), 1);
+        assert_eq!(state.changes[0].id, old.id);
+        assert_eq!(state.changes[0].draft.title, "Later user edit");
+    }
+    #[test]
+    fn aliases_never_choose_between_multiple_candidates_or_assign_two_sources_to_one_d() {
+        for multiple_candidates in [false, true] {
+            let mut h = Harness::new();
+            h.ready();
+            h.store.edit_listing(listing("old-a")).unwrap();
+            if multiple_candidates {
+                h.store.edit_listing(listing("old-b")).unwrap();
+            }
+            let first = listing("new-a");
+            let second = listing("new-b");
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    source_aliases: BTreeMap::from([
+                        (
+                            first.id.clone(),
+                            if multiple_candidates {
+                                vec!["old-a".into(), "old-b".into()]
+                            } else {
+                                vec!["old-a".into()]
+                            },
+                        ),
+                        (second.id.clone(), vec!["old-a".into()]),
+                    ]),
+                    listings: vec![first, second],
+                    ..Default::default()
+                })
+                .unwrap();
+            let state = h.store.client_state().unwrap();
+            assert!(state.changes.iter().all(|change| !change.can_publish));
+            assert_eq!(
+                h.store.draft("old-a").unwrap().unwrap().change.draft.title,
+                listing("old-a").title
+            );
+            assert!(state.changes.iter().all(|change| change
+                .issues
+                .iter()
+                .any(|issue| issue.contains("ambiguous"))));
+        }
+    }
+    #[test]
+    fn rendition_previews_use_exact_exposed_urls_persist_per_account_and_keep_original_gallery() {
+        let mut h = Harness::new();
+        h.ready();
+        let keys = h.store.unlocked().unwrap().clone();
+        let mut source = listing("cover");
+        source.images = vec![
+            "https://photos.agency.be/original.jpg?signature=ORIGINAL".into(),
+            "https://photos.agency.be/gallery.jpg".into(),
+        ];
+        let original = source.images[0].clone();
+        let rendition = "https://cdn.agency.be/exact-small.jpg?signature=RENDITION";
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                preview_sources: BTreeMap::from([
+                    (original.clone(), rendition.into()),
+                    (
+                        source.images[1].clone(),
+                        "https://cdn.agency.be/not-a-cover.jpg".into(),
+                    ),
+                    (
+                        "https://agency.be/unrelated.jpg".into(),
+                        "https://cdn.agency.be/unrelated.jpg".into(),
+                    ),
+                ]),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let state = h
+            .store
+            .load_previews_using(vec![source.id.clone()], |url| {
+                assert_eq!(url.as_str(), rendition);
+                Ok(ScanFetch(BTreeMap::from([(
+                    "/exact-small.jpg",
+                    jpeg.get_ref().clone(),
+                )])))
+            })
+            .unwrap();
+        assert_eq!(state.listings[0].images, source.images);
+        assert!(state.previews.contains_key(&source.id));
+        assert!(state.preview_errors.is_empty());
+        assert!(h.store.cache.cached_preview(&original).is_some());
+        assert!(h.store.cache.cached_preview(rendition).is_none());
+        assert!(!h
+            .dir
+            .path()
+            .join("images")
+            .join(format!(
+                "source-{}.json",
+                crate::media::hash(original.as_bytes())
+            ))
+            .exists());
+        assert_eq!(
+            h.store.preview_source(&source.images[1]).unwrap(),
+            source.images[1]
+        );
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        assert_eq!(reopened.preview_source(&original).unwrap(), rendition);
+        assert_eq!(reopened.client_state().unwrap().previews, state.previews);
+        reopened.logout().unwrap();
+        reopened.create_identity().unwrap();
+        assert_eq!(reopened.preview_source(&original).unwrap(), original);
+        assert!(reopened
+            .edit_listing(source.clone())
+            .unwrap()
+            .previews
+            .is_empty());
+        reopened.activate(keys, false).unwrap();
+        let stale = reopened
+            .prepare_preview_request(vec![source.id.clone()])
+            .unwrap();
+        // Unsafe rendition replacements are refused rather than used as image proxies.
+        reopened
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source],
+                preview_sources: BTreeMap::from([(
+                    original.clone(),
+                    "https://127.0.0.1/unsafe.jpg".into(),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(reopened.preview_source(&original).unwrap(), original);
+        assert!(reopened
+            .finish_preview_request(stale)
+            .unwrap()
+            .previews
+            .is_empty());
+    }
+    #[test]
+    fn preview_failures_are_actionable_sanitized_retryable_and_clear_on_source_replacement() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("cover");
+        source.images = vec!["https://agency.be/cover.jpg".into()];
+        source.source_url = Some("https://agency.be/property".into());
+        h.store.edit_listing(source.clone()).unwrap();
+        for (error, expected) in [
+            (
+                "robots.txt nsec1SECRET https://user:password@agency.be/?token=PRIVATE",
+                "robots.txt",
+            ),
+            ("Image decode failed PRIVATE", "decoded"),
+            ("DNS failed PRIVATE", "downloaded safely"),
+        ] {
+            let state = h
+                .store
+                .load_previews_using(vec![source.id.clone()], |_| -> Result<ScanFetch> {
+                    Err(fail(error))
+                })
+                .unwrap();
+            assert!(state.previews.is_empty());
+            assert!(state.preview_errors[&source.id].contains(expected));
+            assert!(!serde_json::to_string(&state.preview_errors)
+                .unwrap()
+                .contains("PRIVATE"));
+            assert!(!serde_json::to_string(&state.preview_errors)
+                .unwrap()
+                .contains("nsec"));
+            assert_eq!(
+                h.store.client_state().unwrap().preview_errors,
+                state.preview_errors
+            );
+        }
+        source.source_url = Some("https://agency.be/replaced-property".into());
+        assert!(h
+            .store
+            .edit_listing(source.clone())
+            .unwrap()
+            .preview_errors
+            .is_empty());
+        h.store
+            .load_previews_using(vec![source.id.clone()], |_| -> Result<ScanFetch> {
+                Err(fail("robots.txt"))
+            })
+            .unwrap();
+        source.images[0] = "https://agency.be/replacement.jpg".into();
+        assert!(h
+            .store
+            .edit_listing(source.clone())
+            .unwrap()
+            .preview_errors
+            .is_empty());
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let request = h
+            .store
+            .prepare_preview_request(vec![source.id.clone()])
+            .unwrap()
+            .download(|_| {
+                Ok(ScanFetch(BTreeMap::from([(
+                    "/replacement.jpg",
+                    jpeg.get_ref().clone(),
+                )])))
+            });
+        // Force a local cache failure after a successful network/decode attempt.
+        std::fs::create_dir(h.dir.path().join("images").join(format!(
+            "thumb-{}.jpg",
+            crate::media::hash(source.images[0].as_bytes())
+        )))
+        .unwrap();
+        let state = h.store.finish_preview_request(request).unwrap();
+        assert!(state.preview_errors[&source.id].contains("cached"));
+        assert!(state.previews.is_empty());
+        assert!(h.store.logout().unwrap().preview_errors.is_empty());
+    }
+    #[test]
+    fn late_preview_results_cannot_restore_replaced_renditions_or_source_alias_errors() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("old-source");
+        source.images = vec!["https://agency.be/original.jpg".into()];
+        let original = source.images[0].clone();
+        let small = "https://cdn.agency.be/small.jpg";
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                preview_sources: BTreeMap::from([(original.clone(), small.into())]),
+                ..Default::default()
+            })
+            .unwrap();
+        let late_failure = h
+            .store
+            .prepare_preview_request(vec![source.id.clone()])
+            .unwrap()
+            .download(|_| -> Result<ScanFetch> { Err(fail("robots.txt")) });
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(2, 3)
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let late_success = h
+            .store
+            .prepare_preview_request(vec![source.id.clone()])
+            .unwrap()
+            .download(|_| {
+                Ok(ScanFetch(BTreeMap::from([(
+                    "/small.jpg",
+                    jpeg.get_ref().clone(),
+                )])))
+            });
+        let edited = h.store.client_state().unwrap().changes[0].draft.clone();
+        h.store.edit_listing(edited).unwrap();
+        let old_id = source.id.clone();
+        source.id = "new-source-reference".into();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                source_aliases: BTreeMap::from([(source.id.clone(), vec![old_id.clone()])]),
+                listings: vec![source],
+                preview_sources: BTreeMap::from([(
+                    original.clone(),
+                    "https://cdn.agency.be/new-small.jpg".into(),
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(h
+            .store
+            .finish_preview_request(late_failure)
+            .unwrap()
+            .preview_errors
+            .is_empty());
+        assert!(h
+            .store
+            .finish_preview_request(late_success)
+            .unwrap()
+            .previews
+            .is_empty());
+        assert!(h.store.cache.cached_preview(&original).is_none());
+        let failed = h
+            .store
+            .load_previews_using(vec![old_id.clone()], |_| -> Result<ScanFetch> {
+                Err(fail("robots.txt"))
+            })
+            .unwrap();
+        assert!(failed.preview_errors.contains_key(&old_id));
+        let recovered = h
+            .store
+            .load_previews_using(vec![old_id.clone()], |url| {
+                assert_eq!(url.path(), "/new-small.jpg");
+                Ok(ScanFetch(BTreeMap::from([(
+                    "/new-small.jpg",
+                    jpeg.get_ref().clone(),
+                )])))
+            })
+            .unwrap();
+        assert!(recovered.previews.contains_key(&old_id));
+        assert!(recovered.preview_errors.is_empty());
+    }
+    #[test]
+    fn shared_scan_extracts_and_assists_before_ingestion_with_all_callbacks_unlocked() {
+        let mut h = Harness::new();
+        h.ready();
+        let store = Mutex::new(h.store);
+        let mut phases = Vec::new();
+        let state = Store::scan_website_shared_using(
+            &store,
+            "https://agency.be/",
+            &mut |progress| {
+                assert!(
+                    store.try_lock().is_ok(),
+                    "Progress callbacks must never hold Store"
+                );
+                phases.push(progress.phase);
+            },
+            |scan, progress, callback| {
+                assert!(store
+                    .try_lock()
+                    .unwrap()
+                    .client_state()
+                    .unwrap()
+                    .scan
+                    .is_none());
+                assert!(!scan.listings.is_empty());
+                scan.listings[0].summary = Some("Locally interpreted before ingestion".into());
+                progress.interpretation_total = 1;
+                progress.interpreted = 1;
+                progress.emit(
+                    ScanPhase::Interpreting,
+                    None,
+                    "Reviewing extracted source evidence",
+                    callback,
+                );
+                Ok(())
+            },
+            |_| {
+                assert!(store.try_lock().is_ok(), "Extraction must not hold Store");
+                Ok(progress_fetch())
+            },
+            |_| -> Result<ScanFetch> {
+                assert!(
+                    store.try_lock().is_ok(),
+                    "Thumbnail work must not hold Store"
+                );
+                let db = Connection::open(h.dir.path().join("client.sqlite3")).unwrap();
+                db.execute(
+                    "INSERT OR REPLACE INTO config VALUES('transaction-probe','ok')",
+                    [],
+                )
+                .unwrap();
+                Err(fail("robots.txt private network failure"))
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            state.changes[0].draft.summary.as_deref(),
+            Some("Locally interpreted before ingestion")
+        );
+        assert!(state
+            .preview_errors
+            .values()
+            .all(|error| error.contains("robots.txt")));
+        assert!(!state.preview_errors.is_empty());
+        assert!(
+            phases
+                .iter()
+                .position(|phase| *phase == ScanPhase::Interpreting)
+                .unwrap()
+                < phases
+                    .iter()
+                    .position(|phase| *phase == ScanPhase::Matching)
+                    .unwrap()
+        );
+        assert_eq!(phases.last(), Some(&ScanPhase::Complete));
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn shared_scan_refuses_obsolete_identity_settings_drafts_sources_and_newer_sessions() {
+        for mutation in 0..6 {
+            let mut h = Harness::new();
+            h.ready();
+            h.store.edit_listing(listing("existing-draft")).unwrap();
+            let store = Mutex::new(h.store);
+            let mut phases = Vec::new();
+            let result = Store::scan_website_shared_using(
+                &store,
+                "https://agency.be/",
+                &mut |progress| phases.push(progress.phase),
+                |_, _, _| {
+                    let mut foreground = store.try_lock().unwrap();
+                    match mutation {
+                        0 => {
+                            foreground.logout()?;
+                            foreground.create_identity()?;
+                        }
+                        1 => {
+                            let mut settings = foreground.settings.clone();
+                            settings.language = "fr".into();
+                            foreground.save_settings(settings)?;
+                        }
+                        2 => {
+                            let mut draft =
+                                foreground.draft("existing-draft")?.unwrap().change.draft;
+                            draft.title = "Foreground manual edit".into();
+                            foreground.edit_listing(draft)?;
+                        }
+                        3 => {
+                            let mut draft = foreground.draft("existing-draft")?.unwrap();
+                            draft.source = Some(listing("changed-source-id"));
+                            foreground.save_draft(&draft)?;
+                        }
+                        4 => {
+                            foreground.begin_scan()?;
+                        }
+                        _ => {
+                            foreground.discard_changes(vec!["existing-draft".into()])?;
+                        }
+                    }
+                    Ok(())
+                },
+                |_| Ok(progress_fetch()),
+                |_| -> Result<ScanFetch> { panic!("Stale scans must not download thumbnails") },
+            );
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("changed while scanning"));
+            assert!(store.lock().unwrap().client_state().unwrap().scan.is_none());
+            assert_eq!(phases.last(), Some(&ScanPhase::Failed));
+            assert!(h
+                .data
+                .lock()
+                .unwrap()
+                .queries
+                .iter()
+                .all(|filter| filter["kinds"] != json!([30402])));
+            assert!(h.data.lock().unwrap().sent.is_empty());
+        }
+    }
+    #[test]
+    fn shared_scan_assist_failure_is_a_sanitized_hold_not_a_public_write() {
+        let mut h = Harness::new();
+        h.ready();
+        cached_progress_cover(&h);
+        let store = Mutex::new(h.store);
+        let state = Store::scan_website_shared_using(
+            &store,
+            "https://agency.be/",
+            &mut |_| {},
+            |_, _, _| Err(fail("nsec1SECRET /private/local/model/path")),
+            |_| Ok(progress_fetch()),
+            |_| -> Result<ScanFetch> { panic!("Cached cover must not download") },
+        )
+        .unwrap();
+        assert!(state.changes.iter().all(|change| !change.can_publish));
+        assert!(state.changes[0]
+            .issues
+            .iter()
+            .any(|issue| issue.contains("local interpretation")));
+        assert!(!serde_json::to_string(&state.scan)
+            .unwrap()
+            .contains("nsec1SECRET"));
+        assert!(h.data.lock().unwrap().sent.is_empty());
     }
     #[test]
     fn preview_requests_are_bounded_identity_scoped_and_only_fetch_current_covers() {
@@ -3576,7 +5491,7 @@ mod tests {
             .push("Conflicting scalar fact category; raw declarations retained".into());
         let previous = live.clone();
         let source = Listing::default();
-        let merged = merge_source(live, &previous, &source);
+        let merged = merge_source(live, &previous, &source, false);
         assert!(nostr::fields(Some(&previous), &merged).is_empty());
         assert_eq!(merged.warnings, previous.warnings);
     }
@@ -4411,6 +6326,23 @@ mod tests {
         assert_eq!(h.data.lock().unwrap().trace.len(), 2);
     }
     #[test]
+    fn new_profile_requires_a_website_before_accepting_terms_or_publishing() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        h.store.export_to(&h.dir.path().join("key.txt")).unwrap();
+        let mut missing = profile();
+        missing.website = "  ".into();
+        assert!(h
+            .store
+            .save_profile(missing, true)
+            .unwrap_err()
+            .to_string()
+            .contains("website is required"));
+        assert!(h.store.account().unwrap().terms.is_none());
+        assert!(h.data.lock().unwrap().sent.is_empty());
+        assert!(h.store.save_profile(profile(), true).unwrap().onboarded);
+    }
+    #[test]
     fn export_terms_and_profile_gates_fail_closed() {
         let mut h = Harness::new();
         assert!(h.store.save_profile(profile(), true).is_err());
@@ -4563,6 +6495,470 @@ mod tests {
             .unwrap()
             .contains("restricted"));
         assert!(h.store.baseline("one").unwrap().is_none());
+    }
+    #[test]
+    fn publish_progress_tracks_real_work_and_returns_the_terminal_snapshot() {
+        let mut h = Harness::new();
+        h.ready();
+        for id in ["one", "two"] {
+            let mut item = listing(id);
+            item.title = id.into();
+            h.store.edit_listing(item).unwrap();
+        }
+        let approvals = h
+            .store
+            .client_state()
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| Approval {
+                id: c.id,
+                revision: c.revision,
+            })
+            .collect();
+        let data = h.data.clone();
+        let db = Connection::open(h.dir.path().join("client.sqlite3")).unwrap();
+        let mut updates = Vec::new();
+        let response = h.store.publish_changes_with_progress(approvals, |p| {
+            assert_eq!(p.total, 2);
+            assert!(p.batch_id.is_empty());
+            assert_eq!(
+                p.accepted + p.pending_images + p.failed + p.rejected + p.held + p.not_attempted,
+                2
+            );
+            assert_eq!(data.lock().unwrap().sent.len(), p.processed);
+            if p.phase == PublishPhase::Preparing {
+                assert_eq!(p.processed, 0);
+                assert!(p.outcomes.iter().all(|o| o.event_id.is_none()));
+            } else {
+                let queued: usize = db
+                    .query_row(
+                        "SELECT count(*) FROM outbox WHERE listing_id != '@profile'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    queued, 2,
+                    "the whole selection is queued before the first send"
+                );
+                assert!(p
+                    .outcomes
+                    .iter()
+                    .all(|o| o.event_id.as_ref() == Some(&o.id)));
+            }
+            updates.push(p);
+        });
+        assert_eq!(updates.last(), Some(&response.summary));
+        assert_eq!(response.summary.phase, PublishPhase::Complete);
+        assert_eq!(response.summary.accepted, 2);
+        assert_eq!(response.summary.processed, 2);
+        assert!(response.state.unwrap().changes.is_empty());
+        assert!(updates
+            .iter()
+            .any(|p| p.phase == PublishPhase::Publishing && p.processed == 0));
+        assert!(updates
+            .iter()
+            .any(|p| p.phase == PublishPhase::Publishing && p.processed == 1));
+    }
+    #[test]
+    fn publish_summary_keeps_mixed_outcomes_and_exposes_pending_delivery_blockers() {
+        let mut h = Harness::new();
+        h.ready();
+        let image = h.store.cache.test_image(vec![1, 2, 3]);
+        std::fs::copy(
+            h.dir.path().join("images/source-test.json"),
+            h.dir.path().join(format!(
+                "images/source-{}.json",
+                crate::media::hash(image.url.as_bytes())
+            )),
+        )
+        .unwrap();
+        for id in ["accepted", "failed", "rejected", "pending-images"] {
+            let mut item = listing(id);
+            item.title = id.into();
+            if id == "pending-images" {
+                item.images.push(image.url.clone());
+            }
+            h.store.edit_listing(item).unwrap();
+        }
+        let approvals = h
+            .store
+            .client_state()
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| Approval {
+                id: c.id,
+                revision: c.revision,
+            })
+            .collect();
+        let data = h.data.clone();
+        let response = h.store.publish_changes_with_progress(approvals, |p| {
+            if p.phase == PublishPhase::Publishing && p.message == "Publishing listing and images" {
+                let mut data = data.lock().unwrap();
+                data.uncertain = p.current_title.as_deref() == Some("failed");
+                data.rejected = p.current_title.as_deref() == Some("rejected");
+                data.image_failure = p.current_title.as_deref() == Some("pending-images");
+            }
+        });
+        let summary = response.summary;
+        assert_eq!(summary.phase, PublishPhase::Failed);
+        assert_eq!(
+            (
+                summary.total,
+                summary.processed,
+                summary.accepted,
+                summary.failed,
+                summary.rejected,
+                summary.pending_images,
+                summary.held,
+                summary.not_attempted
+            ),
+            (4, 4, 1, 1, 1, 1, 0, 0)
+        );
+        assert_eq!(
+            summary
+                .outcomes
+                .iter()
+                .map(|o| o.status)
+                .collect::<Vec<_>>(),
+            vec![
+                PublishStatus::Accepted,
+                PublishStatus::Failed,
+                PublishStatus::Rejected,
+                PublishStatus::PendingImages
+            ]
+        );
+        assert!(summary
+            .outcomes
+            .iter()
+            .all(|o| o.event_id.as_ref() == Some(&o.id)));
+        assert!(summary.outcomes[1..].iter().all(|o| o.error.is_some()));
+        let state = response.state.unwrap();
+        let failed = state.changes.iter().find(|c| c.id == "failed").unwrap();
+        assert!(failed.can_publish);
+        assert_eq!(
+            failed.publication_blocker.as_deref(),
+            Some("pending-delivery")
+        );
+        let rejected = state.changes.iter().find(|c| c.id == "rejected").unwrap();
+        assert_eq!(rejected.publication_blocker, None);
+
+        let mut item = nostr::parse(&h.store.baseline("pending-images").unwrap().unwrap()).unwrap();
+        item.title = "An edit while images are pending".into();
+        let state = h.store.edit_listing(item).unwrap();
+        let change = state
+            .changes
+            .iter()
+            .find(|c| c.id == "pending-images")
+            .unwrap();
+        assert!(change.can_publish);
+        assert_eq!(
+            change.publication_blocker.as_deref(),
+            Some("pending-delivery")
+        );
+        assert!(h
+            .store
+            .publish_changes(vec![Approval {
+                id: change.id.clone(),
+                revision: change.revision.clone(),
+            }])
+            .is_err());
+        let sent = h.data.lock().unwrap().sent.len();
+        let state = h
+            .store
+            .retry_deliveries(vec![summary.outcomes[3].id.clone()])
+            .unwrap();
+        assert_eq!(
+            h.data.lock().unwrap().sent.len(),
+            sent,
+            "image retry must not resend"
+        );
+        assert_eq!(
+            state
+                .changes
+                .iter()
+                .find(|c| c.id == "pending-images")
+                .unwrap()
+                .publication_blocker,
+            None
+        );
+    }
+    #[test]
+    fn publish_summary_reports_approval_holds_without_sending_any_selection() {
+        for invalid in ["stale", "duplicate", "missing", "issues"] {
+            let mut h = Harness::new();
+            h.ready();
+            for id in ["one", "two"] {
+                h.store.edit_listing(listing(id)).unwrap();
+            }
+            let mut approvals: Vec<_> = h
+                .store
+                .client_state()
+                .unwrap()
+                .changes
+                .into_iter()
+                .map(|c| Approval {
+                    id: c.id,
+                    revision: c.revision,
+                })
+                .collect();
+            match invalid {
+                "stale" => approvals[1].revision = "obsolete".into(),
+                "duplicate" => approvals[1] = approvals[0].clone(),
+                "missing" => approvals[1].id = "missing".into(),
+                "issues" => {
+                    let mut draft = h.store.draft("two").unwrap().unwrap();
+                    draft.change.can_publish = false;
+                    h.store.save_draft(&draft).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let legacy_approvals = approvals.clone();
+            let response = h.store.publish_changes_with_progress(approvals, |_| {});
+            assert_eq!(response.summary.phase, PublishPhase::Failed);
+            assert_eq!(
+                (
+                    response.summary.processed,
+                    response.summary.accepted,
+                    response.summary.held,
+                    response.summary.not_attempted
+                ),
+                (0, 0, 1, 1)
+            );
+            assert!(response.summary.outcomes[1].error.is_some());
+            assert!(response
+                .summary
+                .outcomes
+                .iter()
+                .all(|o| o.event_id.is_none()));
+            assert!(response.state.is_some());
+            assert!(h.store.publish_changes(legacy_approvals).is_err());
+            assert!(h.data.lock().unwrap().sent.is_empty());
+        }
+    }
+    #[test]
+    fn publish_summary_reports_remote_and_preparation_holds_as_unsent() {
+        for preparation in [false, true] {
+            let mut h = Harness::new();
+            h.ready();
+            h.store.edit_listing(listing("one")).unwrap();
+            h.store.edit_listing(listing("two")).unwrap();
+            if preparation {
+                // Exercise a saved approval whose source image cannot be prepared,
+                // without relying on DNS or a live image host.
+                let mut draft = h.store.draft("two").unwrap().unwrap();
+                draft.change.draft.images.push("not-an-image-url".into());
+                h.store.save_draft(&draft).unwrap();
+            } else {
+                let event =
+                    nostr::sign(&listing("two"), None, h.store.unlocked().unwrap()).unwrap();
+                h.data.lock().unwrap().events.push(event);
+            }
+            let approvals = h
+                .store
+                .client_state()
+                .unwrap()
+                .changes
+                .into_iter()
+                .map(|c| Approval {
+                    id: c.id,
+                    revision: c.revision,
+                })
+                .collect();
+            let response = h.store.publish_changes_with_progress(approvals, |_| {});
+            assert_eq!(response.summary.phase, PublishPhase::Failed);
+            assert_eq!(
+                (
+                    response.summary.processed,
+                    response.summary.accepted,
+                    response.summary.held,
+                    response.summary.not_attempted
+                ),
+                (0, 0, 1, 1)
+            );
+            assert_eq!(response.summary.outcomes[1].id, "two");
+            assert!(response.summary.outcomes[1].error.is_some());
+            assert!(response
+                .summary
+                .outcomes
+                .iter()
+                .all(|o| o.event_id.is_none()));
+            assert!(
+                !response
+                    .state
+                    .unwrap()
+                    .changes
+                    .iter()
+                    .find(|c| c.id == "two")
+                    .unwrap()
+                    .can_publish
+            );
+            assert!(h.data.lock().unwrap().sent.is_empty());
+            assert_eq!(
+                h.store.rows::<Pending>("outbox").unwrap().len(),
+                1,
+                "only the unrelated profile exists"
+            );
+        }
+    }
+    #[test]
+    fn publish_summary_preserves_partial_work_and_queued_unattempted_retry_ids() {
+        let mut h = Harness::new();
+        h.ready();
+        for id in ["one", "two", "three"] {
+            h.store.edit_listing(listing(id)).unwrap();
+        }
+        let approvals = h
+            .store
+            .client_state()
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| Approval {
+                id: c.id,
+                revision: c.revision,
+            })
+            .collect();
+        let db = Connection::open(h.dir.path().join("client.sqlite3")).unwrap();
+        let mut injected = false;
+        let response = h.store.publish_changes_with_progress(approvals, |p| {
+            if !injected && p.processed == 1 {
+                db.execute_batch("CREATE TRIGGER fail_second BEFORE UPDATE ON outbox
+                    WHEN NEW.listing_id='two' BEGIN SELECT RAISE(ABORT,'storage unavailable'); END;").unwrap();
+                injected = true;
+            }
+        });
+        assert!(injected);
+        assert_eq!(response.summary.phase, PublishPhase::Failed);
+        assert_eq!(
+            (
+                response.summary.processed,
+                response.summary.accepted,
+                response.summary.failed,
+                response.summary.not_attempted
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(
+            response.summary.outcomes[2].status,
+            PublishStatus::NotAttempted
+        );
+        assert!(response
+            .summary
+            .outcomes
+            .iter()
+            .all(|o| o.event_id.as_ref() == Some(&o.id)));
+        assert_eq!(h.data.lock().unwrap().sent.len(), 1);
+        db.execute_batch("DROP TRIGGER fail_second").unwrap();
+        let retry_ids: Vec<_> = response.summary.outcomes[1..]
+            .iter()
+            .map(|o| o.id.clone())
+            .collect();
+        let state = h.store.retry_deliveries(retry_ids.clone()).unwrap();
+        assert!(retry_ids.iter().all(|id| state
+            .deliveries
+            .iter()
+            .any(|d| d.id == *id && d.status == "accepted")));
+    }
+    #[test]
+    fn publish_summary_is_authoritative_beyond_the_delivery_history_cap_without_a_listener() {
+        let mut h = Harness::new();
+        h.ready();
+        for index in 0..205 {
+            h.store
+                .edit_listing(listing(&format!("batch-{index}")))
+                .unwrap();
+        }
+        let approvals = h
+            .store
+            .client_state()
+            .unwrap()
+            .changes
+            .into_iter()
+            .map(|c| Approval {
+                id: c.id,
+                revision: c.revision,
+            })
+            .collect();
+        let response = h.store.publish_changes_with_progress(approvals, |_| {});
+        assert_eq!(response.summary.phase, PublishPhase::Complete);
+        assert_eq!(
+            (
+                response.summary.total,
+                response.summary.processed,
+                response.summary.accepted
+            ),
+            (205, 205, 205)
+        );
+        assert_eq!(response.summary.outcomes.len(), 205);
+        let state = response.state.unwrap();
+        assert_eq!(state.deliveries.len(), 200);
+        assert!(state.changes.is_empty());
+        assert!(response
+            .summary
+            .outcomes
+            .iter()
+            .all(|o| o.status == PublishStatus::Accepted && o.error.is_none()));
+        assert!(!state
+            .deliveries
+            .iter()
+            .any(|d| d.id == response.summary.outcomes[0].id));
+        assert_eq!(h.data.lock().unwrap().sent.len(), 205);
+    }
+    #[test]
+    fn publish_summary_survives_terms_and_final_state_read_failures() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        h.store.edit_listing(listing("one")).unwrap();
+        let change = h.store.client_state().unwrap().changes.remove(0);
+        let response = h.store.publish_changes_with_progress(
+            vec![Approval {
+                id: change.id,
+                revision: change.revision,
+            }],
+            |_| {},
+        );
+        assert_eq!(response.summary.phase, PublishPhase::Failed);
+        assert_eq!(response.summary.not_attempted, 1);
+        assert!(response.summary.message.contains("acceptance"));
+        assert!(response.state.is_some());
+
+        let mut h = Harness::new();
+        h.ready();
+        h.store.edit_listing(listing("one")).unwrap();
+        let change = h.store.client_state().unwrap().changes.remove(0);
+        let public = h.store.public().unwrap();
+        let mut terminal = None;
+        let db = Connection::open(h.dir.path().join("client.sqlite3")).unwrap();
+        let response = h.store.publish_changes_with_progress(
+            vec![Approval {
+                id: change.id,
+                revision: change.revision,
+            }],
+            |p| {
+                if p.phase == PublishPhase::Publishing && p.processed == 1 {
+                    db.execute(
+                        "INSERT OR REPLACE INTO scans VALUES(?1,'invalid','[]',NULL)",
+                        [&public],
+                    )
+                    .unwrap();
+                }
+                terminal = Some(p);
+            },
+        );
+        assert_eq!(terminal.as_ref(), Some(&response.summary));
+        assert_eq!(response.summary.phase, PublishPhase::Failed);
+        assert_eq!(
+            (
+                response.summary.total,
+                response.summary.processed,
+                response.summary.accepted
+            ),
+            (1, 1, 1)
+        );
+        assert!(response.state.is_none());
     }
     #[test]
     fn remote_conflict_holds_all_selected_events_before_any_send() {

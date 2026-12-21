@@ -17,7 +17,7 @@ const j = (key: JourneyKey) => journeyText(key, props.language);
 const steps = computed(() =>
   props.setup
     ? [t("identity"), t("brokerage"), t("finish")]
-    : [t("connect"), j("domainIdentity"), t("review"), t("publish")],
+    : [t("connect"), t("review"), t("publish"), j("domainIdentity")],
 );
 const help = computed(() => {
   const keys: JourneyKey[] = props.setup
@@ -26,7 +26,7 @@ const help = computed(() => {
   return j(keys[props.current - 1] ?? keys[0]);
 });
 const domainSkipped = computed(
-  () => !props.setup && props.verificationSkipped && props.current > 2,
+  () => !props.setup && props.verificationSkipped && props.current < 4,
 );
 </script>
 
@@ -44,15 +44,15 @@ const domainSkipped = computed(
         v-for="(label, index) in steps"
         :key="index"
         :class="{
-          done: current > index + 1 && !(index === 1 && domainSkipped),
-          skipped: index === 1 && domainSkipped,
+          done: current > index + 1,
+          skipped: index === 3 && domainSkipped,
         }"
         :aria-current="current === index + 1 ? 'step' : undefined"
       >
         <span class="workflow-number" aria-hidden="true">{{ index + 1 }}</span>
         <span class="workflow-label">
           <span class="workflow-name">{{ label }}</span>
-          <span v-if="!setup && index === 1" class="workflow-status">
+          <span v-if="!setup && index === 3" class="workflow-status">
             {{ j("optional") }}<template v-if="domainSkipped"> / {{ j("skipped") }}</template>
           </span>
         </span>

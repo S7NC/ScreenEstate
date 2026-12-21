@@ -47,6 +47,9 @@ tokio = { version = "1", features = ["rt", "time", "net"] }
 robotstxt = "=0.3.0"
 tempfile = "=3.16.0"
 
+[profile.dev.package.sha2]
+opt-level = 3
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_SystemServices", "Win32_System_Threading"] }
 

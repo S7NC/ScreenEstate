@@ -14,9 +14,9 @@ const en = {
   setupHelp3: "Save your key, review the terms, then approve your public profile.",
   workflowHelp1: "Load listings from your website or Nostr to get started.",
   workflowHelp2:
-    "Optionally link your Nostr identity to your domain. You can skip this and continue.",
-  workflowHelp3: "Select listings and review their details before publishing.",
-  workflowHelp4: "Check the selected changes, then approve and publish.",
+    "Review the imported listings, then publish all ready changes or choose individual listings.",
+  workflowHelp3: "Approve the exact changes and follow their publication progress.",
+  workflowHelp4: "Optionally link your identity to your domain after publishing. You can do this later.",
 };
 
 export type JourneyKey = keyof typeof en;
@@ -37,9 +37,9 @@ const messages: Record<Language, Record<JourneyKey, string>> = {
     setupHelp3: "Bewaar je sleutel, lees de voorwaarden en keur je openbare profiel goed.",
     workflowHelp1: "Laad aanbod van je website of Nostr om te beginnen.",
     workflowHelp2:
-      "Koppel desgewenst je Nostr-identiteit aan je domein. Je kunt dit overslaan en doorgaan.",
-    workflowHelp3: "Selecteer aanbod en controleer de gegevens voordat je publiceert.",
-    workflowHelp4: "Controleer de geselecteerde wijzigingen, keur ze goed en publiceer.",
+      "Controleer het aanbod en publiceer alle publiceerklare wijzigingen of kies afzonderlijke zoekertjes.",
+    workflowHelp3: "Keur de exacte wijzigingen goed en volg de publicatie.",
+    workflowHelp4: "Koppel na publicatie desgewenst je identiteit aan je domein. Dit kan ook later.",
   },
   fr: {
     welcomeTitle: "Bienvenue !",
@@ -55,9 +55,9 @@ const messages: Record<Language, Record<JourneyKey, string>> = {
     setupHelp3: "Sauvegardez votre clé, lisez les conditions et approuvez votre profil public.",
     workflowHelp1: "Chargez les annonces de votre site ou de Nostr pour commencer.",
     workflowHelp2:
-      "Associez votre identité Nostr à votre domaine si vous le souhaitez. Vous pouvez ignorer cette étape et continuer.",
-    workflowHelp3: "Sélectionnez les annonces et vérifiez leurs détails avant de publier.",
-    workflowHelp4: "Vérifiez les changements sélectionnés, puis approuvez et publiez.",
+      "Vérifiez les annonces, puis publiez toutes les modifications prêtes ou choisissez des annonces individuelles.",
+    workflowHelp3: "Approuvez les modifications exactes et suivez leur publication.",
+    workflowHelp4: "Associez votre identité à votre domaine après publication si vous le souhaitez. Vous pouvez le faire plus tard.",
   },
   de: {
     welcomeTitle: "Willkommen!",
@@ -73,9 +73,9 @@ const messages: Record<Language, Record<JourneyKey, string>> = {
     setupHelp3: "Sichere deinen Schlüssel, lies die Bedingungen und genehmige dein öffentliches Profil.",
     workflowHelp1: "Lade Angebote von deiner Website oder Nostr, um zu beginnen.",
     workflowHelp2:
-      "Verknüpfe deine Nostr-Identität auf Wunsch mit deiner Domain. Du kannst diesen Schritt überspringen und fortfahren.",
-    workflowHelp3: "Wähle Angebote aus und prüfe ihre Angaben vor der Veröffentlichung.",
-    workflowHelp4: "Prüfe die ausgewählten Änderungen, genehmige sie und veröffentliche.",
+      "Prüfe die Angebote und veröffentliche alle bereiten Änderungen oder wähle einzelne Angebote aus.",
+    workflowHelp3: "Genehmige die genauen Änderungen und verfolge ihre Veröffentlichung.",
+    workflowHelp4: "Verknüpfe deine Identität nach der Veröffentlichung optional mit deiner Domain. Das geht auch später.",
   },
 };
 

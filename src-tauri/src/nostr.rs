@@ -371,10 +371,13 @@ pub(crate) fn issues(listing: &Listing, before: Option<&Listing>, profile: bool)
     }
     if (before.is_none() || fact_changed("country") || fact_changed("jurisdiction"))
         && profile
-        && !matches!(
-            (fact("country"), fact("jurisdiction")),
-            (Some("BE"), Some("BE-VLG" | "BE-BRU" | "BE-WAL")) | (Some("NL"), Some("NL"))
-        )
+        && fact("country")
+            .zip(fact("jurisdiction"))
+            .is_some_and(|(country, jurisdiction)| {
+                !country.trim().is_empty()
+                    && !jurisdiction.trim().is_empty()
+                    && jurisdiction.split('-').next() != Some(country)
+            })
     {
         issues.push("Country and jurisdiction disagree".into());
     }
@@ -1338,6 +1341,43 @@ mod tests {
         assert!(!tags(&event)
             .iter()
             .any(|t| ["transaction", "living_area"].contains(&t[0].as_str())));
+    }
+    #[test]
+    fn country_jurisdiction_conflicts_require_both_values_and_keep_missing_requirements() {
+        for (country, jurisdiction, conflict) in [
+            (None, None, false),
+            (Some("BE"), None, false),
+            (None, Some("BE-VLG"), false),
+            (Some("BE"), Some("BE-VLG"), false),
+            (Some("NL"), Some("NL"), false),
+            (Some("BE"), Some("NL"), true),
+            (Some("NL"), Some("BE-BRU"), true),
+        ] {
+            let mut listing = Listing::default();
+            if let Some(country) = country {
+                listing
+                    .facts
+                    .insert("country".into(), Fact::One(country.into()));
+            }
+            if let Some(jurisdiction) = jurisdiction {
+                listing
+                    .facts
+                    .insert("jurisdiction".into(), Fact::One(jurisdiction.into()));
+            }
+            let issues = issues(&listing, None, true);
+            assert_eq!(
+                issues
+                    .iter()
+                    .any(|issue| issue == "Country and jurisdiction disagree"),
+                conflict
+            );
+            if country.is_none() {
+                assert!(issues.contains(&"Review required: country".into()));
+            }
+            if jurisdiction.is_none() {
+                assert!(issues.contains(&"Review required: jurisdiction".into()));
+            }
+        }
     }
     #[test]
     fn timestamp_collision_is_an_error_not_silent_truncation() {

@@ -21,3 +21,4 @@ screen-estate-key*.txt
 *.sqlite3-shm
 *.sqlite3-wal
 /client-images/
+/src-tauri/local-ai-runtime/

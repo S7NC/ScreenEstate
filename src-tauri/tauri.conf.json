@@ -37,7 +37,11 @@
     ],
     "shortDescription": "A minimal Nostr property client and website scraper",
     "category": "Productivity",
+    "resources": {
+      "local-ai-runtime/": "local-ai/"
+    },
     "macOS": {
+      "minimumSystemVersion": "11.0",
       "signingIdentity": "-"
     },
     "createUpdaterArtifacts": false

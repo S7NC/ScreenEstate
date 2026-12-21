@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import Icon from "./Icon.vue";
 import { translate, type Message } from "./i18n";
 import type { Language, ScanProgress } from "./types";
+import { cancelDownload } from "./local-ai-api";
 
 const props = defineProps<{
   progress: ScanProgress | null;
@@ -16,6 +17,7 @@ const labels: Record<ScanProgress["phase"], Message> = {
   robots: "scanRobots",
   sitemap: "scanSitemaps",
   page: "scanPages",
+  interpreting: "scanInterpreting",
   matching: "scanMatching",
   thumbnails: "scanThumbnails",
   complete: "scanFinished",
@@ -32,9 +34,10 @@ const stage = computed(() =>
         robots: 0,
         sitemap: 0,
         page: 1,
-        matching: 2,
-        thumbnails: 3,
-        complete: 4,
+        interpreting: 2,
+        matching: 3,
+        thumbnails: 4,
+        complete: 5,
         failed: -1,
       }[phase.value],
 );
@@ -60,6 +63,8 @@ const bar = computed(() => {
       value: props.progress.thumbnailsProcessed,
       max: props.progress.thumbnailsTotal,
     };
+  if (phase.value === "interpreting" && props.progress.interpretationTotal > 0)
+    return { value: props.progress.interpreted, max: props.progress.interpretationTotal };
   return null;
 });
 const startedAt = Date.now();
@@ -75,6 +80,14 @@ const time = computed(
   () =>
     `${Math.floor(elapsed.value / 60)}:${String(elapsed.value % 60).padStart(2, "0")}`,
 );
+const skippingAi = ref(false);
+const skipError = ref("");
+async function skipAi() {
+  if (skippingAi.value) return;
+  skippingAi.value = true;
+  skipError.value = "";
+  try { await cancelDownload(); } catch (reason) { skipError.value = String(reason); skippingAi.value = false; }
+}
 const count = (value: number | undefined) =>
   props.live ? String(value ?? 0) : "—";
 </script>
@@ -150,7 +163,8 @@ const count = (value: number | undefined) =>
       <li
         v-for="(key, index) in [
           'scanSitemaps',
-          'scanPages',
+           'scanPages',
+           'scanInterpreting',
           'scanMatching',
           'scanThumbnails',
         ] as const"
@@ -199,7 +213,10 @@ const count = (value: number | undefined) =>
           {{ progress.thumbnailsTotal }}</strong
         ></span
       >
+      <span v-if="progress?.interpretationTotal">{{ t('scanInterpretedCount') }}: <strong>{{ progress.interpreted }} / {{ progress.interpretationTotal }}</strong></span>
     </div>
+    <button v-if="phase === 'interpreting' && progress?.interpretationTotal" class="text-button" :disabled="skippingAi" @click="skipAi">{{ t(skippingAi ? 'scanSkippingAi' : 'scanSkipAi') }}</button>
+    <p v-if="skipError" class="inline-warning" role="alert">{{ skipError }}</p>
     <p class="form-help">{{ t("scanDiscoveryNote") }}</p>
     <div v-if="progress?.currentUrl" class="scan-current-page">
       <span>{{ t("scanCurrentPage") }}</span

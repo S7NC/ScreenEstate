@@ -9,6 +9,8 @@ import type {
   PictureAttachment,
   Nip05Document,
   UpdateCheck,
+  PublishProgress,
+  PublishResponse,
 } from "./types";
 
 export const available = () => isTauri();
@@ -47,8 +49,12 @@ export const edit = (listing: Listing) =>
   invoke<AppState>("edit_listing", { listing });
 export const discard = (changeIds: string[]) =>
   invoke<AppState>("discard_changes", { changeIds });
-export const publish = (approvals: { id: string; revision: string }[]) =>
-  invoke<AppState>("publish_changes", { approvals });
+export const publish = (approvals: { id: string; revision: string }[], batchId: string) =>
+  invoke<PublishResponse>("publish_changes", { approvals, batchId });
+export const onPublishProgress = (handler: (progress: PublishProgress) => void) =>
+  getCurrentWebviewWindow().listen<PublishProgress>("publish-progress", (event) =>
+    handler(event.payload),
+  );
 export const retry = (ids: string[]) =>
   invoke<AppState>("retry_deliveries", { ids });
 export const cancelProfileUpload = (id: string) =>

@@ -3,13 +3,19 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import * as api from "./api";
 import Icon from "./Icon.vue";
 import ProfileFields from "./ProfileFields.vue";
+import ProfileSetup from "./ProfileSetup.vue";
+import PublishActivity from "./PublishActivity.vue";
 import ListingEditor from "./ListingEditor.vue";
 import ScanActivity from "./ScanProgress.vue";
 import WorkflowSteps from "./WorkflowSteps.vue";
 import CoverPhoto from "./CoverPhoto.vue";
 import Nip05Setup from "./Nip05Setup.vue";
 import UpdateCheck from "./UpdateCheck.vue";
+import LocalAiSettings from "./LocalAiSettings.vue";
+import ImportContext from "./ImportContext.vue";
 import "./account-setup.css";
+import "./publication-overview.css";
+import { publishCopy, type PublishCopyKey } from "./publish-copy";
 import { journeyText, type JourneyKey } from "./journey-text";
 import { suggestLanguage } from "./language";
 import { verificationLabel, nip05Linked } from "./nip05-copy";
@@ -25,6 +31,8 @@ import {
   type ScanProgress,
   type Settings,
   type PictureAttachment,
+  type Change,
+  type PublishProgress,
 } from "./types";
 
 const desktop = api.available();
@@ -50,6 +58,9 @@ const sourceUrl = ref("");
 const sourceOwned = ref(false);
 const busy = ref("");
 const activeScanId = ref<string | null>(null);
+const publishProgress = ref<PublishProgress | null>(null);
+const publishing = ref(false);
+let stopPublishEvents: (() => void) | undefined;
 const scanProgress = ref<ScanProgress | null>(null);
 const scanHistory = ref<ScanProgress[]>([]);
 const liveScanUpdates = ref(true);
@@ -72,6 +83,13 @@ const approvals = ref<{ id: string; revision: string }[]>([]);
 const t = (key: Message, values: Record<string, string | number> = {}) =>
   translate(language.value, key, values);
 const j = (key: JourneyKey) => journeyText(key, language.value);
+const p = (key: PublishCopyKey, values?: Record<string, string | number>) =>
+  publishCopy(language.value, key, values);
+const publishable = (change: Change) => change.canPublish && change.fields.length > 0 && !change.publicationBlocker;
+const readyChanges = computed(() => state.value?.changes.filter(publishable) ?? []);
+const blockedChanges = computed(() => state.value?.changes.filter((change) => !publishable(change)) ?? []);
+const aiEvidence = (listing: Listing) => listing.warnings.filter((warning) => warning.startsWith("Local AI suggestion:"));
+const aiAssistedCount = computed(() => state.value?.changes.filter((change) => aiEvidence(change.draft).length).length ?? 0);
 const clock = ref(Date.now() / 1000);
 let clockTimer: ReturnType<typeof setInterval> | undefined;
 const verificationSkipped = computed(() => state.value?.nip05.setup === "skipped");
@@ -106,7 +124,7 @@ const hiddenSelected = computed(
     ).length,
 );
 const selectedReady = computed(
-  () => selectedChanges.value.filter((c) => c.canPublish).length,
+  () => selectedChanges.value.filter(publishable).length,
 );
 const batch = computed(() =>
   approvals.value
@@ -118,7 +136,7 @@ const batchReady = computed(
     approvals.value.length > 0 &&
     approvals.value.every((a) =>
       state.value?.changes.some(
-        (c) => c.id === a.id && c.revision === a.revision && c.canPublish,
+        (c) => c.id === a.id && c.revision === a.revision && publishable(c),
       ),
     ),
 );
@@ -148,7 +166,7 @@ const profileProblems = computed(() => {
     : [];
 });
 const modalOpen = computed(
-  () => !!modal.value || !!editing.value || scanRunning.value,
+   () => !!modal.value || !!editing.value || scanRunning.value || !!publishProgress.value,
 );
 function apply(next: AppState) {
   if (next.identity.publicKey !== state.value?.identity.publicKey) {
@@ -177,6 +195,13 @@ function retryCover(id: string) {
   attemptedCovers.delete(id);
   requestCover(id);
 }
+function failedCover(id: string) {
+  const source = state.value?.listings.find((listing) => listing.id === id)?.images[0];
+  if (!source || !state.value) return;
+  attemptedCovers.set(id, source);
+  delete state.value.previews[id];
+  state.value.previewErrors[id] = t("coverUnavailable");
+}
 async function loadCovers() {
   if (disposed || !desktop || busy.value || coversLoading.value.length) return;
   const requests = [...coverRequests.value]
@@ -200,14 +225,20 @@ async function loadCovers() {
       return;
     // A cover response must never replace newer drafts, selections or account state.
     for (const [id, source] of requests) {
-      if (
-        next.previews[id] && state.value.listings.some(
-          (l) => l.id === id && l.images[0] === source,
-        )
-      ) state.value.previews[id] = next.previews[id];
+      if (!state.value.listings.some((l) => l.id === id && l.images[0] === source)) continue;
+      if (next.previews[id]) {
+        state.value.previews[id] = next.previews[id];
+        delete state.value.previewErrors[id];
+      } else if (next.previewErrors[id]) state.value.previewErrors[id] = next.previewErrors[id];
     }
   } catch {
-    /* A missing cover is nonfatal; its source link stays available. */
+    if (state.value?.identity.publicKey === identity) {
+      for (const [id, source] of requests) {
+        if (state.value.listings.some((listing) => listing.id === id && listing.images[0] === source)) {
+          state.value.previewErrors[id] = t("coverUnavailable");
+        }
+      }
+    }
   } finally {
     coversLoading.value = [];
   }
@@ -369,7 +400,7 @@ async function scan() {
     if (disposed) return;
     modal.value = null;
     if (success) {
-      screen.value = state.value?.nip05.setup === "not-started" ? "verification" : "listings";
+      screen.value = "listings";
       filter.value = "review";
     }
   } finally {
@@ -393,10 +424,12 @@ function openScan() {
 }
 async function loadExisting() {
   if (await action(t("loading"), api.load))
-    screen.value = state.value?.nip05.setup === "not-started" ? "verification" : "listings";
+    screen.value = "listings";
 }
 function openVerification() {
   if (busy.value) return;
+  if (publishProgress.value?.phase === "complete") filter.value = "all";
+  publishProgress.value = null;
   modal.value = null;
   screen.value = "verification";
 }
@@ -451,26 +484,87 @@ function previewBatch() {
   modal.value = "batch";
 }
 async function publish() {
-  if (!batchReady.value) return;
+  if (!batchReady.value || busy.value || publishing.value || state.value?.identity.locked || !state.value?.termsAccepted) return;
   const approved = approvals.value.map((a) => ({ ...a }));
-  if (
-    await action(
-      t("signing"),
-      () => api.publish(approved),
-      t("publishedNotice"),
-    )
-  ) {
-    const remaining = selectedChanges.value.filter((c) =>
-      approved.some((a) => a.id === c.id),
-    );
-    if (remaining.length) {
-      notice.value = t("heldNotice");
-      approvals.value = remaining.map((c) => ({
-        id: c.id,
-        revision: c.revision,
-      }));
-    } else modal.value = null;
+  const batchId = crypto.randomUUID();
+  publishProgress.value = {
+    batchId, phase: "preparing", total: approved.length, processed: 0,
+    accepted: 0, pendingImages: 0, failed: 0, rejected: 0, held: 0,
+    notAttempted: approved.length, currentTitle: null, message: "",
+    outcomes: approved.map((approval) => ({
+      id: approval.id, title: state.value?.changes.find((c) => c.id === approval.id)?.title ?? "",
+      status: "not-attempted", eventId: null, error: null,
+    })),
+  };
+  publishing.value = true;
+  busy.value = t("signing");
+  error.value = "";
+  notice.value = "";
+  modal.value = null;
+  try {
+    try {
+      const stop = await api.onPublishProgress((progress) => {
+        if (!disposed && publishing.value && publishProgress.value?.batchId === batchId && progress.batchId === batchId) {
+          publishProgress.value = progress;
+        }
+      });
+      if (disposed) { stop(); return; }
+      stopPublishEvents = stop;
+    } catch { /* The command result remains authoritative if live events are unavailable. */ }
+    if (disposed) return;
+    const result = await api.publish(approved, batchId);
+    if (disposed) return;
+    if (result.state) apply(result.state);
+    publishProgress.value = result.summary;
+  } catch (cause) {
+    if (disposed) return;
+    publishProgress.value = { ...publishProgress.value!, phase: "failed", currentTitle: null, message: String(cause) };
+    try { apply(await api.state()); } catch { /* Keep the batch summary if recovery fails. */ }
+  } finally {
+    publishing.value = false;
+    busy.value = "";
+    await clearPublishEvents();
   }
+}
+function publishAll() {
+  if (busy.value || !readyChanges.value.length) return;
+  approvals.value = readyChanges.value.map((change) => ({ id: change.id, revision: change.revision }));
+  void publish();
+}
+async function clearPublishEvents() {
+  const stop = stopPublishEvents;
+  stopPublishEvents = undefined;
+  try { await stop?.(); } catch { /* A closed WebView must not hide a completed batch. */ }
+}
+async function retryBatch(ids: string[]) {
+  if (busy.value || !publishProgress.value || state.value?.identity.locked) return;
+  const summary = publishProgress.value;
+  const eligible = summary.outcomes.filter((outcome) => outcome.eventId !== null
+    && ["failed", "pending-images", "not-attempted"].includes(outcome.status) && ids.includes(outcome.id));
+  if (!eligible.length) return;
+  const succeeded = await action(t("working"), () => api.retry(eligible.map((outcome) => outcome.id)));
+  if (disposed) return;
+  const outcomes = summary.outcomes.map((outcome) => {
+    if (!eligible.some((item) => item.id === outcome.id)) return outcome;
+    const delivery = state.value?.deliveries.find((item) => item.id === outcome.id);
+    return delivery && ["accepted", "failed", "pending-images", "rejected"].includes(delivery.status)
+      ? { ...outcome, status: delivery.status as typeof outcome.status, error: delivery.error }
+      : outcome;
+  });
+  const count = (status: typeof outcomes[number]["status"]) => outcomes.filter((outcome) => outcome.status === status).length;
+  publishProgress.value = {
+    ...summary, outcomes, accepted: count("accepted"), pendingImages: count("pending-images"),
+    failed: count("failed"), rejected: count("rejected"), held: count("held"), notAttempted: count("not-attempted"),
+    processed: outcomes.filter((outcome) => !["held", "not-attempted"].includes(outcome.status)).length,
+    phase: succeeded && outcomes.every((outcome) => outcome.status === "accepted") ? "complete" : "failed",
+    message: succeeded ? "" : error.value,
+  };
+}
+function closePublication() {
+  if (busy.value || publishing.value) return;
+  const completed = publishProgress.value?.phase === "complete";
+  publishProgress.value = null;
+  if (completed) filter.value = "all";
 }
 function openEditor(listing: Listing) {
   reviewQueue.value = changeMap.value.has(listing.id)
@@ -493,6 +587,29 @@ async function saveDraft(listing: Listing) {
         revision: c.revision,
       }));
     editing.value = state.value?.listings.find((l) => l.id === nextId) ?? null;
+  }
+}
+async function applyImportContext(updates: { id: string; revision: string; listing: Listing }[]) {
+  if (busy.value || !updates.length || state.value?.identity.locked) return;
+  busy.value = t("completingImportContext");
+  error.value = "";
+  notice.value = "";
+  let saved = 0;
+  try {
+    for (const update of updates) {
+      if (!state.value?.changes.some((change) => change.id === update.id && change.revision === update.revision)) {
+        error.value = t("importContextChanged");
+        break;
+      }
+      apply(await api.edit(update.listing));
+      saved++;
+    }
+  } catch (reason) {
+    error.value = String(reason);
+    try { apply(await api.state()); } catch { /* Preserve completed private edits. */ }
+  } finally {
+    if (saved) notice.value = t("importContextSaved", { n: saved });
+    busy.value = "";
   }
 }
 async function discardDraft() {
@@ -564,7 +681,8 @@ async function logout() {
 }
 function closeModal() {
   if (!busy.value && !scanRunning.value) {
-    if (editing.value) editing.value = null;
+    if (publishProgress.value) closePublication();
+    else if (editing.value) editing.value = null;
     else modal.value = null;
   }
 }
@@ -643,6 +761,7 @@ watch(language, (value) => {
 watch([screen, step], async () => {
   await nextTick();
   if (modalOpen.value) return;
+  if (screen.value === "onboarding" && step.value === 2) return;
   const heading = document.querySelector<HTMLElement>("main h1, main h2");
   heading?.setAttribute("tabindex", "-1");
   heading?.focus({ preventScroll: true });
@@ -670,6 +789,7 @@ onUnmounted(() => {
   clearInterval(clockTimer);
   activeScanId.value = null;
   void clearScanEvents();
+  void clearPublishEvents();
   document.removeEventListener("keydown", keyboard);
   document.body.style.overflow = "";
 });
@@ -745,7 +865,7 @@ onUnmounted(() => {
         <WorkflowSteps
           :language="language"
           :setup="screen === 'onboarding'"
-          :current="screen === 'onboarding' ? step : screen === 'connect' ? 1 : screen === 'verification' ? 2 : 3"
+          :current="screen === 'onboarding' ? step : screen === 'connect' ? 1 : screen === 'verification' ? 4 : 2"
           :verification-skipped="verificationSkipped"
         />
       </div>
@@ -816,7 +936,7 @@ onUnmounted(() => {
             {{ t("settings") }}
           </button>
         </div>
-        <div class="wizard-card account-card">
+        <div class="wizard-card account-card" :class="{ 'guided-account-card': step === 2 }">
           <div
             v-if="state?.identity.locked && state.identity.publicKey"
             class="unlock-line"
@@ -894,29 +1014,10 @@ onUnmounted(() => {
             </div>
           </template>
           <template v-else-if="step === 2">
-            <header class="account-heading">
-              <span class="account-heading-icon"><Icon name="grid" :size="22" /></span>
-              <div><h2>{{ t("profileTitle") }}</h2><p>{{ t("profileBody") }}</p></div>
-              <span class="account-info-label">{{ t("publicInformation") }}</span>
-            </header>
-            <form class="account-body" @submit.prevent="step = 3">
-              <ProfileFields v-model="profile" v-model:attachment="pictureAttachment"
-                :language="language" :disabled="!!busy" :upload-destination="state?.settings.blossomUrl"
-                @selecting="selectingPicture" />
-              <div class="wizard-actions">
-                <button
-                  type="button"
-                  class="text-button"
-                  :disabled="!!busy"
-                  @click="step = 1"
-                >
-                  {{ t("back") }}</button
-                ><p class="account-action-help">{{ t("setupReviewNote") }}</p>
-                <button class="button primary" :disabled="!!busy">
-                  {{ t("continue") }}<Icon name="arrow" :size="16" />
-                </button>
-              </div></form
-          ></template>
+            <ProfileSetup v-model="profile" v-model:attachment="pictureAttachment"
+              :language="language" :disabled="!!busy" :upload-destination="state?.settings.blossomUrl"
+              @selecting="selectingPicture" @back="step = 1" @complete="step = 3" />
+          </template>
           <template v-else>
             <header class="account-heading">
               <span class="account-heading-icon"><Icon name="check" :size="22" /></span>
@@ -1055,7 +1156,7 @@ onUnmounted(() => {
       </section>
 
       <section v-else class="portfolio">
-        <button class="verification-badge" :disabled="!!busy" @click="openVerification">
+        <button v-if="state?.nip05.setup !== 'not-started'" class="verification-badge" :disabled="!!busy" @click="openVerification">
           <Icon name="link" :size="14" />NIP-05: {{ verificationStatus }}
         </button>
         <div class="portfolio-heading">
@@ -1089,6 +1190,33 @@ onUnmounted(() => {
             </button>
           </div>
         </div>
+        <section v-if="state?.changes.length" class="publication-overview" aria-labelledby="publication-ready-title">
+          <div class="publication-overview-copy">
+            <p class="eyebrow">{{ p('eyebrow') }}</p>
+            <h2 id="publication-ready-title">{{ p('readyTitle') }}</h2>
+            <p>{{ p('readyBody') }}</p>
+            <div class="publication-readiness" role="status">
+              <span><Icon name="check" :size="15" />{{ p('readyCount', { count: readyChanges.length }) }}</span>
+              <span v-if="blockedChanges.length" class="publication-attention">{{ p('attentionCount', { count: blockedChanges.length }) }}</span>
+            </div>
+            <p v-if="state.scan && !state.scan.complete" class="publication-scan-warning">{{ p('scanIncomplete') }}</p>
+            <p class="publication-scope">{{ p('scopeNote') }}</p>
+            <p v-if="aiAssistedCount" class="publication-scan-warning">{{ t('aiReviewNote', { n: aiAssistedCount }) }}</p>
+            <p class="publication-target">{{ t('listingRelay') }}: <code>{{ state.settings.relayUrl }}</code></p>
+            <ImportContext :language="language" :changes="state.changes" :busy="!!busy || state.identity.locked" @apply="applyImportContext" />
+            <details v-if="blockedChanges.length" class="publication-blockers">
+              <summary>{{ p('attentionCount', { count: blockedChanges.length }) }}</summary>
+              <p v-for="change in blockedChanges" :key="change.id"><strong>{{ change.title }}</strong><span>{{ change.publicationBlocker ? p('publicationBlocker') : change.issues.join(' · ') || t('needsDetails') }}</span></p>
+            </details>
+          </div>
+          <div class="publication-overview-actions">
+            <button v-if="state.identity.locked" class="button secondary" :disabled="!!busy" @click="action(t('working'), api.unlock)">{{ t('unlock') }}</button>
+            <button class="button" :class="selected.length ? 'secondary' : 'primary'"
+              :disabled="!readyChanges.length || !!busy || state.identity.locked || !state.termsAccepted" @click="publishAll">
+              {{ p(blockedChanges.length ? 'publishReady' : 'publishAll', { count: readyChanges.length }) }}<Icon name="arrow" :size="17" />
+            </button>
+          </div>
+        </section>
         <div class="inventory-toolbar">
           <div class="tabs">
             <button
@@ -1149,6 +1277,20 @@ onUnmounted(() => {
             </p>
           </details>
         </div>
+        <div v-if="state?.changes.length" class="approval-bar">
+          <div>
+            <strong class="selected-count">{{ t("selectionCount", { n: selected.length }) }}</strong>
+            <span class="selection-readiness">{{ t("readyCount", { n: selectedReady }) }} · {{ t("needsDetailsCount", { n: selected.length - selectedReady }) }}</span>
+            <button class="text-button" :disabled="!!busy || (!selected.length && !visibleChanges.length)" @click="selectAll">
+              {{ t(selected.length ? "clearSelection" : "selectAll") }}
+            </button>
+            <p v-if="hiddenSelected" class="hidden-selection">{{ t("selectedHidden", { n: hiddenSelected }) }}</p>
+            <p>{{ t("extraSafe") }}</p>
+          </div>
+          <button class="button primary" :disabled="!selectedChanges.length || !!busy" @click="previewBatch">
+            {{ t("reviewSelected", { n: selected.length }) }}<Icon name="arrow" :size="16" />
+          </button>
+        </div>
         <div v-if="!listings.length" class="empty-state">
           <Icon name="home" :size="38" />
           <h2>{{ t(state?.listings.length ? "noMatches" : "emptyTitle") }}</h2>
@@ -1182,7 +1324,8 @@ onUnmounted(() => {
                 :title="listing.title"
                 :language="language"
                 :loading="coversLoading.includes(listing.id) || coverRequests.has(listing.id)"
-                @request="requestCover(listing.id)"
+                 @request="requestCover(listing.id)"
+                 @failed="failedCover(listing.id)"
               /><span v-if="fact(listing, 'transaction')" class="transaction">{{
                 fact(listing, "transaction") === "sale"
                   ? t("sale")
@@ -1212,17 +1355,13 @@ onUnmounted(() => {
                 </button>
               </h3>
               <button
-                v-if="listing.images[0]"
-                class="cover-link"
-                @click="openExternal(listing.images[0])"
-              >{{ t("coverPhoto") }}: {{ listing.images[0] }}</button>
-              <button
                 v-if="listing.images[0] && !state?.previews[listing.id] && attemptedCovers.has(listing.id) && !coversLoading.includes(listing.id) && !coverRequests.has(listing.id)"
                 class="text-button"
                 :aria-label="`${t('retry')}: ${t('coverPhoto')}`"
                 :disabled="!!busy"
                 @click="retryCover(listing.id)"
               >{{ t("retry") }}</button>
+              <p v-if="state?.previewErrors[listing.id]" class="preview-failure" role="status">{{ state.previewErrors[listing.id] }}</p>
               <div class="listing-price">
                 {{ displayPrice(listing)
                 }}<small v-if="listing.price?.frequency">
@@ -1236,6 +1375,10 @@ onUnmounted(() => {
                   }}</small
                 >
               </div>
+              <details v-if="aiEvidence(listing).length" class="ai-evidence">
+                <summary>{{ t('aiEvidenceTitle') }}</summary>
+                <p v-for="(evidence, index) in aiEvidence(listing)" :key="index">{{ evidence }}</p>
+              </details>
               <div class="listing-bottom">
                 <label v-if="changeMap.get(listing.id)" class="selection"
                   ><input
@@ -1252,13 +1395,13 @@ onUnmounted(() => {
                   v-if="changeMap.get(listing.id)"
                   :class="[
                     'badge',
-                    !changeMap.get(listing.id)!.canPublish
+                    !publishable(changeMap.get(listing.id)!)
                       ? 'attention'
                       : changeMap.get(listing.id)!.kind,
                   ]"
                   >{{
                     t(
-                      !changeMap.get(listing.id)!.canPublish
+                      !publishable(changeMap.get(listing.id)!)
                         ? "needsDetails"
                         : changeMap.get(listing.id)!.kind === "new"
                           ? "new"
@@ -1285,38 +1428,6 @@ onUnmounted(() => {
               </ul>
             </div>
           </article>
-        </div>
-        <div v-if="state?.changes.length" class="approval-bar">
-          <div>
-            <strong class="selected-count">{{
-              t("selectionCount", { n: selected.length })
-            }}</strong>
-            <span class="selection-readiness"
-              >{{ t("readyCount", { n: selectedReady }) }} ·
-              {{
-                t("needsDetailsCount", { n: selected.length - selectedReady })
-              }}</span
-            >
-            <button
-              class="text-button"
-              :disabled="!!busy || (!selected.length && !visibleChanges.length)"
-              @click="selectAll"
-            >
-              {{ t(selected.length ? "clearSelection" : "selectAll") }}
-            </button>
-            <p v-if="hiddenSelected" class="hidden-selection">
-              {{ t("selectedHidden", { n: hiddenSelected }) }}
-            </p>
-            <p>{{ t("extraSafe") }}</p>
-          </div>
-          <button
-            class="button primary"
-            :disabled="!selectedChanges.length || !!busy"
-            @click="previewBatch"
-          >
-            {{ t("reviewSelected", { n: selected.length })
-            }}<Icon name="arrow" :size="16" />
-          </button>
         </div>
         <section v-if="state?.deliveries.length" class="delivery-results">
           <div class="delivery-heading">
@@ -1381,6 +1492,7 @@ onUnmounted(() => {
           'scan-modal': scanRunning,
           'profile-modal': modal === 'profile',
           'import-modal': modal === 'scan' || scanRunning,
+          'publish-modal': !!publishProgress,
         }"
         role="dialog"
         aria-modal="true"
@@ -1388,13 +1500,17 @@ onUnmounted(() => {
         tabindex="-1"
       >
         <WorkflowSteps
-          v-if="editing || modal === 'batch' || modal === 'scan' || scanRunning"
+          v-if="!publishProgress && (editing || modal === 'batch' || modal === 'scan' || scanRunning)"
           :language="language"
-          :current="editing ? 3 : modal === 'batch' ? 4 : 1"
+          :current="editing ? 2 : modal === 'batch' ? 3 : 1"
           :verification-skipped="verificationSkipped"
         />
+        <PublishActivity v-if="publishProgress" :language="language" :progress="publishProgress"
+          :running="publishing" :busy="!!busy"
+          :offer-verification="state?.nip05.setup === 'not-started'"
+          @close="closePublication" @retry="retryBatch" @verify="openVerification" />
         <ScanActivity
-          v-if="scanRunning"
+          v-else-if="scanRunning"
           :progress="scanProgress"
           :history="scanHistory"
           :language="language"
@@ -1520,6 +1636,7 @@ onUnmounted(() => {
                   :language="language"
                   :loading="coversLoading.includes(change.listingId) || coverRequests.has(change.listingId)"
                   @request="requestCover(change.listingId)"
+                  @failed="failedCover(change.listingId)"
                 />
                 <div>
                   <span class="eyebrow">{{ t("firstPublication") }}</span
@@ -1549,12 +1666,11 @@ onUnmounted(() => {
                     <dd>{{ change.draft.language || t("missingValue") }}</dd>
                   </div>
                 </dl>
-                <button
-                  v-if="change.draft.images.length"
-                  class="cover-link"
-                  @click="openExternal(change.draft.images[0]!)"
-                >{{ t("coverPhoto") }}: {{ change.draft.images[0] }}</button>
               </section>
+              <div v-if="state?.previewErrors[change.listingId]" class="preview-failure" role="status">
+                <p>{{ state.previewErrors[change.listingId] }}</p>
+                <button class="text-button" :disabled="!!busy || coversLoading.includes(change.listingId)" @click="retryCover(change.listingId)">{{ t('retry') }}</button>
+              </div>
               <div
                 v-for="field in change.kind === 'new'
                   ? []
@@ -1573,6 +1689,11 @@ onUnmounted(() => {
                   ><ins>{{ field.after }}</ins>
                 </div>
               </div>
+              <p v-if="change.publicationBlocker" class="inline-warning">{{ p('publicationBlocker') }}</p>
+              <details v-if="aiEvidence(change.draft).length" class="ai-evidence">
+                <summary>{{ t('aiEvidenceTitle') }}</summary>
+                <p v-for="(evidence, index) in aiEvidence(change.draft)" :key="index">{{ evidence }}</p>
+              </details>
               <ul v-if="change.issues.length" class="review-issues">
                 <li v-for="issue in change.issues" :key="issue">{{ issue }}</li>
               </ul>
@@ -1655,6 +1776,7 @@ onUnmounted(() => {
               </div>
             </form>
             <UpdateCheck :language="language" />
+            <LocalAiSettings :language="language" :disabled="!!busy" />
             <div v-if="state?.identity.publicKey" class="account-settings">
               <code>{{ state.identity.npub }}</code>
               <div>

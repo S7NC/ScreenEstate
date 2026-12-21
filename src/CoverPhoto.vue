@@ -11,7 +11,7 @@ const props = defineProps<{
   language: Language;
   loading: boolean;
 }>();
-const emit = defineEmits<{ request: [] }>();
+const emit = defineEmits<{ request: []; failed: [] }>();
 const element = ref<HTMLElement>();
 const visible = ref(false);
 const broken = ref(false);
@@ -54,6 +54,11 @@ onMounted(() => {
   observer.observe(element.value!);
 });
 onUnmounted(() => observer?.disconnect());
+function failed() {
+  if (!props.preview || broken.value) return;
+  broken.value = true;
+  emit("failed");
+}
 </script>
 
 <template>
@@ -62,7 +67,7 @@ onUnmounted(() => observer?.disconnect());
       :src="!broken && preview ? preview : placeholder"
       :alt="preview && !broken ? title : ''"
       loading="lazy"
-      @error="broken = true"
+      @error="failed"
     />
     <span v-if="!preview || broken" class="cover-status">{{ status }}</span>
   </div>

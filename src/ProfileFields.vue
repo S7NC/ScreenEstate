@@ -13,10 +13,14 @@ const props = defineProps<{
   language: Language;
   disabled?: boolean;
   uploadDestination?: string;
+  field?: "name" | "businessName" | "website" | "picture";
+  requiredWebsite?: boolean;
+  defaultPictureMode?: "upload" | "url";
+  error?: string;
 }>();
 const emit = defineEmits<{ selecting: [busy: boolean] }>();
 const id = useId();
-const mode = ref<"upload" | "url">(attachment.value ? "upload" : "url");
+const mode = ref<"upload" | "url">(attachment.value ? "upload" : props.defaultPictureMode ?? "url");
 const pending = ref(false);
 const selectionError = ref(false);
 const brokenPreview = ref(false);
@@ -24,6 +28,8 @@ const disabled = computed(() => !!props.disabled || pending.value);
 let active = true;
 const copy = (key: Parameters<typeof profileCopy>[1]) =>
   profileCopy(props.language, key);
+const describedBy = (help: string) =>
+  `${id}-${help}${props.error ? ` ${id}-error` : ""}`;
 const initials = computed(() =>
   profile.value.businessName.trim().split(/\s+/)
     .map((word) => word.match(/[\p{L}\p{N}]/u)?.[0] ?? "")
@@ -106,13 +112,13 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="profile-fields" :aria-busy="pending">
-    <section class="profile-section" :aria-labelledby="`${id}-business-heading`">
-      <h3 :id="`${id}-business-heading`" class="profile-section-heading">
+  <div class="profile-fields" :class="{ 'profile-fields-single': field }" :aria-busy="pending">
+    <section v-if="!field || field === 'name' || field === 'businessName'" class="profile-section" :aria-labelledby="!field ? `${id}-business-heading` : undefined">
+      <h3 v-if="!field" :id="`${id}-business-heading`" class="profile-section-heading">
         {{ copy("businessDetails") }}
       </h3>
       <div class="profile-field-grid">
-        <label class="profile-field">
+        <label v-if="!field || field === 'name'" class="profile-field">
           <span class="profile-field-label">
             {{ copy("name") }} <span class="profile-field-status">{{ copy("required") }}</span>
           </span>
@@ -123,12 +129,13 @@ onBeforeUnmount(() => {
             required
             maxlength="160"
             :disabled="disabled"
-            :aria-describedby="`${id}-name-help`"
+            :aria-describedby="describedBy('name-help')"
+            :aria-invalid="error ? true : undefined"
             @input="updateField('name', $event)"
           />
           <small :id="`${id}-name-help`">{{ copy("nameHelp") }}</small>
         </label>
-        <label class="profile-field">
+        <label v-if="!field || field === 'businessName'" class="profile-field">
           <span class="profile-field-label">
             {{ copy("businessName") }} <span class="profile-field-status">{{ copy("required") }}</span>
           </span>
@@ -139,34 +146,39 @@ onBeforeUnmount(() => {
             required
             maxlength="160"
             :disabled="disabled"
-            :aria-describedby="`${id}-business-help`"
+            :aria-describedby="describedBy('business-help')"
+            :aria-invalid="error ? true : undefined"
             @input="updateField('businessName', $event)"
           />
           <small :id="`${id}-business-help`">{{ copy("businessHelp") }}</small>
         </label>
       </div>
     </section>
-    <section class="profile-section" :aria-labelledby="`${id}-contact-heading`">
-      <h3 :id="`${id}-contact-heading`" class="profile-section-heading">
+    <section v-if="!field || field === 'website'" class="profile-section" :aria-labelledby="!field ? `${id}-contact-heading` : undefined">
+      <h3 v-if="!field" :id="`${id}-contact-heading`" class="profile-section-heading">
         {{ copy("contactDetails") }}
       </h3>
       <div class="profile-field-grid">
         <label class="profile-field">
           <span class="profile-field-label">
-            {{ copy("website") }} <span class="profile-field-status">{{ copy("optional") }}</span>
+            {{ copy("website") }} <span class="profile-field-status">{{ copy(requiredWebsite ? "required" : "optional") }}</span>
           </span>
           <input
             :value="profile.website"
             name="website"
             type="url"
+            autocomplete="url"
+            :required="requiredWebsite"
+            :pattern="requiredWebsite ? '[Hh][Tt][Tt][Pp][Ss]://.+' : undefined"
             placeholder="https://your-agency.be"
             :disabled="disabled"
-            :aria-describedby="`${id}-website-help`"
+            :aria-describedby="describedBy('website-help')"
+            :aria-invalid="error ? true : undefined"
             @input="updateField('website', $event)"
           />
           <small :id="`${id}-website-help`">{{ copy("websiteHelp") }}</small>
         </label>
-        <label class="profile-field">
+        <label v-if="!field" class="profile-field">
           <span class="profile-field-label">
             {{ copy("phone") }} <span class="profile-field-status">{{ copy("optional") }}</span>
           </span>
@@ -184,7 +196,7 @@ onBeforeUnmount(() => {
         </label>
       </div>
     </section>
-    <fieldset class="profile-picture-field" :disabled="disabled" :aria-describedby="`${id}-privacy-help`">
+    <fieldset v-if="!field || field === 'picture'" class="profile-picture-field" :disabled="disabled" :aria-describedby="`${id}-privacy-help`">
       <legend class="profile-section-heading">
         {{ copy("profileImage") }} <span class="profile-field-status">{{ copy("optional") }}</span>
       </legend>
@@ -234,7 +246,8 @@ onBeforeUnmount(() => {
               name="picture"
               type="url"
               placeholder="https://your-agency.be/logo.png"
-              :aria-describedby="`${id}-link-help ${id}-privacy-help`"
+              :aria-describedby="`${describedBy('link-help')} ${id}-privacy-help`"
+              :aria-invalid="error ? true : undefined"
               @input="updateField('picture', $event)"
             />
             <small :id="`${id}-link-help`">{{ copy("linkHelp") }}</small>
@@ -249,5 +262,6 @@ onBeforeUnmount(() => {
       <p v-if="selectionError" class="inline-warning" role="alert">{{ copy("selectionError") }}</p>
       <p :id="`${id}-privacy-help`" class="form-help profile-image-privacy">{{ copy("privacyHelp") }}</p>
     </fieldset>
+    <p v-if="error" :id="`${id}-error`" class="inline-warning" role="alert">{{ error }}</p>
   </div>
 </template>

@@ -1,5 +1,6 @@
 import { expect, test, type Locator } from "@playwright/test";
 import { defaultSettings, type AppState } from "../../src/types";
+import { profileSetupCopy } from "../../src/profile-setup-copy";
 
 async function expectFits(locator: Locator) {
   const geometry = await locator.evaluate((element) => {
@@ -33,8 +34,8 @@ async function expectSetupAboveCard(workflow: Locator, card: Locator, current: n
   });
   const bounds = (await card.boundingBox())!;
   expect(Math.abs(geometry.width - geometry.expected)).toBeLessThanOrEqual(1);
-  expect(Math.abs(geometry.width - bounds.width)).toBeLessThanOrEqual(1);
-  expect(Math.abs(geometry.x - bounds.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(Math.min(geometry.width, current === 2 ? 580 : Infinity) - bounds.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(geometry.x + geometry.width / 2 - bounds.x - bounds.width / 2)).toBeLessThanOrEqual(1);
   expect(geometry.height).toBeLessThanOrEqual(100);
   expect(geometry.bottom).toBeLessThanOrEqual(bounds.y + 1);
   await expectFits(workflow);
@@ -55,7 +56,7 @@ test.beforeEach(async ({ page, baseURL }) => {
     settings: { ...defaultSettings(), language: "en" },
     termsAccepted: false,
     onboarded: false,
-    listings: [], changes: [], deliveries: [], previews: {}, scan: null,
+    listings: [], changes: [], deliveries: [], previews: {}, previewErrors: {}, scan: null,
   };
   await page.addInitScript((initial: AppState) => {
     const state = structuredClone(initial);
@@ -223,7 +224,7 @@ test("failed language persistence keeps welcome and its selection available for 
   expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "save_settings"))).toHaveLength(2);
 });
 
-test("first identity starts at step one, with full-width setup bars above every card and no unapproved publication", async ({ page }) => {
+test("first identity starts at step one, with a full-width setup bar above each card and no unapproved publication", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Continue", exact: true }).click();
   const workflow = page.locator("main > .journey-progress > .workflow-steps");
@@ -242,8 +243,19 @@ test("first identity starts at step one, with full-width setup bars above every 
     await expectFits(page.locator("html"));
   }
   await card.locator('input[name="name"]').fill("Fixture broker");
+  await card.getByRole("button", { name: "Continue", exact: true }).click();
   await card.locator('input[name="business"]').fill("Fixture agency");
   await card.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(card.locator('input[name="website"]')).toHaveAttribute("required");
+  await card.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(card.locator(".profile-setup-counter")).toHaveText("Profile 3 of 4");
+  await expect(card.locator('input[name="website"]')).toBeFocused();
+  await card.locator('input[name="website"]').fill("agency.be");
+  await card.getByRole("button", { name: "Continue", exact: true }).click();
+  await expect(card.locator(".profile-setup-counter")).toHaveText("Profile 4 of 4");
+  await card.getByRole("button", { name: "Use an image link", exact: true }).click();
+  await card.locator('input[name="picture"]').fill("https://agency.be/skipped-logo.jpg");
+  await card.getByRole("button", { name: "Skip image", exact: true }).click();
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     await expectSetupAboveCard(workflow, card, 3);
@@ -273,10 +285,11 @@ test("first identity starts at step one, with full-width setup bars above every 
     await expectFits(page.locator("html"));
   }
   await expect(connect.locator(".workflow-steps")).toHaveCount(0);
+  await expect(connect.getByRole("textbox", { name: "Website URL to scan", exact: true })).toHaveValue("https://agency.be");
   await expect(page.locator(".topbar .wordmark")).toBeVisible();
   await expect(page.locator(".topbar .language-picker")).toBeVisible();
   expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "save_profile").map(({ args }: { args: unknown }) => args))).toEqual([{
-    profile: { name: "Fixture broker", businessName: "Fixture agency", website: "", phone: "", picture: null },
+    profile: { name: "Fixture broker", businessName: "Fixture agency", website: "https://agency.be", phone: "", picture: null },
     acceptTerms: true,
     pictureAttachment: null,
   }]);
@@ -287,28 +300,24 @@ for (const copy of [
     language: "en", account: "Create your account", newAccount: "New account", existing: "Use an existing key",
     create: "Create account", login: "Log in", profile: "Public profile",
     steps: ["Account", "Public profile", "Review & publish"], count: ["Step 1 of 3", "Step 2 of 3"],
-    sections: ["Business details", "Contact details"], image: "Profile image optional",
   },
   {
     language: "nl", account: "Maak je account aan", newAccount: "Nieuw account", existing: "Een bestaande sleutel gebruiken",
     create: "Account aanmaken", login: "Inloggen", profile: "Openbaar profiel",
     steps: ["Account", "Openbaar profiel", "Controleren en publiceren"], count: ["Stap 1 van 3", "Stap 2 van 3"],
-    sections: ["Bedrijfsgegevens", "Contactgegevens"], image: "Profielafbeelding optioneel",
   },
   {
     language: "fr", account: "Cr\u00e9ez votre compte", newAccount: "Nouveau compte", existing: "Utiliser une cl\u00e9 existante",
     create: "Cr\u00e9er un compte", login: "Se connecter", profile: "Profil public",
     steps: ["Compte", "Profil public", "V\u00e9rifier et publier"], count: ["\u00c9tape 1 sur 3", "\u00c9tape 2 sur 3"],
-    sections: ["Informations sur l'agence", "Coordonn\u00e9es"], image: "Image de profil facultatif",
   },
   {
     language: "de", account: "Konto erstellen", newAccount: "Neues Konto", existing: "Vorhandenen Schl\u00fcssel verwenden",
     create: "Konto erstellen", login: "Anmelden", profile: "\u00d6ffentliches Profil",
     steps: ["Konto", "\u00d6ffentliches Profil", "Pr\u00fcfen & ver\u00f6ffentlichen"], count: ["Schritt 1 von 3", "Schritt 2 von 3"],
-    sections: ["Unternehmensdaten", "Kontaktdaten"], image: "Profilbild optional",
   },
-]) {
-  test(`professional account and public profile in ${copy.language} retain full-width geometry, black controls and sans headings`, async ({ page }, testInfo) => {
+] as const) {
+  test(`account and four-field profile in ${copy.language} validate required fields and allow image skipping without publication`, async ({ page }, testInfo) => {
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/");
     await page.locator(".welcome-language select").selectOption(copy.language);
@@ -318,7 +327,7 @@ for (const copy of [
     const heading = card.locator(".account-heading h2");
     const rootFont = await page.locator("html").evaluate((element) => getComputedStyle(element).fontFamily);
     expect(rootFont).toContain("sans-serif");
-    await expect(workflow.locator(".workflow-name")).toHaveText(copy.steps);
+    await expect(workflow.locator(".workflow-name")).toHaveText([...copy.steps]);
     await expect(heading).toHaveText(copy.account);
     await expect(card.locator(".segmented button")).toHaveText([copy.newAccount, copy.existing]);
     await card.getByRole("button", { name: copy.existing, exact: true }).click();
@@ -344,71 +353,63 @@ for (const copy of [
     expect(await page.evaluate(() => (window as any).__welcomeCalls.map(({ command }: { command: string }) => command)))
       .toEqual(["client_state", "save_settings"]);
     await card.locator(".new-key-panel").getByRole("button", { name: copy.create, exact: true }).click();
-    await expect(heading).toHaveText(copy.profile);
-    const fields = card.locator(".profile-fields");
-    await expect(fields.locator("section .profile-section-heading")).toHaveText(copy.sections);
-    await expect(fields.locator("legend.profile-section-heading")).toHaveText(copy.image);
-    expect(await fields.locator(".profile-section").nth(0).locator("input").evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).name)))
-      .toEqual(["name", "business"]);
-    expect(await fields.locator(".profile-section").nth(1).locator("input").evaluateAll((inputs) => inputs.map((input) => (input as HTMLInputElement).name)))
-      .toEqual(["website", "phone"]);
-    for (const name of ["name", "business"]) {
-      await expect(fields.locator(`input[name="${name}"]`)).toHaveAttribute("required");
+    const setup = card.locator(".profile-setup");
+    const next = setup.locator('button[type="submit"]');
+    for (const [index, name, headingKey, value] of [
+      [0, "name", "nameHeading", "Alex Morgan"],
+      [1, "business", "businessHeading", "Canal & Garden Realty"],
+      [2, "website", "websiteHeading", "agency.be"],
+    ] as const) {
+      const input = setup.locator(`input[name="${name}"]`);
+      await expect(setup.getByRole("heading")).toHaveText(profileSetupCopy(copy.language, headingKey));
+      await expect(setup.locator(".profile-setup-counter")).toHaveText(profileSetupCopy(copy.language, "counter", { current: String(index + 1), total: "4" }));
+      await expect(input).toBeFocused();
+      await expect(input).toHaveAttribute("required");
+      await expect(setup.locator("input")).toHaveCount(1);
+      await next.click();
+      await expect(input).toBeFocused();
+      await expect(setup.getByRole("alert")).toBeVisible();
+      if (name === "website") {
+        await input.fill("javascript:alert(1)");
+        await next.click();
+        await expect(setup.getByRole("alert")).toHaveText(profileSetupCopy(copy.language, "websiteInvalid"));
+      }
+      for (const width of [320, 390, 1440]) {
+        await page.setViewportSize({ width, height: 1000 });
+        await expectSetupAboveCard(workflow, card, 2, copy.count[1]);
+        await expect(setup.getByRole("heading")).toHaveCSS("font-family", rootFont);
+        await expect(setup.locator(".profile-setup-screen")).toHaveCSS("animation-name", "none");
+        await expectFits(setup);
+        await expectFits(input);
+        for (const button of await setup.getByRole("button").all()) await expectFits(button);
+        await expectFits(page.locator("html"));
+      }
+      await input.fill(value);
+      await input.press("Enter");
     }
-    for (const name of ["website", "phone", "picture"]) {
-      await expect(fields.locator(`input[name="${name}"]`)).not.toHaveAttribute("required");
-    }
-    await card.locator(".wizard-actions .button").click();
-    await expect(heading).toHaveText(copy.profile);
-    await expect(fields.locator('input[name="name"]')).toBeFocused();
-    await fields.locator('input[name="name"]').fill("Alex Morgan");
-    await card.locator(".wizard-actions .button").click();
-    await expect(heading).toHaveText(copy.profile);
-    await expect(fields.locator('input[name="business"]')).toBeFocused();
-    await fields.locator('input[name="business"]').fill("Canal & Garden Realty");
-    await fields.locator('input[name="website"]').fill("https://agency.example");
-    await fields.locator('input[name="phone"]').fill("+32 9 123 45 67");
-    await fields.locator('input[name="picture"]').fill("https://agency.example/logo.png");
-    await expect(fields.locator(".profile-avatar")).toHaveText("CG");
-    await expect(fields.locator(".profile-picture-field .profile-image-controls input")).toHaveValue("https://agency.example/logo.png");
-    await expect(fields.locator("img")).toHaveCount(0);
+    await expect(setup.getByRole("heading")).toHaveText(profileSetupCopy(copy.language, "pictureHeading"));
+    await expect(setup.locator(".profile-setup-counter")).toHaveText(profileSetupCopy(copy.language, "counter", { current: "4", total: "4" }));
+    await expect(setup.locator('input[name="phone"]')).toHaveCount(0);
+    await setup.getByRole("button", { name: profileSetupCopy(copy.language, "back"), exact: true }).click();
+    await expect(setup.locator('input[name="website"]')).toHaveValue("https://agency.be");
+    await next.click();
+    await setup.locator(".picture-modes button").last().click();
+    await expect(setup.locator('input[name="picture"]')).not.toHaveAttribute("required");
+    await setup.locator('input[name="picture"]').fill("not-an-image-url");
+    await next.click();
+    await expect(setup.getByRole("alert")).toHaveText(profileSetupCopy(copy.language, "pictureInvalid"));
     await page.setViewportSize(testInfo.project.use.viewport!);
     await page.screenshot({ path: testInfo.outputPath("account-public-profile.png"), fullPage: true });
-    for (const width of [320, 390, 640, 641, 1440]) {
+    for (const width of [320, 390, 1440]) {
       await page.setViewportSize({ width, height: 1000 });
       await expectSetupAboveCard(workflow, card, 2, copy.count[1]);
-      await expect(heading).toHaveCSS("font-family", rootFont);
-      await expect(heading).toHaveCSS("text-transform", "none");
-      await expect(card.locator(".eyebrow")).toHaveCount(0);
-      await expectFits(fields);
-      for (const grid of await fields.locator(".profile-field-grid").all()) {
-        const columns = await grid.evaluate((element) => getComputedStyle(element).gridTemplateColumns.split(" ").length);
-        expect(columns, `${copy.language} at ${width}px`).toBe(width <= 640 ? 1 : 2);
-        const first = (await grid.locator("input").nth(0).boundingBox())!;
-        const second = (await grid.locator("input").nth(1).boundingBox())!;
-        if (width <= 640) {
-          expect(Math.abs(first.x - second.x)).toBeLessThanOrEqual(1);
-          expect(second.y).toBeGreaterThanOrEqual(first.y + first.height);
-        } else {
-          expect(Math.abs(first.y - second.y)).toBeLessThanOrEqual(1);
-          expect(second.x).toBeGreaterThanOrEqual(first.x + first.width);
-        }
-        await expectFits(grid);
-      }
-      for (const input of await fields.locator("input").all()) {
-        await expect(input).toHaveCSS("font-size", "14px");
-        await expect(input).toHaveCSS("height", "44px");
-        expect(await input.evaluate((element) => ({
-          color: getComputedStyle(element, "::placeholder").color,
-          opacity: getComputedStyle(element, "::placeholder").opacity,
-        }))).toEqual({ color: "rgb(0, 0, 0)", opacity: "1" });
-      }
-      for (const element of await card.locator("h2, h3, legend, label, small, input, button, .form-help").all()) {
-        await expect(element).toHaveCSS("color", "rgb(0, 0, 0)");
-        await expectFits(element);
-      }
+      await expectFits(setup);
+      for (const control of await setup.locator("input, button").all()) await expectFits(control);
       await expectFits(page.locator("html"));
     }
+    await setup.getByRole("button", { name: profileSetupCopy(copy.language, "skip"), exact: true }).click();
+    await expect(setup).toHaveCount(0);
+    await expect(workflow.getByRole("listitem").nth(2)).toHaveAttribute("aria-current", "step");
     expect(await page.evaluate(() => (window as any).__welcomeCalls.map(({ command }: { command: string }) => command)))
       .toEqual(["client_state", "save_settings", "create_identity"]);
   });
