@@ -1,6 +1,14 @@
 # Screen Estate
 
-Version 0.3.0: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
+Version 0.3.1: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
+
+## 0.3.1 Release
+
+- Fix malformed macOS app-bundle signatures that can cause the "damaged / move to Trash" warning by ad-hoc signing the complete bundle instead of leaving only the executable's linker signature.
+- Verify app signatures, extracted app archives, and DMG integrity and contents before uploading macOS release artifacts.
+- These remain development builds without Apple Developer ID signing or notarization. Gatekeeper can still block downloaded apps; package verification does not establish trusted distribution.
+
+The release tag is `v0.3.1`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## Setup
 
@@ -78,14 +86,20 @@ npm run test:e2e
 
 `npm test` runs Vitest only. Rust tests include in-process protocol fixtures; there is no Node demo or integration script. The offline command runs type checking, Vitest, and headless Rust tests with `--offline --locked`; install/cache npm, Cargo, toolchain, and native dependencies first. Protocol socket tests need loopback access. Playwright exercises browser UI contracts with explicit IPC mocks, not native credentials or real relay publication.
 
-Build unsigned native bundles with the platform SDKs installed:
+Build native development bundles with the platform SDKs installed:
 
 ```sh
+# Windows/Linux: unsigned bundles
 CI=true npm run tauri build -- --no-sign -- --locked
+
+# macOS: sign the complete app bundle with the configured ad-hoc identity
+CI=true npm run tauri build -- --bundles app,dmg -- --locked
 ```
 
 CI pins Node 24.24.0 and Rust 1.100.1, checks all three application versions (`package.json`, Cargo, and Tauri config), and runs frontend, browser, and headless Rust checks. The release workflow builds macOS ARM64/Intel app archives and DMGs, Windows x64 NSIS, and Linux x64 AppImage/deb artifacts. Manual dispatch uploads artifacts only; matching `v*` tags can create a **draft**, never automatically publish it, after every platform succeeds. Drafts include basename-only `SHA256SUMS`; verify downloaded assets with `shasum -a 256 -c SHA256SUMS` (macOS) or `sha256sum -c SHA256SUMS` (Linux).
 
 Windows release executables use the GUI subsystem so launching the installed app does not open a companion terminal. The Windows release job checks the executable's PE subsystem before uploading bundles. Debug builds retain console diagnostics; installed-app launch behavior still needs native Windows testing.
 
-Build artifacts have no trusted Windows/Apple Developer ID signing, notarization, or signed updater metadata; macOS may use ad-hoc signing. Checksums are not signatures. Windows/Linux runtime behavior, interactive native credential/export flows, live-site compatibility, and agency publishing pilots are not verified here. Passing tests or building a bundle does not certify production readiness.
+macOS bundles use `bundle.macOS.signingIdentity: "-"` to ad-hoc sign the finished app, including its resource seal. Do not pass `--no-sign` on macOS: a linker-signed executable alone is not a valid signed app bundle and can produce the "damaged / move to Trash" warning. Before uploading, the release job runs `bash scripts/verify-macos-bundles.sh <bundle-directory>` to verify the app, its extracted archive, the DMG integrity, and the app inside the mounted DMG. This checks package integrity, not Gatekeeper acceptance. If a download is rejected, compare its checksum with the release's `SHA256SUMS` and inspect the app using `codesign --verify --deep --strict --verbose=4 "/Applications/Screen Estate.app"` and `spctl --assess --type execute --verbose=4 "/Applications/Screen Estate.app"`; do not assume another download will fix it or disable Gatekeeper globally.
+
+Build artifacts have no trusted Windows/Apple Developer ID signing, notarization, or signed updater metadata; macOS uses ad-hoc signing. Browser-downloaded macOS apps can still be blocked by Gatekeeper; trusted distribution requires Apple Developer ID signing and notarization. Checksums are not signatures. Windows/Linux runtime behavior, interactive native credential/export flows, live-site compatibility, and agency publishing pilots are not verified here. Passing tests or building a bundle does not certify production readiness.

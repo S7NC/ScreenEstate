@@ -41,7 +41,7 @@ jobs:
       run:
         shell: bash
     env:
-      # No certificate or notarization secrets are used. macOS may be ad-hoc signed.
+      # No certificate or notarization secrets are used. macOS bundles are ad-hoc signed.
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
       - uses: actions/checkout@v5
@@ -84,11 +84,12 @@ jobs:
         run: npm run build
       - name: Test desktop-enabled Rust on the native target
         run: cargo test --manifest-path src-tauri/Cargo.toml --locked --target ${{ matrix.target }}
-      - name: Build unsigned desktop bundles
+      - name: Build desktop bundles without developer certificates
         uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2, verified against GitHub
         with:
           tauriScript: npm run tauri
-          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} --no-sign -- --locked
+          # macOS must sign the finished app bundle, even with an ad-hoc identity.
+          args: --target ${{ matrix.target }} --bundles ${{ matrix.bundles }} ${{ runner.os != 'macOS' && '--no-sign' || '' }} -- --locked
           includeUpdaterJson: false
       - name: Verify Windows application uses the GUI subsystem
         if: runner.os == 'Windows'
@@ -110,6 +111,9 @@ jobs:
       - name: Archive macOS app preserving permissions and symlinks
         if: runner.os == 'macOS'
         run: tar -czf "src-tauri/target/${{ matrix.target }}/release/bundle/macos/Screen-Estate-${{ matrix.name }}.app.tar.gz" -C "src-tauri/target/${{ matrix.target }}/release/bundle/macos" "Screen Estate.app"
+      - name: Verify macOS app and distributed packages
+        if: runner.os == 'macOS'
+        run: bash scripts/verify-macos-bundles.sh "src-tauri/target/${{ matrix.target }}/release/bundle"
       - name: Upload all targeted bundles
         uses: actions/upload-artifact@v6
         with:
@@ -126,7 +130,7 @@ jobs:
       - name: Report signing status
         if: always()
         run: |
-          printf '%s\n' '### Unsigned development artifacts' 'No developer signing certificates, Windows signing, Apple Developer ID signing, notarization, or signed updater metadata are configured. macOS apps may be ad-hoc signed. OS security warnings are expected. These builds are not a production-readiness claim.' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' '### Unsigned development artifacts' 'No developer signing certificates, Windows signing, Apple Developer ID signing, notarization, or signed updater metadata are configured. macOS app bundles are ad-hoc signed and package integrity is checked before upload; this does not establish Gatekeeper trust. OS security warnings are expected. These builds are not a production-readiness claim.' >> "$GITHUB_STEP_SUMMARY"
 
   draft-release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
@@ -171,7 +175,7 @@ jobs:
           if gh release view "$RELEASE_TAG" > /dev/null 2>&1; then
             test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true || { printf '%s\n' 'Refusing to modify a published release.'; exit 1; }
           else
-            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Screen Estate $RELEASE_TAG (unsigned)" --notes 'Unsigned development builds. No Apple Developer ID signing or notarization, Windows signing, or signed updater metadata is configured. macOS apps may be ad-hoc signed. OS security warnings are expected. These artifacts are not a production-readiness claim. Review and test every platform before manually publishing this draft.'
+            gh release create "$RELEASE_TAG" --verify-tag --draft --title "Screen Estate $RELEASE_TAG (unsigned)" --notes 'Development builds without developer certificates. No Apple Developer ID signing or notarization, Windows signing, or signed updater metadata is configured. macOS app bundles are ad-hoc signed and package integrity is checked before upload; this does not establish Gatekeeper trust. OS security warnings are expected. These artifacts are not a production-readiness claim. Review and test every platform before manually publishing this draft.'
           fi
           shopt -s globstar nullglob
           files=(artifacts/**/*.dmg artifacts/**/*.app.tar.gz artifacts/**/*-setup.exe artifacts/**/*.AppImage artifacts/**/*.deb)
