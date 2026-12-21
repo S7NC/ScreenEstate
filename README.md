@@ -1,14 +1,17 @@
 # Screen Estate
 
-Version 0.3.1: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
+Version 0.3.2: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
 
-## 0.3.1 Release
+## 0.3.2 Release
 
-- Fix malformed macOS app-bundle signatures that can cause the "damaged / move to Trash" warning by ad-hoc signing the complete bundle instead of leaving only the executable's linker signature.
-- Verify app signatures, extracted app archives, and DMG integrity and contents before uploading macOS release artifacts.
+- Simplify onboarding with one profile field per screen, clearer workflow steps, and device-language suggestions.
+- Improve listing discovery and structured-data extraction, source-linked cover previews, and review of shared missing details.
+- Add optional in-app local AI interpretation with a bundled native runtime, explicit model download, and source-evidence validation. Review and approval remain required before publication.
+- Show scan and publication progress from actual backend activity, with explicit partial outcomes and targeted retries.
+- Fix macOS package verification to select the distributed app archive without rejecting Tauri's additional archive.
 - These remain development builds without Apple Developer ID signing or notarization. Gatekeeper can still block downloaded apps; package verification does not establish trusted distribution.
 
-The release tag is `v0.3.1`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
+The release tag is `v0.3.2`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## Setup
 
