@@ -113,7 +113,10 @@ jobs:
         run: tar -czf "src-tauri/target/${{ matrix.target }}/release/bundle/macos/Screen-Estate-${{ matrix.name }}.app.tar.gz" -C "src-tauri/target/${{ matrix.target }}/release/bundle/macos" "Screen Estate.app"
       - name: Verify macOS app and distributed packages
         if: runner.os == 'macOS'
-        run: bash scripts/verify-macos-bundles.sh "src-tauri/target/${{ matrix.target }}/release/bundle"
+        run: >-
+          bash scripts/verify-macos-bundles.sh
+          "src-tauri/target/${{ matrix.target }}/release/bundle"
+          "Screen-Estate-${{ matrix.name }}.app.tar.gz"
       - name: Upload all targeted bundles
         uses: actions/upload-artifact@v6
         with:
