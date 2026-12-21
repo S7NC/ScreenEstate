@@ -44,12 +44,12 @@ jobs:
       # No certificate or notarization secrets are used. macOS may be ad-hoc signed.
       APPIMAGE_EXTRACT_AND_RUN: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
-          node-version: '22.19.0'
+          node-version: '24.24.0'
           cache: npm
       - name: Install Linux native dependencies
         if: runner.os == 'Linux'
@@ -111,7 +111,7 @@ jobs:
         if: runner.os == 'macOS'
         run: tar -czf "src-tauri/target/${{ matrix.target }}/release/bundle/macos/Screen-Estate-${{ matrix.name }}.app.tar.gz" -C "src-tauri/target/${{ matrix.target }}/release/bundle/macos" "Screen Estate.app"
       - name: Upload all targeted bundles
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: screen-estate-${{ matrix.name }}-unsigned
           if-no-files-found: error
@@ -136,7 +136,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           pattern: screen-estate-*-unsigned
           path: artifacts

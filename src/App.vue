@@ -8,6 +8,7 @@ import ScanActivity from "./ScanProgress.vue";
 import WorkflowSteps from "./WorkflowSteps.vue";
 import CoverPhoto from "./CoverPhoto.vue";
 import Nip05Setup from "./Nip05Setup.vue";
+import UpdateCheck from "./UpdateCheck.vue";
 import "./account-setup.css";
 import { journeyText, type JourneyKey } from "./journey-text";
 import { suggestLanguage } from "./language";
@@ -1653,6 +1654,7 @@ onUnmounted(() => {
                 </button>
               </div>
             </form>
+            <UpdateCheck :language="language" />
             <div v-if="state?.identity.publicKey" class="account-settings">
               <code>{{ state.identity.npub }}</code>
               <div>

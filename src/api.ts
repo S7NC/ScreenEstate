@@ -8,9 +8,11 @@ import type {
   Settings,
   PictureAttachment,
   Nip05Document,
+  UpdateCheck,
 } from "./types";
 
 export const available = () => isTauri();
+export const checkForUpdates = () => invoke<UpdateCheck>("check_for_updates");
 export const state = () => invoke<AppState>("client_state");
 export const createIdentity = () => invoke<AppState>("create_identity");
 export const login = (secret: string, passphrase: string) =>

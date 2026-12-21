@@ -1,4 +1,10 @@
 export type Language = "nl" | "fr" | "en" | "de";
+export interface UpdateCheck {
+  current_version: string;
+  latest_version: string | null;
+  release_url: string | null;
+  update_available: boolean;
+}
 export interface Settings {
   relayUrl: string;
   profileRelayUrl: string;

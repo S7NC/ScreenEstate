@@ -28,6 +28,12 @@ async fn client_state(backend: State<'_, Backend>) -> Result<AppState, String> {
     work(backend, |s| s.client_state()).await
 }
 #[tauri::command]
+async fn check_for_updates() -> Result<crate::UpdateCheck, String> {
+    tauri::async_runtime::spawn_blocking(|| crate::updates::check().map_err(|e| e.to_string()))
+        .await
+        .map_err(|_| crate::updates::ERROR.to_owned())?
+}
+#[tauri::command]
 async fn create_identity(backend: State<'_, Backend>) -> Result<AppState, String> {
     work(backend, Store::create_identity).await
 }
@@ -320,6 +326,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             client_state,
+            check_for_updates,
             create_identity,
             login_identity,
             unlock_identity,

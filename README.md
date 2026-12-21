@@ -4,7 +4,7 @@ Version 0.3.0: a minimal desktop Nostr property client and read-only website scr
 
 ## Setup
 
-- Node.js **22.19.0** and Rust **1.100.1** (`rust-toolchain.toml` pins Rust).
+- Node.js **24.24.0** and Rust **1.100.1** (`rust-toolchain.toml` pins Rust).
 - Install the [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform. Linux needs WebKitGTK 4.1, OpenSSL, D-Bus development libraries, a compiler, pkg-config, librsvg, and patchelf; no tray/AppIndicator dependency is required. Windows needs MSVC build tools and WebView2.
 - An available, unlocked OS credential store is required for identities. Native dialogs and credentials require the desktop application, not a browser preview.
 
@@ -15,6 +15,8 @@ npm run tauri dev
 ```
 
 Tauri starts Vite on port 1420; do not start a second development server. Packaged apps need no Node runtime or separate fixture servers.
+
+In **Settings > App updates**, use **Check for updates** to check this repository's latest published stable GitHub release. The check is manual, works without signing in, and never installs anything. A newer version offers a release-page button for manual download. Drafts and prereleases are excluded; network or rate-limit failures are shown as errors, not as confirmation that you are up to date. Release metadata does not make the unsigned downloads trusted.
 
 Default connections, editable in Settings:
 
@@ -82,7 +84,7 @@ Build unsigned native bundles with the platform SDKs installed:
 CI=true npm run tauri build -- --no-sign -- --locked
 ```
 
-CI pins Node 22.19.0 and Rust 1.100.1, checks all three application versions (`package.json`, Cargo, and Tauri config), and runs frontend, browser, and headless Rust checks. The release workflow builds macOS ARM64/Intel app archives and DMGs, Windows x64 NSIS, and Linux x64 AppImage/deb artifacts. Manual dispatch uploads artifacts only; matching `v*` tags can create a **draft**, never automatically publish it, after every platform succeeds. Drafts include basename-only `SHA256SUMS`; verify downloaded assets with `shasum -a 256 -c SHA256SUMS` (macOS) or `sha256sum -c SHA256SUMS` (Linux).
+CI pins Node 24.24.0 and Rust 1.100.1, checks all three application versions (`package.json`, Cargo, and Tauri config), and runs frontend, browser, and headless Rust checks. The release workflow builds macOS ARM64/Intel app archives and DMGs, Windows x64 NSIS, and Linux x64 AppImage/deb artifacts. Manual dispatch uploads artifacts only; matching `v*` tags can create a **draft**, never automatically publish it, after every platform succeeds. Drafts include basename-only `SHA256SUMS`; verify downloaded assets with `shasum -a 256 -c SHA256SUMS` (macOS) or `sha256sum -c SHA256SUMS` (Linux).
 
 Windows release executables use the GUI subsystem so launching the installed app does not open a companion terminal. The Windows release job checks the executable's PE subsystem before uploading bundles. Debug builds retain console diagnostics; installed-app launch behavior still needs native Windows testing.
 

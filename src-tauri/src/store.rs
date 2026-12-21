@@ -2870,7 +2870,10 @@ mod tests {
             .path()
             .join("images")
             .join(format!("{}.jpg", job.digest));
-        std::fs::File::open(&path)
+        // Windows requires write access to change the modification time.
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_modified(UNIX_EPOCH + Duration::from_secs(1))
             .unwrap();

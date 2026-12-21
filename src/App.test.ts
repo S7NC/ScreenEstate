@@ -12,6 +12,7 @@ import {
 vi.mock("./api", () => ({
   __v_isRef: false,
   available: () => true,
+  checkForUpdates: vi.fn(),
   state: vi.fn(),
   createIdentity: vi.fn(),
   login: vi.fn(),

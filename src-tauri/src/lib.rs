@@ -6,6 +6,7 @@ mod nip05;
 mod nostr;
 mod scrape;
 mod store;
+mod updates;
 
 #[cfg(feature = "desktop")]
 pub mod desktop;
@@ -13,6 +14,7 @@ pub mod desktop;
 pub use model::*;
 pub use nip05::{Nip05Document, Nip05Setup, Nip05State, Nip05Status};
 pub use store::Store;
+pub use updates::UpdateCheck;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug)]

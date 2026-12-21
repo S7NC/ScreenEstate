@@ -3831,6 +3831,7 @@ dependencies = [
  "robotstxt",
  "rusqlite",
  "scraper",
+ "semver",
  "serde",
  "serde_json",
  "sha2",

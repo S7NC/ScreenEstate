@@ -256,6 +256,14 @@ test.beforeEach(async ({ page, baseURL }) => {
             });
           }
           if (command === "client_state" || command === "load_listings") return structuredClone(state);
+          if (command === "check_for_updates") {
+            return {
+              current_version: "0.3.0",
+              latest_version: "1.0.0",
+              release_url: "https://github.com/S7NC/ScreenEstate/releases/tag/v1.0.0",
+              update_available: true,
+            };
+          }
           if (command === "save_settings") {
             state.settings = structuredClone(args.settings);
             return structuredClone(state);
@@ -387,6 +395,37 @@ test.beforeEach(async ({ page, baseURL }) => {
       },
     });
   }, state);
+});
+
+test("release checks are manual and fit narrow and desktop settings", async ({ page }, testInfo) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const updates = dialog.getByRole("region", { name: "App updates" });
+  await expect(updates.getByText(/^Installed version:/)).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(
+    ({ command }: { command: string }) => command === "check_for_updates",
+  ))).toHaveLength(0);
+  await updates.getByRole("button", { name: "Check for updates", exact: true }).click();
+  await expect(updates.getByRole("status")).toHaveText("Version 1.0.0 is available.");
+  expect(await page.evaluate(() => (window as any).__openedUrls)).toEqual([]);
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 900 });
+    await updates.scrollIntoViewIfNeeded();
+    await expectNoHorizontalOverflow(dialog);
+    await expectNoHorizontalOverflow(updates);
+    for (const action of await updates.getByRole("button").all()) {
+      await expectNoHorizontalOverflow(action);
+    }
+  }
+  await page.screenshot({ path: testInfo.outputPath("app-updates.png") });
+  await updates.getByRole("button", { name: "View release on GitHub", exact: true }).click();
+  expect(await page.evaluate(() => (window as any).__openedUrls)).toEqual([
+    "https://github.com/S7NC/ScreenEstate/releases/tag/v1.0.0",
+  ]);
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(
+    ({ command }: { command: string }) => command === "check_for_updates",
+  ))).toEqual([{ command: "check_for_updates", args: {} }]);
 });
 
 test("checkboxes visibly select, clear and publish exactly the filtered selection", async ({
