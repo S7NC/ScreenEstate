@@ -51,6 +51,26 @@ pub struct Identity {
     pub npub: Option<String>,
     pub locked: bool,
     pub key_exported: bool,
+    #[serde(default)]
+    pub creation_pending: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IdentityReveal {
+    pub public_key: String,
+    pub npub: String,
+    pub nsec: String,
+    pub recovery_phrase: Option<String>,
+}
+impl Drop for IdentityReveal {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.nsec.zeroize();
+        if let Some(phrase) = &mut self.recovery_phrase {
+            phrase.zeroize();
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -513,6 +533,21 @@ pub struct AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn identity_creation_pending_is_public_metadata_and_defaults_false_for_older_state() {
+        let identity: Identity = serde_json::from_value(serde_json::json!({
+            "publicKey": null, "npub": null, "locked": true, "keyExported": false,
+        }))
+        .unwrap();
+        assert!(!identity.creation_pending);
+        assert_eq!(
+            serde_json::to_value(identity).unwrap(),
+            serde_json::json!({
+                "publicKey": null, "npub": null, "locked": true, "keyExported": false,
+                "creationPending": false,
+            })
+        );
+    }
     #[test]
     fn building_floor_area_implies_presence_without_guessing_other_details() {
         for key in ["living_area", "usable_area", "gross_area", "warehouse_area"] {

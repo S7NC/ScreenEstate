@@ -110,7 +110,7 @@ function deferredSelection() {
 }
 
 describe("four-screen profile setup", () => {
-  it("owns one form, focuses each field, and preserves unrelated profile data through review", async () => {
+  it("owns one form, focuses each field, and preserves unrelated profile data through identity handoff", async () => {
     const state = setup();
     const original = Object.freeze(state.profile.value);
     expect(state.wrapper.findAll("form")).toHaveLength(1);
@@ -136,6 +136,7 @@ describe("four-screen profile setup", () => {
     expect(document.activeElement).toBe(button(state.wrapper, "Choose an image").element);
     expect(state.wrapper.find("input").exists()).toBe(false);
     expect(state.wrapper.find("img").exists()).toBe(false);
+    expect(state.wrapper.get('button[type="submit"]').text().replace(/\u2192$/, "").trim()).toBe("Secure identity key");
     expect(state.complete).not.toHaveBeenCalled();
     await submit(state.wrapper);
     expect(state.complete).toHaveBeenCalledExactlyOnceWith();
@@ -264,7 +265,7 @@ describe("optional image and picker protections", () => {
     expect(state.complete).toHaveBeenCalledExactlyOnceWith();
   });
 
-  it("Review preserves the selected attachment and does not upload it", async () => {
+  it("Secure identity key preserves the selected attachment and does not upload it", async () => {
     const state = setup();
     const source = state.profile.value;
     await toPicture(state.wrapper);

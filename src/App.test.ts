@@ -2,10 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import App from "./App.vue";
 import PublishActivity from "./PublishActivity.vue";
+import IdentityHandoff from "./IdentityHandoff.vue";
+import ListingImport from "./ListingImport.vue";
 import * as api from "./api";
 import * as localAi from "./local-ai-api";
 import { translate } from "./i18n";
 import { profileSetupCopy } from "./profile-setup-copy";
+import { identityHandoffCopy } from "./identity-handoff-copy";
 import {
   defaultSettings,
   type AppState,
@@ -22,6 +25,8 @@ vi.mock("./api", () => ({
   checkForUpdates: vi.fn(),
   state: vi.fn(),
   createIdentity: vi.fn(),
+  revealIdentity: vi.fn(),
+  abandonPendingIdentity: vi.fn(),
   login: vi.fn(),
   unlock: vi.fn(),
   exportKey: vi.fn(),
@@ -194,13 +199,26 @@ async function profilePictureStep() {
   }
   expect(wrapper.find(".profile-setup-counter").text()).toBe("Profile 4 of 4");
 }
+function handoffButton(key: Parameters<typeof identityHandoffCopy>[1]) {
+  return wrapper.findComponent(IdentityHandoff).findAll("button").find((item) =>
+    item.text().replace(/\u2192$/, "").trim() === identityHandoffCopy("en", key))!;
+}
+async function publicProfileReview() {
+  expect(wrapper.find(".identity-handoff h2").text()).toBe(identityHandoffCopy("en", "heading"));
+  await handoffButton("continue").trigger("click");
+  expect(wrapper.find(".account-heading h2").text()).toBe(translate("en", "keyTitle"));
+}
 async function beginScan() {
   await button("Sync website").trigger("click");
-  const dialog = wrapper.find('[role="dialog"]');
-  expect(dialog.find("h2").text()).toBe("Import Listing Scan");
+  const dialog = wrapper.find('[role="dialog"].import-modal');
+  expect(dialog.find("h2").text()).toBe("Import your listings");
   expect(wrapper.find(".workflow-steps").exists()).toBe(false);
-  await dialog.find('input[type="checkbox"]').setValue(true);
-  await dialog.find("form").trigger("submit");
+  expect(dialog.findAll('input[type="checkbox"]')).toHaveLength(1);
+  expect(dialog.find("details.import-source").attributes("open")).toBeUndefined();
+  expect(dialog.find('details.import-source input[name="source-url"]').exists()).toBe(true);
+  expect(dialog.find('button[type="submit"]').text()).toBe("Start import");
+  await dialog.find('input[name="consent"]').setValue(true);
+  await dialog.find("form.listing-import-form").trigger("submit");
   await flushPromises();
 }
 function freshAccount() {
@@ -380,7 +398,7 @@ describe("welcome and account setup", () => {
     expect(api.publish).not.toHaveBeenCalled();
   });
 
-  it("creates locally from Get started and requires profile review, key backup and every consent before approval", async () => {
+  it("creates locally, requires a native backup, and accepts terms only on explicit public profile approval", async () => {
     freshAccount();
     vi.mocked(api.exportKey).mockImplementation(async () => {
       data.identity.keyExported = true;
@@ -413,6 +431,7 @@ describe("welcome and account setup", () => {
     expect(data.termsAccepted).toBe(false);
     expect(data.identity.keyExported).toBe(false);
     expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.revealIdentity).not.toHaveBeenCalled();
     expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
     for (const name of ["name", "business"]) {
       const input = wrapper.find(`input[name="${name}"]`);
@@ -432,27 +451,38 @@ describe("welcome and account setup", () => {
     expect(wrapper.find('input[name="phone"]').exists()).toBe(false);
     expect(api.saveProfile).not.toHaveBeenCalled();
     await button("Skip image").trigger("click");
-    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    expect(wrapper.find(".identity-handoff h2").text()).toBe(identityHandoffCopy("en", "heading"));
     expect(wrapper.find(".profile-setup").exists()).toBe(false);
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
-    expect(wrapper.findAll('.terms input[type="checkbox"]')).toHaveLength(3);
-    const approve = button("Publish brokerage profile");
-    expect(approve.attributes("disabled")).toBeDefined();
-    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) {
-      await input.setValue(true);
-      expect(approve.attributes("disabled")).toBeDefined();
-    }
+    expect(wrapper.find(".terms").exists()).toBe(false);
+    expect(wrapper.find(".account-heading").exists()).toBe(false);
+    expect(identityHandoffCopy("en", "continue")).toBe("Continue to public review");
+    expect(handoffButton("continue").attributes("disabled")).toBeDefined();
+    await handoffButton("continue").trigger("click");
+    expect(wrapper.find(".account-heading").exists()).toBe(false);
     expect(api.exportKey).not.toHaveBeenCalled();
-    await button("Save private key .txt").trigger("click");
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    await handoffButton("backup").trigger("click");
     await flushPromises();
     expect(api.exportKey).toHaveBeenCalledOnce();
+    expect(api.state).toHaveBeenCalledTimes(2);
+    expect(handoffButton("continue").attributes("disabled")).toBeUndefined();
+    expect(wrapper.find(".account-heading").exists()).toBe(false);
+    await publicProfileReview();
+    expect(wrapper.find(".identity-handoff").exists()).toBe(false);
+    expect(wrapper.findAll('.terms input[type="checkbox"]')).toHaveLength(0);
+    expect(wrapper.findAll(".terms p").map((statement) => statement.text())).toEqual([
+      translate("en", "termsAsIs"), translate("en", "termsOwnership"), translate("en", "termsCc0"),
+    ]);
+    expect(wrapper.find(".profile-approval-summary").text()).toContain("Fixture broker");
+    expect(wrapper.find(".profile-approval-summary").text()).toContain("Fixture agency");
+    expect(wrapper.find(".profile-approval-summary").text()).toContain("https://agency.be");
+    expect(wrapper.find(".profile-approval-summary").text()).toContain(data.identity.npub);
+    const approve = button("Accept terms & publish profile");
     expect(approve.attributes("disabled")).toBeUndefined();
-    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) {
-      await input.setValue(false);
-      expect(approve.attributes("disabled")).toBeDefined();
-      await input.setValue(true);
-      expect(approve.attributes("disabled")).toBeUndefined();
-    }
+    expect(data.termsAccepted).toBe(false);
+    expect(data.onboarded).toBe(false);
+    expect(api.revealIdentity).not.toHaveBeenCalled();
     expect(api.saveProfile).not.toHaveBeenCalled();
     expect(api.publish).not.toHaveBeenCalled();
     expect(api.publishNip05).not.toHaveBeenCalled();
@@ -461,7 +491,7 @@ describe("welcome and account setup", () => {
     expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith({
       name: "Fixture broker", businessName: "Fixture agency", website: "https://agency.be", phone: "", picture: null,
     }, true, null);
-    expect(wrapper.find(".connect-card h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".import-screen > .connect-card h2").text()).toBe("Import your listings");
     expect(api.scan).not.toHaveBeenCalled();
     expect(api.publish).not.toHaveBeenCalled();
   });
@@ -737,18 +767,20 @@ describe("welcome and account setup", () => {
   });
 
   it.each([
-    { label: "completed account", onboarded: true, termsAccepted: true, pending: false, target: "listings" },
-    { label: "unfinished profile", onboarded: false, termsAccepted: false, pending: false, target: "profile" },
-    { label: "missing terms", onboarded: true, termsAccepted: false, pending: false, target: "profile" },
-    { label: "accepted terms without pending delivery", onboarded: false, termsAccepted: true, pending: false, target: "profile" },
-    { label: "pending profile delivery", onboarded: false, termsAccepted: true, pending: true, target: "review" },
-    { label: "pending delivery without terms", onboarded: false, termsAccepted: false, pending: true, target: "profile" },
+    { label: "completed account", onboarded: true, termsAccepted: true, pending: null, target: "listings" },
+    { label: "unfinished profile", onboarded: false, termsAccepted: false, pending: null, target: "profile" },
+    { label: "missing terms", onboarded: true, termsAccepted: false, pending: null, target: "profile" },
+    { label: "accepted terms without pending delivery", onboarded: false, termsAccepted: true, pending: null, target: "profile" },
+    { label: "pending profile delivery", onboarded: false, termsAccepted: true, pending: "pending-images" as const, target: "review" },
+    { label: "failed profile delivery", onboarded: false, termsAccepted: true, pending: "failed" as const, target: "review" },
+    { label: "rejected profile delivery", onboarded: false, termsAccepted: true, pending: "rejected" as const, target: "review" },
+    { label: "pending delivery without terms", onboarded: false, termsAccepted: false, pending: "pending-images" as const, target: "profile" },
   ])("routes a submitted login for $label to $target without automatic publication", async ({ onboarded, termsAccepted, pending, target }) => {
     const account = fixture();
     account.identity = { publicKey: "b".repeat(64), npub: "npub-existing-fixture", locked: false, keyExported: true };
     account.onboarded = onboarded;
     account.termsAccepted = termsAccepted;
-    if (pending) account.deliveries = [{ id: "pending-profile", kind: "profile", title: "Broker profile", status: "pending-images", eventId: "pending-profile", error: "Image upload pending" }];
+    if (pending) account.deliveries = [{ id: "pending-profile", kind: "profile", title: "Broker profile", status: pending, eventId: "pending-profile", error: "Approved profile needs attention" }];
     freshAccount();
     vi.mocked(api.login).mockImplementation(async () => { data = clone(account); return clone(data); });
     await open();
@@ -769,9 +801,9 @@ describe("welcome and account setup", () => {
     if (target === "listings") expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
     else {
       expect(wrapper.find(target === "review" ? ".account-heading h2" : ".profile-setup h2").text())
-        .toBe(target === "review" ? "Review & publish" : "Start with your name.");
+        .toBe(target === "review" ? translate("en", "keyTitle") : "Start with your name.");
       if (target === "profile") expect((wrapper.find('input[name="name"]').element as HTMLInputElement).value).toBe("Broker");
-      else expect(wrapper.find(".inline-warning").text()).toContain("Image upload pending");
+      else expect(wrapper.find(".inline-warning").text()).toContain("Approved profile needs attention");
     }
     expect(api.createIdentity).not.toHaveBeenCalled();
     expect(api.saveProfile).not.toHaveBeenCalled();
@@ -780,6 +812,8 @@ describe("welcome and account setup", () => {
     expect(api.publishNip05).not.toHaveBeenCalled();
     expect(api.retry).not.toHaveBeenCalled();
     expect(api.scan).not.toHaveBeenCalled();
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    expect(wrapper.find(".identity-handoff").exists()).toBe(false);
     expect(data.termsAccepted).toBe(termsAccepted);
   });
 
@@ -830,6 +864,179 @@ describe("welcome and account setup", () => {
     expect((wrapper.find('input[name="name"]').element as HTMLInputElement).value).toBe("Broker");
     expect(api.createIdentity).not.toHaveBeenCalled();
     expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe("identity handoff parent integration", () => {
+  it.each(["cancelled", "failed"] as const)("keeps a %s backup on handoff without accepting terms or publishing", async (result) => {
+    data.onboarded = false;
+    data.termsAccepted = false;
+    data.identity.keyExported = false;
+    if (result === "cancelled") vi.mocked(api.exportKey).mockResolvedValue(false);
+    else vi.mocked(api.exportKey).mockRejectedValue(new Error("Backup could not be saved"));
+    await open();
+    await profilePictureStep();
+    await button("Skip image").trigger("click");
+    await handoffButton("backup").trigger("click");
+    await flushPromises();
+    expect(api.exportKey).toHaveBeenCalledOnce();
+    expect(api.state).toHaveBeenCalledOnce();
+    expect(data.identity.keyExported).toBe(false);
+    expect(handoffButton("continue").attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".account-heading").exists()).toBe(false);
+    expect(data.termsAccepted).toBe(false);
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+  });
+
+  it.each(["unbacked", "locked", "busy"] as const)("guards the parent's handoff continue event when %s", async (blocked) => {
+    data.onboarded = false;
+    data.termsAccepted = false;
+    data.identity.keyExported = blocked !== "unbacked";
+    data.identity.locked = blocked === "locked";
+    let finish!: (saved: boolean) => void;
+    vi.mocked(api.exportKey).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    await profilePictureStep();
+    await button("Skip image").trigger("click");
+    if (blocked === "busy") await handoffButton("backup").trigger("click");
+    expect(handoffButton("continue").attributes("disabled")).toBeDefined();
+    wrapper.findComponent(IdentityHandoff).vm.$emit("continue");
+    await flushPromises();
+    expect(wrapper.findComponent(IdentityHandoff).exists()).toBe(true);
+    expect(wrapper.find(".account-heading").exists()).toBe(false);
+    expect(data.termsAccepted).toBe(false);
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    if (blocked === "busy") {
+      finish(false);
+      await flushPromises();
+    }
+  });
+
+  it("keeps explicit reveal results out of parent state, persistence, and the public approval summary", async () => {
+    data.onboarded = false;
+    data.termsAccepted = false;
+    const before = clone(data);
+    // Deliberately fake private details, returned only by the explicit reveal API.
+    const details = {
+      publicKey: data.identity.publicKey!, npub: data.identity.npub!,
+      nsec: `nsec1${"q".repeat(58)}`,
+      recoveryPhrase: Array.from({ length: 24 }, (_, index) => `fixture${String.fromCharCode(97 + index)}`).join(" "),
+    };
+    vi.mocked(api.revealIdentity).mockResolvedValue(details);
+    vi.mocked(api.saveProfile).mockImplementation(async (profile, acceptTerms) => {
+      data.profile = clone(profile);
+      data.termsAccepted = acceptTerms;
+      data.onboarded = true;
+      return clone(data);
+    });
+    const persist = vi.spyOn(Storage.prototype, "setItem");
+    await open();
+    await profilePictureStep();
+    await button("Skip image").trigger("click");
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    await handoffButton("reveal").trigger("click");
+    await flushPromises();
+    expect(api.revealIdentity).toHaveBeenCalledExactlyOnceWith(before.identity.publicKey);
+    expect(wrapper.find('[data-testid="private-key"]').text()).toBe(details.nsec);
+    expect(wrapper.findComponent(IdentityHandoff).props("identity")).toEqual(before.identity);
+    expect((wrapper.vm as unknown as { state: AppState }).state).toEqual(before);
+    expect(data).toEqual(before);
+    await publicProfileReview();
+    const summary = wrapper.find(".profile-approval-summary");
+    expect(summary.text()).toContain(before.profile!.name);
+    expect(summary.text()).toContain(before.profile!.businessName);
+    expect(summary.text()).toContain(before.profile!.website);
+    expect(summary.text()).toContain(before.identity.npub);
+    expect(wrapper.find('[data-testid="private-key"]').exists()).toBe(false);
+    expect(wrapper.html()).not.toContain(details.nsec);
+    for (const word of details.recoveryPhrase.split(" ")) expect(wrapper.html()).not.toContain(word);
+    expect(api.revealIdentity).toHaveBeenCalledOnce();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(data.termsAccepted).toBe(false);
+    await button(translate("en", "finishOnboarding")).trigger("click");
+    await flushPromises();
+    expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith({ ...before.profile, picture: null }, true, null);
+    const approved = { ...before, termsAccepted: true, onboarded: true };
+    expect((wrapper.vm as unknown as { state: AppState }).state).toEqual(approved);
+    expect(data).toEqual(approved);
+    expect(persist).not.toHaveBeenCalled();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending-images", "failed", "rejected"] as const)("resumes accepted terms with a %s profile at public review without a new publication", async (status) => {
+    data.onboarded = false;
+    data.deliveries = [{ id: "approved-profile", kind: "profile", title: "Broker profile", status, eventId: "signed-profile", error: "Approved profile needs attention" }];
+    await open();
+    expect(wrapper.find(".account-heading h2").text()).toBe(translate("en", "keyTitle"));
+    expect(wrapper.find(".profile-approval-summary").text()).toContain(data.identity.npub);
+    expect(wrapper.find(".identity-handoff").exists()).toBe(false);
+    expect(wrapper.find(".profile-setup").exists()).toBe(false);
+    expect(wrapper.findAll('.terms input[type="checkbox"]')).toHaveLength(0);
+    expect(wrapper.find(".inline-warning").text()).toContain("Approved profile needs attention");
+    expect(button(translate("en", "finishOnboarding")).element.matches(":disabled")).toBe(status !== "rejected");
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.retry).not.toHaveBeenCalled();
+  });
+
+  it.each(["unbacked", "locked", "pending", "busy"] as const)("blocks public profile approval when %s", async (blocked) => {
+    data.onboarded = false;
+    data.identity.keyExported = blocked !== "unbacked";
+    data.identity.locked = blocked === "locked";
+    data.deliveries = [{ id: "approved-profile", kind: "profile", title: "Broker profile", status: blocked === "pending" ? "failed" : "rejected", eventId: "signed-profile", error: "Profile needs attention" }];
+    let finish!: (state: AppState) => void;
+    vi.mocked(api.saveProfile).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    const approve = button(translate("en", "finishOnboarding"));
+    if (blocked === "busy") await approve.trigger("click");
+    expect(approve.attributes("disabled")).toBeDefined();
+    await approve.trigger("click");
+    expect(api.saveProfile).toHaveBeenCalledTimes(blocked === "busy" ? 1 : 0);
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.retry).not.toHaveBeenCalled();
+    if (blocked === "busy") {
+      finish(clone(data));
+      await flushPromises();
+    }
+  });
+
+  it("does not abandon pending creation automatically and abandons it only on an explicit action", async () => {
+    freshAccount();
+    data.identity.creationPending = true;
+    vi.mocked(api.abandonPendingIdentity).mockImplementation(async () => {
+      delete data.identity.creationPending;
+      return clone(data);
+    });
+    await open();
+    expect(api.abandonPendingIdentity).not.toHaveBeenCalled();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+    const abandon = wrapper.findAll("button").find((item) => /abandon/i.test(item.text()));
+    expect(abandon).toBeDefined();
+    await abandon!.trigger("click");
+    await flushPromises();
+    expect(api.abandonPendingIdentity).toHaveBeenCalledExactlyOnceWith();
+    expect(data.identity.creationPending).not.toBe(true);
+    expect(data.identity.publicKey).toBeNull();
+    expect(wrapper.find(".welcome-screen").exists()).toBe(true);
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
   });
 });
 
@@ -886,8 +1093,20 @@ describe("page heading and focus contracts", () => {
     expect(document.activeElement).toBe(wrapper.find(".profile-fields .picture-actions button:not(:disabled)").element);
     await button("Skip image").trigger("click");
     await flushPromises();
-    expectPageHeading(".account-heading h2", "Review & publish");
+    expectPageHeading(".identity-handoff h2", identityHandoffCopy("en", "heading"));
+    expect(api.revealIdentity).not.toHaveBeenCalled();
+    vi.mocked(api.exportKey).mockImplementation(async () => {
+      data.identity.keyExported = true;
+      return true;
+    });
+    await handoffButton("backup").trigger("click");
+    await flushPromises();
+    await publicProfileReview();
+    expectPageHeading(".account-heading h2", translate("en", "keyTitle"));
     await button("Back").trigger("click");
+    await flushPromises();
+    expectPageHeading(".identity-handoff h2", identityHandoffCopy("en", "heading"));
+    await handoffButton("back").trigger("click");
     await flushPromises();
     expectPageHeading(".profile-setup h2", "Start with your name.");
     expect(document.activeElement).toBe(wrapper.find('.profile-setup input[name="name"]').element);
@@ -1102,6 +1321,119 @@ describe("optional domain identity after first publishing", () => {
   });
 });
 
+describe("shared listing import parent integration", () => {
+  it.each(["first-run", "modal"] as const)("uses the same consent and source form in the %s import", async (view) => {
+    if (view === "first-run") data.onboarded = false;
+    vi.mocked(api.saveProfile).mockImplementation(async () => {
+      data.onboarded = true;
+      return clone(data);
+    });
+    vi.mocked(api.scan).mockImplementation(async () => clone(data));
+    await open();
+    if (view === "first-run") {
+      await profilePictureStep();
+      await button("Skip image").trigger("click");
+      await publicProfileReview();
+      await button(translate("en", "finishOnboarding")).trigger("click");
+      await flushPromises();
+    } else await button("Sync website").trigger("click");
+    const scope = wrapper.find(view === "first-run" ? ".import-screen > .connect-card" : ".import-modal");
+    expect(scope.find("h2").text()).toBe("Import your listings");
+    expect(scope.findComponent(ListingImport).exists()).toBe(true);
+    expect(scope.findAll("form.listing-import-form")).toHaveLength(1);
+    expect(scope.findAll('input[type="checkbox"]')).toHaveLength(1);
+    const source = scope.find('details.import-source input[name="source-url"]');
+    expect(scope.find("details.import-source").attributes("open")).toBeUndefined();
+    expect(source.element).toHaveProperty("value", "https://agency.be");
+    const consent = scope.find('input[name="consent"]');
+    expect(consent.element).toHaveProperty("checked", false);
+    const start = scope.find('button[type="submit"]');
+    expect(start.text()).toBe("Start import");
+    expect(start.attributes("disabled")).toBeDefined();
+    scope.findComponent(ListingImport).vm.$emit("submit");
+    await flushPromises();
+    expect(api.scan).not.toHaveBeenCalled();
+    expect(api.onScanProgress).not.toHaveBeenCalled();
+    await consent.setValue(true);
+    expect(start.attributes("disabled")).toBeUndefined();
+    await source.setValue("https://other-agency.be/listings");
+    expect(consent.element).toHaveProperty("checked", false);
+    expect(start.attributes("disabled")).toBeDefined();
+    await scope.find("form.listing-import-form").trigger("submit");
+    expect(api.scan).not.toHaveBeenCalled();
+    await consent.setValue(true);
+    await scope.find("form.listing-import-form").trigger("submit");
+    await flushPromises();
+    expect(api.scan).toHaveBeenCalledExactlyOnceWith("https://other-agency.be/listings", expect.any(String));
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.onPublishProgress).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+  });
+
+  it.each(["http://agency.be", "not a website", "https://"])("guards the parent submit event for invalid source %s even with consent", async (url) => {
+    await open();
+    await button("Sync website").trigger("click");
+    const importer = wrapper.findComponent(ListingImport);
+    await importer.find('input[name="source-url"]').setValue(url);
+    await importer.find('input[name="consent"]').setValue(true);
+    expect(importer.find('button[type="submit"]').attributes("disabled")).toBeDefined();
+    importer.vm.$emit("submit");
+    await flushPromises();
+    expect(api.onScanProgress).not.toHaveBeenCalled();
+    expect(api.scan).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("rejects a locked identity at the parent scan boundary", async () => {
+    data.identity.locked = true;
+    await open();
+    expect(button("Sync website").attributes("disabled")).toBeDefined();
+    // Exercise the scan guard independently of the disabled entry-point control.
+    (wrapper.vm as unknown as { openScan: () => void }).openScan();
+    await flushPromises();
+    const importer = wrapper.findComponent(ListingImport);
+    importer.vm.$emit("update:consent", true);
+    importer.vm.$emit("submit");
+    await flushPromises();
+    expect(importer.find('button[type="submit"]').attributes("disabled")).toBeDefined();
+    expect(api.onScanProgress).not.toHaveBeenCalled();
+    expect(api.scan).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("snapshots the consented source before listener registration and rejects duplicate or busy submissions", async () => {
+    let registered!: (stop: () => void) => void;
+    let finish!: (state: AppState) => void;
+    const stop = vi.fn();
+    vi.mocked(api.onScanProgress).mockReturnValue(new Promise((resolve) => { registered = resolve; }));
+    vi.mocked(api.scan).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    await beginScan();
+    expect(api.onScanProgress).toHaveBeenCalledOnce();
+    expect(api.scan).not.toHaveBeenCalled();
+    const app = wrapper.vm as unknown as { sourceUrl: string; sourceOwned: boolean; scan: () => Promise<void> };
+    await app.scan();
+    expect(api.onScanProgress).toHaveBeenCalledOnce();
+    // Simulate a model replacement while listener registration is awaiting native IPC.
+    app.sourceUrl = "https://changed-agency.be/listings";
+    await flushPromises();
+    expect(app.sourceOwned).toBe(false);
+    registered(stop);
+    await flushPromises();
+    expect(api.scan).toHaveBeenCalledExactlyOnceWith("https://agency.be", expect.any(String));
+    app.sourceOwned = true;
+    await app.scan();
+    expect(api.onScanProgress).toHaveBeenCalledOnce();
+    expect(api.scan).toHaveBeenCalledOnce();
+    finish(clone(data));
+    await flushPromises();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+  });
+});
+
 describe("real scan activity", () => {
   const progress = (
     scanId: string,
@@ -1149,7 +1481,7 @@ describe("real scan activity", () => {
     expect(url).toBe("https://agency.be");
     expect(id).toMatch(/^[a-f0-9-]{36}$/);
     expect(wrapper.find(".scan-progress").exists()).toBe(true);
-    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import your listings");
     update(
       progress("old-scan", {
         currentUrl: "https://wrong.be/ignored",
@@ -2131,8 +2463,8 @@ describe("Publish all integration", () => {
     await open();
     await profilePictureStep();
     await button("Skip image").trigger("click");
-    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) await input.setValue(true);
-    await button("Publish brokerage profile").trigger("click");
+    await publicProfileReview();
+    await button(translate("en", "finishOnboarding")).trigger("click");
     await flushPromises();
     expect(wrapper.find(".connect-card").exists()).toBe(true);
     await button("Skip for now", wrapper.find(".connect-card")).trigger("click");
@@ -2737,18 +3069,24 @@ describe("profile image approval", () => {
       return clone(data);
     });
     await open();
+    await wrapper.find('.profile-setup input[name="name"]').setValue("Draft broker");
     await profilePictureStep();
     await choosePicture();
     await wrapper.find(".profile-setup").trigger("submit");
-    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    await publicProfileReview();
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(api.saveProfile).not.toHaveBeenCalled();
     await button("Back").trigger("click");
+    expect(wrapper.findComponent(IdentityHandoff).exists()).toBe(true);
+    await handoffButton("back").trigger("click");
+    expect((wrapper.find('.profile-setup input[name="name"]').element as HTMLInputElement).value).toBe("Draft broker");
     await profilePictureStep();
     expect(wrapper.find(".picture-preview").text()).toContain("brokerage.png");
     await wrapper.find(".profile-setup").trigger("submit");
-    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) await input.setValue(true);
-    await button("Publish brokerage profile").trigger("click");
+    await publicProfileReview();
+    expect(wrapper.find(".profile-approval-summary").text()).toContain("Draft broker");
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    await button(translate("en", "finishOnboarding")).trigger("click");
     await flushPromises();
     expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith(data.profile, true, attachment.id);
     expect(wrapper.find(".connect-card").exists()).toBe(true);
@@ -2784,14 +3122,15 @@ describe("profile image approval", () => {
     await choosePicture();
     await button("Skip image").trigger("click");
     expect(api.saveProfile).not.toHaveBeenCalled();
-    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    await publicProfileReview();
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     await button("Back").trigger("click");
+    await handoffButton("back").trigger("click");
     await profilePictureStep();
     expect(wrapper.find(".picture-preview").exists()).toBe(false);
     await button("Skip image").trigger("click");
-    for (const input of wrapper.findAll('.terms input[type="checkbox"]')) await input.setValue(true);
-    await button("Publish brokerage profile").trigger("click");
+    await publicProfileReview();
+    await button(translate("en", "finishOnboarding")).trigger("click");
     await flushPromises();
     expect(api.saveProfile).toHaveBeenCalledExactlyOnceWith({ ...data.profile, picture: null }, true, null);
     expect(api.selectProfilePicture).toHaveBeenCalledOnce();
@@ -2857,7 +3196,7 @@ describe("profile image approval", () => {
     data.termsAccepted = true;
     data.deliveries = [{ id: "pending-avatar", kind: "profile", title: "Broker profile", status: "pending-images", error: "Image server refused the upload", eventId: "pending-avatar" }];
     await open();
-    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    expect(wrapper.find(".account-heading h2").text()).toBe(translate("en", "keyTitle"));
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".inline-warning").text()).toContain("Image server refused");
     expect(button("Retry approved profile").exists()).toBe(true);
@@ -2921,8 +3260,7 @@ describe("truthful profile delivery results", () => {
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     await profilePictureStep();
     await button("Skip image").trigger("click");
-    for (const input of wrapper.findAll('.terms input[type="checkbox"]'))
-      await input.setValue(true);
+    await publicProfileReview();
   }
   it("keeps failed signup delivery visible and retries its exact ID before advancing", async () => {
     vi.mocked(api.saveProfile).mockImplementation(async () => {
@@ -2937,16 +3275,16 @@ describe("truthful profile delivery results", () => {
       return clone(data);
     });
     await onboarding();
-    await button("Publish brokerage profile").trigger("click");
+    await button(translate("en", "finishOnboarding")).trigger("click");
     await flushPromises();
     expect(wrapper.find(".inline-warning").text()).toContain("Relay disconnected");
-    expect(button("Publish brokerage profile").attributes("disabled")).toBeDefined();
+    expect(button(translate("en", "finishOnboarding")).attributes("disabled")).toBeDefined();
     expect(wrapper.find(".connect-card").exists()).toBe(false);
     await button("Retry approved profile").trigger("click");
     await flushPromises();
     expect(api.retry).toHaveBeenCalledExactlyOnceWith(["profile-event"]);
     expect(api.saveProfile).toHaveBeenCalledOnce();
-    expect(wrapper.find(".connect-card h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".import-screen > .connect-card h2").text()).toBe("Import your listings");
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".connect-card").exists()).toBe(true);
   });
@@ -2956,12 +3294,12 @@ describe("truthful profile delivery results", () => {
       return clone(data);
     });
     await onboarding();
-    await button("Publish brokerage profile").trigger("click");
+    await button(translate("en", "finishOnboarding")).trigger("click");
     await flushPromises();
     expect(wrapper.find(".inline-warning").text()).toContain("Profile refused by relay");
     expect(wrapper.find(".inline-warning").text()).toContain("Review the reason");
     expect(wrapper.find(".inline-warning button").exists()).toBe(false);
-    expect(button("Publish brokerage profile").attributes("disabled")).toBeUndefined();
+    expect(button(translate("en", "finishOnboarding")).attributes("disabled")).toBeUndefined();
     expect(wrapper.find(".connect-card").exists()).toBe(false);
     expect(api.retry).not.toHaveBeenCalled();
   });

@@ -17,6 +17,9 @@ export const en = {
   profileRetried: "Approved profile delivered. Further edits still need your approval.",
   getStarted: "Get started",
   createIdentityHelp: "Create a new identity key on this device. Nothing is published until you approve.",
+  pendingCreationHelp: "An earlier identity key creation did not finish. Retry Get started, import your original backup, or abandon only that unfinished attempt. Existing identities are not removed.",
+  abandonCreation: "Abandon unfinished creation",
+  acceptTermsNotice: "Choosing Accept terms & publish profile accepts the statements below and publishes the public profile shown above.",
   language: "Language",
   appTag: "A simpler way to publish property.",
   splashTitle: "Your listings.\nYour signature.",
@@ -45,7 +48,7 @@ export const en = {
   identity: "Identity key",
   brokerage: "Public profile",
   finish: "Review & publish",
-  step: "Step {n} of 2",
+  step: "Step {n} of 3",
   identityTitle: "Use an existing identity key",
   identityBody:
     "Enter your nsec or 24 recovery words to use your existing identity key locally on this device.",
@@ -69,9 +72,10 @@ export const en = {
   scanWebsite: "Website URL to scan",
   phone: "Public phone number",
   picture: "Public logo / image URL (optional)",
-  keyTitle: "Review & publish",
+  keyTitle: "Review your public profile",
   keyBody:
-    "Save the private key before continuing. This text file is not encrypted. Anyone who has it can publish as your brokerage.",
+    "Check your public profile details below before accepting the terms and publishing your profile.",
+  reviewPublicProfile: "Review your public profile",
   saveKey: "Save private key .txt",
   keySaved: "Key file saved",
   termsAsIs:
@@ -83,13 +87,13 @@ export const en = {
   officialLicense: "Read the official CC0 1.0 terms",
   keyNotPublic:
     "Your private key file is never uploaded and is not covered by CC0.",
-  finishOnboarding: "Publish brokerage profile",
+  finishOnboarding: "Accept terms & publish profile",
   publicProfileNote:
     "Your profile is published to {relay}. Listings are published only after a separate approval.",
-  connectTitle: "Import Listing Scan",
+  connectTitle: "Import your listings",
   connectBody:
-    "Pull listings from your website, or skip this step and load your existing Nostr listings.",
-  pullListings: "Pull listings",
+    "Import listings from your website and review them before publishing. Skip to load your own Nostr listings.",
+  pullListings: "Start import",
   skip: "Skip for now",
   ownWebsite:
     "I own or legally control this website and can publish its content under CC0.",
@@ -139,7 +143,7 @@ export const en = {
   incompleteScan: "Scan incomplete. Some pages need attention.",
   scanCounts: "{checked} / {found} pages checked · {listings} listing pages",
   scanErrors: "View page errors",
-  scanTitle: "Import Listing Scan",
+  scanTitle: "Import your listings",
   scanSubtitle:
     "Following real crawl activity. Nothing is published during a scan.",
   scanStarting: "Preparing the scan",
@@ -293,6 +297,9 @@ export const messages: Record<Language, Record<Message, string>> = {
     profileRetried: "Het goedgekeurde profiel is afgeleverd. Verdere wijzigingen vereisen nog je goedkeuring.",
     getStarted: "Aan de slag",
     createIdentityHelp: "Met Aan de slag maak je een nieuwe identiteitssleutel op dit apparaat aan; er wordt niets gepubliceerd voordat je toestemming geeft.",
+    pendingCreationHelp: "Een eerdere aanmaak van een identiteitssleutel is niet voltooid. Probeer Aan de slag opnieuw, importeer je oorspronkelijke back-up of laat alleen die onvoltooide poging vervallen. Bestaande identiteiten worden niet verwijderd.",
+    abandonCreation: "Onvoltooide aanmaak laten vervallen",
+    acceptTermsNotice: "Met Voorwaarden accepteren en profiel publiceren accepteer je de onderstaande verklaringen en publiceer je het hierboven getoonde openbare profiel.",
     language: "Taal",
     appTag: "Een eenvoudigere manier om vastgoed te publiceren.",
     splashTitle: "Jouw advertenties.\nJouw handtekening.",
@@ -323,7 +330,7 @@ export const messages: Record<Language, Record<Message, string>> = {
     identity: "Identiteitssleutel",
     brokerage: "Openbaar profiel",
     finish: "Controleren en publiceren",
-    step: "Stap {n} van 2",
+    step: "Stap {n} van 3",
     identityTitle: "Een bestaande identiteitssleutel gebruiken",
     identityBody:
       "Voer je nsec of 24 herstelwoorden in om je bestaande identiteitssleutel lokaal op dit apparaat te gebruiken.",
@@ -347,9 +354,10 @@ export const messages: Record<Language, Record<Message, string>> = {
     scanWebsite: "Website-URL om te scannen",
     phone: "Openbaar telefoonnummer",
     picture: "URL van openbaar logo / afbeelding (optioneel)",
-    keyTitle: "Controleren en publiceren",
+    keyTitle: "Controleer je openbare profiel",
     keyBody:
-      "Sla je privésleutel op voordat je doorgaat. Dit tekstbestand is niet versleuteld. Iedereen die het heeft, kan namens je makelaarskantoor publiceren.",
+      "Controleer hieronder je openbare profielgegevens voordat je de voorwaarden accepteert en je profiel publiceert.",
+    reviewPublicProfile: "Controleer je openbare profiel",
     saveKey: "Privésleutel opslaan als .txt",
     keySaved: "Sleutelbestand opgeslagen",
     termsAsIs:
@@ -361,13 +369,13 @@ export const messages: Record<Language, Record<Message, string>> = {
     officialLicense: "Lees de officiële CC0 1.0-voorwaarden",
     keyNotPublic:
       "Je privésleutelbestand wordt nooit geüpload en valt niet onder CC0.",
-    finishOnboarding: "Makelaarsprofiel publiceren",
+    finishOnboarding: "Voorwaarden accepteren en profiel publiceren",
     publicProfileNote:
       "Je profiel wordt gepubliceerd op {relay}. Advertenties worden pas na een afzonderlijke goedkeuring gepubliceerd.",
-    connectTitle: "Advertenties importeren en scannen",
+    connectTitle: "Importeer je advertenties",
     connectBody:
-      "Haal advertenties op van je website, of sla deze stap over en laad je bestaande Nostr-advertenties.",
-    pullListings: "Advertenties ophalen",
+      "Importeer advertenties van je website en controleer ze voordat je publiceert. Sla deze stap over om je eigen Nostr-advertenties te laden.",
+    pullListings: "Import starten",
     skip: "Voorlopig overslaan",
     ownWebsite:
       "Ik bezit deze website of heb er rechtmatig zeggenschap over en mag de inhoud ervan onder CC0 publiceren.",
@@ -419,7 +427,7 @@ export const messages: Record<Language, Record<Message, string>> = {
     scanCounts:
       "{checked} / {found} pagina’s gecontroleerd · {listings} advertentiepagina’s",
     scanErrors: "Paginafouten bekijken",
-    scanTitle: "Advertenties importeren en scannen",
+    scanTitle: "Importeer je advertenties",
     scanSubtitle:
       "Volg de daadwerkelijke scanactiviteit. Tijdens een scan wordt niets gepubliceerd.",
     scanStarting: "Scan voorbereiden",
@@ -571,6 +579,9 @@ export const messages: Record<Language, Record<Message, string>> = {
     profileRetried: "Le profil approuvé a été transmis. Les nouvelles modifications nécessitent encore votre approbation.",
     getStarted: "Commencer",
     createIdentityHelp: "Commencer crée une nouvelle clé d’identité sur cet appareil ; rien n’est publié sans votre approbation.",
+    pendingCreationHelp: "Une création précédente de clé d’identité n’a pas abouti. Réessayez Commencer, importez votre sauvegarde originale ou abandonnez uniquement cette tentative inachevée. Les identités existantes ne sont pas supprimées.",
+    abandonCreation: "Abandonner la création inachevée",
+    acceptTermsNotice: "En choisissant Accepter les conditions et publier le profil, vous acceptez les déclarations ci-dessous et publiez le profil public présenté ci-dessus.",
     language: "Langue",
     appTag: "Une façon plus simple de publier vos biens immobiliers.",
     splashTitle: "Vos annonces.\nVotre signature.",
@@ -602,7 +613,7 @@ export const messages: Record<Language, Record<Message, string>> = {
     identity: "Clé d’identité",
     brokerage: "Profil public",
     finish: "Vérifier et publier",
-    step: "Étape {n} sur 2",
+    step: "Étape {n} sur 3",
     identityTitle: "Utiliser une clé d’identité existante",
     identityBody:
       "Saisissez votre nsec ou vos 24 mots de récupération pour utiliser votre clé d’identité existante localement sur cet appareil.",
@@ -626,9 +637,10 @@ export const messages: Record<Language, Record<Message, string>> = {
     scanWebsite: "URL du site web à analyser",
     phone: "Numéro de téléphone public",
     picture: "URL du logo / de l’image publique (facultative)",
-    keyTitle: "Vérifier et publier",
+    keyTitle: "Vérifiez votre profil public",
     keyBody:
-      "Enregistrez votre clé privée avant de continuer. Ce fichier texte n’est pas chiffré. Toute personne qui le possède peut publier au nom de votre agence.",
+      "Vérifiez ci-dessous les informations de votre profil public avant d’accepter les conditions et de publier votre profil.",
+    reviewPublicProfile: "Vérifiez votre profil public",
     saveKey: "Enregistrer la clé privée en .txt",
     keySaved: "Fichier de clé enregistré",
     termsAsIs:
@@ -640,13 +652,13 @@ export const messages: Record<Language, Record<Message, string>> = {
     officialLicense: "Lire les conditions officielles de CC0 1.0",
     keyNotPublic:
       "Le fichier de votre clé privée n’est jamais téléversé et n’est pas couvert par CC0.",
-    finishOnboarding: "Publier le profil de l’agence",
+    finishOnboarding: "Accepter les conditions et publier le profil",
     publicProfileNote:
       "Votre profil est publié sur {relay}. Les annonces ne sont publiées qu’après une approbation distincte.",
-    connectTitle: "Importer et analyser les annonces",
+    connectTitle: "Importez vos annonces",
     connectBody:
-      "Récupérez les annonces de votre site web, ou passez cette étape et chargez vos annonces Nostr existantes.",
-    pullListings: "Récupérer les annonces",
+      "Importez les annonces de votre site web et vérifiez-les avant de publier. Passez cette étape pour charger vos propres annonces Nostr.",
+    pullListings: "Démarrer l’import",
     skip: "Passer pour le moment",
     ownWebsite:
       "Ce site web m’appartient ou je le contrôle légalement, et je peux publier son contenu sous CC0.",
@@ -699,7 +711,7 @@ export const messages: Record<Language, Record<Message, string>> = {
     scanCounts:
       "{checked} / {found} pages vérifiées · {listings} pages d’annonces",
     scanErrors: "Voir les erreurs des pages",
-    scanTitle: "Importer et analyser les annonces",
+    scanTitle: "Importez vos annonces",
     scanSubtitle:
       "Suivez l’activité réelle d’exploration. Rien n’est publié pendant une analyse.",
     scanStarting: "Préparation de l’analyse",
@@ -851,6 +863,9 @@ export const messages: Record<Language, Record<Message, string>> = {
     profileRetried: "Das freigegebene Profil wurde zugestellt. Weitere Änderungen benötigen noch Ihre Freigabe.",
     getStarted: "Loslegen",
     createIdentityHelp: "Loslegen erstellt einen neuen Identitätsschlüssel auf diesem Gerät; nichts wird ohne deine Freigabe veröffentlicht.",
+    pendingCreationHelp: "Eine frühere Erstellung eines Identitätsschlüssels wurde nicht abgeschlossen. Versuche Loslegen erneut, importiere deine ursprüngliche Sicherung oder verwirf nur diesen unvollständigen Versuch. Bestehende Identitäten werden nicht entfernt.",
+    abandonCreation: "Unvollständige Erstellung verwerfen",
+    acceptTermsNotice: "Mit Bedingungen akzeptieren und Profil veröffentlichen akzeptierst du die folgenden Erklärungen und veröffentlichst das oben angezeigte öffentliche Profil.",
     language: "Sprache",
     appTag: "Immobilien einfacher veröffentlichen.",
     splashTitle: "Deine Angebote.\nDeine Unterschrift.",
@@ -881,7 +896,7 @@ export const messages: Record<Language, Record<Message, string>> = {
     identity: "Identitätsschlüssel",
     brokerage: "Öffentliches Profil",
     finish: "Prüfen & veröffentlichen",
-    step: "Schritt {n} von 2",
+    step: "Schritt {n} von 3",
     identityTitle: "Vorhandenen Identitätsschlüssel verwenden",
     identityBody:
       "Gib deinen nsec oder deine 24 Wiederherstellungswörter ein, um deinen vorhandenen Identitätsschlüssel lokal auf diesem Gerät zu verwenden.",
@@ -905,9 +920,10 @@ export const messages: Record<Language, Record<Message, string>> = {
     scanWebsite: "URL der zu scannenden Website",
     phone: "Öffentliche Telefonnummer",
     picture: "URL des öffentlichen Logos / Bildes (optional)",
-    keyTitle: "Prüfen und veröffentlichen",
+    keyTitle: "Prüfe dein öffentliches Profil",
     keyBody:
-      "Speichere deinen privaten Schlüssel, bevor du fortfährst. Diese Textdatei ist nicht verschlüsselt. Jeder, der sie besitzt, kann im Namen deines Maklerbüros veröffentlichen.",
+      "Prüfe unten deine öffentlichen Profilangaben, bevor du die Bedingungen akzeptierst und dein Profil veröffentlichst.",
+    reviewPublicProfile: "Prüfe dein öffentliches Profil",
     saveKey: "Privaten Schlüssel als .txt speichern",
     keySaved: "Schlüsseldatei gespeichert",
     termsAsIs:
@@ -919,13 +935,13 @@ export const messages: Record<Language, Record<Message, string>> = {
     officialLicense: "Offizielle CC0-1.0-Bedingungen lesen",
     keyNotPublic:
       "Deine private Schlüsseldatei wird niemals hochgeladen und fällt nicht unter CC0.",
-    finishOnboarding: "Maklerprofil veröffentlichen",
+    finishOnboarding: "Bedingungen akzeptieren und Profil veröffentlichen",
     publicProfileNote:
       "Dein Profil wird auf {relay} veröffentlicht. Angebote werden erst nach einer gesonderten Freigabe veröffentlicht.",
-    connectTitle: "Angebote importieren und scannen",
+    connectTitle: "Importiere deine Angebote",
     connectBody:
-      "Rufe Angebote von deiner Website ab oder überspringe diesen Schritt und lade deine vorhandenen Nostr-Angebote.",
-    pullListings: "Angebote abrufen",
+      "Importiere Angebote von deiner Website und prüfe sie vor der Veröffentlichung. Überspringe diesen Schritt, um deine eigenen Nostr-Angebote zu laden.",
+    pullListings: "Import starten",
     skip: "Vorerst überspringen",
     ownWebsite:
       "Diese Website gehört mir oder ich verfüge rechtmäßig über sie und darf ihre Inhalte unter CC0 veröffentlichen.",
@@ -978,7 +994,7 @@ export const messages: Record<Language, Record<Message, string>> = {
     scanCounts:
       "{checked} / {found} Seiten geprüft · {listings} Angebotsseiten",
     scanErrors: "Seitenfehler anzeigen",
-    scanTitle: "Angebote importieren und scannen",
+    scanTitle: "Importiere deine Angebote",
     scanSubtitle:
       "Verfolge die tatsächliche Scanaktivität. Während eines Scans wird nichts veröffentlicht.",
     scanStarting: "Scan wird vorbereitet",

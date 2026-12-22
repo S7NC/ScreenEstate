@@ -138,6 +138,12 @@ export interface ScanProgress {
   message: string;
   lastError: string | null;
 }
+export interface IdentityReveal {
+  publicKey: string;
+  npub: string;
+  nsec: string;
+  recoveryPhrase: string | null;
+}
 export interface AppState {
   languageChosen: boolean;
   nip05: Nip05State;
@@ -146,6 +152,7 @@ export interface AppState {
     npub: string | null;
     locked: boolean;
     keyExported: boolean;
+    creationPending?: boolean;
   };
   profile: Profile | null;
   settings: Settings;

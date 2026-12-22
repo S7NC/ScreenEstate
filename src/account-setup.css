@@ -5,6 +5,53 @@
   border-radius: 8px;
   box-shadow: none;
 }
+.onboarding .handoff-card {
+  max-width: 760px;
+  margin-inline: auto;
+}
+.onboarding .profile-approval-card {
+  max-width: 820px;
+  margin-inline: auto;
+}
+.profile-approval-summary {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 20px 28px;
+  margin: 0 0 28px;
+}
+.profile-approval-summary > div {
+  min-width: 0;
+}
+.profile-approval-summary .wide {
+  grid-column: 1 / -1;
+}
+.profile-approval-summary dt {
+  margin-bottom: 5px;
+  color: #5b6257;
+  font-size: 12px;
+}
+.profile-approval-summary dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.profile-approval-picture {
+  display: block;
+  width: 72px;
+  height: 72px;
+  object-fit: contain;
+}
+.approval-consent-note {
+  margin-bottom: 8px;
+  font-weight: 600;
+  font-size: 13px;
+  line-height: 1.65;
+}
+.account-body .terms .terms-statement {
+  border-bottom: 1px solid #e8ebe5;
+  padding-block: 14px;
+  font-size: 13px;
+  line-height: 1.7;
+}
 .account-heading {
   display: flex;
   align-items: flex-start;
@@ -181,6 +228,9 @@
   }
 }
 @media (max-width: 440px) {
+  .profile-approval-summary {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .account-heading,
   .account-body {
     padding: 20px 16px;

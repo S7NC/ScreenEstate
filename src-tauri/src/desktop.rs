@@ -1,6 +1,6 @@
 use crate::{
-    AppState, Approval, Listing, PictureAttachment, Profile, PublishPhase, PublishProgress,
-    PublishResponse, ScanPhase, ScanProgress, Settings, Store,
+    AppState, Approval, IdentityReveal, Listing, PictureAttachment, Profile, PublishPhase,
+    PublishProgress, PublishResponse, ScanPhase, ScanProgress, Settings, Store,
 };
 use std::{
     path::PathBuf,
@@ -155,6 +155,10 @@ async fn create_identity(backend: State<'_, Backend>) -> Result<AppState, String
     work(backend, Store::create_identity).await
 }
 #[tauri::command]
+async fn abandon_pending_identity(backend: State<'_, Backend>) -> Result<AppState, String> {
+    work(backend, Store::abandon_pending_identity).await
+}
+#[tauri::command]
 async fn login_identity(
     secret: String,
     passphrase: String,
@@ -169,30 +173,73 @@ async fn unlock_identity(backend: State<'_, Backend>) -> Result<AppState, String
     work(backend, Store::unlock_identity).await
 }
 #[tauri::command]
-async fn export_key(app: tauri::AppHandle, backend: State<'_, Backend>) -> Result<bool, String> {
-    // The WebView never chooses a filesystem path and never receives key material.
-    let (send, receive) = std::sync::mpsc::channel();
-    app.dialog()
-        .file()
-        .set_title("Export private key - keep this file private")
-        .add_filter("Private key text file", &["txt"])
-        .set_file_name("screen-estate-key.txt")
-        .save_file(move |path| {
-            let _ = send.send(path);
-        });
+async fn reveal_identity(
+    public_key: String,
+    window: WebviewWindow,
+    backend: State<'_, Backend>,
+) -> Result<IdentityReveal, String> {
+    check_reveal_window(&window)?;
     work(backend, move |store| {
-        let Some(path) = receive
-            .recv()
-            .map_err(|_| crate::fail("Save dialog closed unexpectedly"))?
-        else {
-            return Ok(false);
-        };
-        let path = path
-            .into_path()
-            .map_err(|_| crate::fail("Choose a local file for the key export"))?;
-        store.export_to(&path)
+        check_reveal_window(&window).map_err(crate::fail)?;
+        let reveal = store.reveal_identity(&public_key)?;
+        check_reveal_window(&window).map_err(crate::fail)?;
+        Ok(reveal)
     })
     .await
+}
+
+fn trusted_identity_origin(url: &url::Url) -> bool {
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    match (url.scheme(), url.host_str(), url.port()) {
+        ("tauri", Some("localhost"), None) | ("http" | "https", Some("tauri.localhost"), None) => {
+            true
+        }
+        #[cfg(dev)]
+        ("http", Some("localhost"), Some(1420)) => true,
+        _ => false,
+    }
+}
+
+fn check_reveal_window(window: &WebviewWindow) -> Result<(), String> {
+    if window.label() != "main"
+        || !window.url().is_ok_and(|url| trusted_identity_origin(&url))
+        || !window.is_focused().unwrap_or(false)
+    {
+        return Err("Private identity details require the focused local main window".into());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn export_key(app: tauri::AppHandle, backend: State<'_, Backend>) -> Result<bool, String> {
+    let store = Arc::clone(&backend.0);
+    tauri::async_runtime::spawn_blocking(move || {
+        Store::export_key_shared(&store, || {
+            // The WebView never chooses a filesystem path or receives backup contents.
+            let (send, receive) = std::sync::mpsc::channel();
+            app.dialog()
+                .file()
+                .set_title("Export private key - keep this file private")
+                .add_filter("Private key text file", &["txt"])
+                .set_file_name("screen-estate-key.txt")
+                .save_file(move |path| {
+                    let _ = send.send(path);
+                });
+            receive
+                .recv()
+                .map_err(|_| crate::fail("Save dialog closed unexpectedly"))?
+                .map(|path| {
+                    path.into_path()
+                        .map_err(|_| crate::fail("Choose a local file for the key export"))
+                })
+                .transpose()
+        })
+        .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Private backup task could not finish".to_owned())?
 }
 #[tauri::command]
 async fn select_profile_picture(
@@ -519,8 +566,10 @@ pub fn run() {
             cancel_local_ai_download,
             remove_local_ai,
             create_identity,
+            abandon_pending_identity,
             login_identity,
             unlock_identity,
+            reveal_identity,
             export_key,
             select_profile_picture,
             save_profile,
@@ -553,6 +602,37 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identity_reveal_origin_allowlist_is_local_and_exact() {
+        for trusted in [
+            "tauri://localhost/index.html",
+            "http://tauri.localhost/",
+            "https://tauri.localhost/",
+        ] {
+            assert!(trusted_identity_origin(&url::Url::parse(trusted).unwrap()));
+        }
+        for untrusted in [
+            "https://example.com/",
+            "https://tauri.localhost.example.com/",
+            "https://tauri.localhost:1420/",
+            "tauri://other/",
+            "file:///index.html",
+            "http://127.0.0.1:1420/",
+            "http://localhost:1421/",
+            "https://localhost:1420/",
+            "http://username:password@tauri.localhost/",
+            "http://username@localhost:1420/",
+        ] {
+            assert!(!trusted_identity_origin(
+                &url::Url::parse(untrusted).unwrap()
+            ));
+        }
+        assert_eq!(
+            trusted_identity_origin(&url::Url::parse("http://localhost:1420/").unwrap()),
+            cfg!(dev)
+        );
+    }
 
     #[test]
     fn scan_admission_rejects_overlap_before_engine_initialization() {

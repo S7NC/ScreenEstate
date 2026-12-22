@@ -1,0 +1,230 @@
+.identity-handoff {
+  box-sizing: border-box;
+  width: 100%;
+  max-width: 760px;
+  min-width: 0;
+  margin: 0 auto;
+  padding: 32px;
+  background: #fffcf7;
+  color: #242820;
+  font-family: inherit;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+.identity-handoff *,
+.identity-handoff *::before,
+.identity-handoff *::after {
+  box-sizing: border-box;
+  min-width: 0;
+}
+
+.identity-handoff .identity-handoff-eyebrow {
+  margin: 0 0 14px;
+  color: #606151;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.identity-handoff h2 {
+  margin: 0;
+  font-family: var(--font-editorial);
+  font-size: clamp(30px, 4vw, 42px);
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  line-height: 1.15;
+}
+
+.identity-handoff h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.identity-handoff h4 {
+  margin: 22px 0 8px;
+  color: #464e3d;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.identity-handoff p {
+  margin: 10px 0 16px;
+  color: #606151;
+  font-size: 13px;
+}
+
+.identity-handoff-header > p:last-child {
+  margin: 16px 0 28px;
+  font-size: 14px;
+}
+
+.identity-handoff-public,
+.identity-handoff-private,
+.identity-handoff-backup {
+  margin-top: 24px;
+  border-top: 1px solid #e6e1d7;
+  padding-top: 24px;
+}
+
+.identity-handoff .identity-handoff-key {
+  display: block;
+  max-width: 100%;
+  margin: 12px 0 16px;
+  border: 1px solid #dadccf;
+  border-radius: 6px;
+  padding: 14px;
+  background: #f0f2e9;
+  color: #343c2c;
+  font-family: var(--font-mono, monospace);
+  font-size: 13px;
+  line-height: 1.7;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.identity-handoff .identity-handoff-mask {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 0 0 16px;
+  border: 1px dashed #d7d9cc;
+  border-radius: 6px;
+  padding: 14px;
+  background: #f5f4ed;
+}
+
+.identity-handoff-mask > span:first-child {
+  letter-spacing: 0.12em;
+  user-select: none;
+}
+
+.identity-handoff .identity-handoff-words {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin: 0 0 20px;
+  padding: 0;
+  list-style: none;
+  user-select: text;
+}
+
+.identity-handoff-words > li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  border: 1px solid #dadccf;
+  border-radius: 5px;
+  padding: 9px 10px;
+  background: #f0f2e9;
+  color: #343c2c;
+  font-family: var(--font-mono, monospace);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.identity-handoff-words > li > span {
+  flex-shrink: 0;
+  color: #686e5c;
+  font-size: 11px;
+}
+
+.identity-handoff button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  max-width: 100%;
+  min-height: 44px;
+  border: 1px solid #cbd0bd;
+  border-radius: 7px;
+  padding: 10px 16px;
+  background: transparent;
+  color: #343c2c;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.identity-handoff button:hover:not(:disabled) {
+  background: #eeeee3;
+}
+
+.identity-handoff button:focus-visible {
+  outline: 2px solid #697751;
+  outline-offset: 3px;
+}
+
+.identity-handoff button:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.identity-handoff .identity-handoff-save {
+  background: #e8ecdf;
+}
+
+.identity-handoff .identity-handoff-warning {
+  border-left: 3px solid #9a7a43;
+  padding: 4px 0 4px 14px;
+  color: #6b512b;
+}
+
+.identity-handoff .identity-handoff-error {
+  color: #8e3f31;
+}
+
+.identity-handoff .identity-handoff-timeout,
+.identity-handoff-footer > p {
+  font-size: 12px;
+}
+
+.identity-handoff-footer {
+  display: block;
+  margin: 28px 0 0;
+  border-top: 1px solid #e6e1d7;
+  padding: 24px 0 0;
+}
+
+.identity-handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.identity-handoff-actions > .identity-handoff-next {
+  flex: 1;
+  justify-content: space-between;
+  border-color: #48583b;
+  background: #48583b;
+  color: #fffdf8;
+}
+
+.identity-handoff-actions > .identity-handoff-next:hover:not(:disabled) {
+  background: #36452c;
+}
+
+@media (max-width: 540px) {
+  .identity-handoff {
+    padding: 24px 20px;
+  }
+
+  .identity-handoff .identity-handoff-words {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 380px) {
+  .identity-handoff-actions > .identity-handoff-next {
+    flex-basis: 100%;
+  }
+}

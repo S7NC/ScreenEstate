@@ -1323,13 +1323,202 @@ test("unknown property details can be saved and published without a completion c
   await page.evaluate(() => (window as any).__publishControl.finish());
 });
 
+test("first-run import is centered and compact after explicit profile publication", async ({ page }) => {
+  await page.goto("/");
+  await page.evaluate(() => {
+    const state = (window as any).__fixtureControl.state as AppState;
+    state.onboarded = false;
+    state.termsAccepted = false;
+  });
+  await page.getByRole("button", { name: "Refresh from Nostr", exact: true }).click();
+  await page.locator(".topbar .wordmark").click();
+  await page.getByRole("button", { name: "Continue", exact: true }).click();
+  const setup = page.locator(".profile-setup");
+  for (const field of ["name", "business", "website"]) {
+    await expect(setup.locator(`input[name="${field}"]`)).toHaveValue(/\S/);
+    await setup.getByRole("button", { name: "Continue", exact: true }).click();
+  }
+  await setup.getByRole("button", { name: "Skip image", exact: true }).click();
+  await page.locator(".identity-handoff").getByRole("button", { name: "Continue to public review", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Review your public profile", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "save_profile"))).toEqual([]);
+  await page.getByRole("button", { name: "Accept terms & publish profile", exact: true }).click();
+  const screen = page.locator(".import-screen");
+  const card = screen.locator(".connect-card");
+  const source = card.locator("details.import-source");
+  const website = source.locator('input[name="source-url"]');
+  const consent = card.getByRole("checkbox");
+  const start = card.getByRole("button", { name: "Start import", exact: true });
+  await expectContext(page, card.getByRole("heading", { name: "Import your listings", exact: true }));
+  await expect(source).not.toHaveAttribute("open");
+  await expect(source.locator(".import-source-domain")).toHaveText("agency.be");
+  await expect(website).toHaveValue("https://agency.be");
+  await expect(website).toBeHidden();
+  await expect(consent).toHaveCount(1);
+  await expect(consent).not.toBeChecked();
+  await expect(start).toBeDisabled();
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    await expectNoHorizontalOverflow(screen);
+    await expectNoHorizontalOverflow(card);
+    await expectNoHorizontalOverflow(page.locator("html"));
+    const container = (await screen.boundingBox())!;
+    const bounds = (await card.boundingBox())!;
+    expect(bounds.width).toBeLessThanOrEqual(560);
+    expect(Math.abs(bounds.x + bounds.width / 2 - container.x - container.width / 2)).toBeLessThanOrEqual(1);
+    expect(Math.abs(bounds.y + bounds.height / 2 - container.y - container.height / 2)).toBeLessThanOrEqual(1);
+  }
+  await consent.check();
+  await expect(start).toBeEnabled();
+  await source.locator(":scope > summary").click();
+  await website.fill("https://agency.be/first-import");
+  await expect(consent).not.toBeChecked();
+  await expect(start).toBeDisabled();
+  await consent.check();
+  await start.click();
+  await expect(page.locator(".scan-progress")).toBeVisible();
+  const scans = await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "scan_website"));
+  expect(scans).toHaveLength(1);
+  expect(scans[0].args.url).toBe("https://agency.be/first-import");
+  await page.evaluate(() => (window as any).__scanControl.finish());
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  expect(await page.evaluate(() => (window as any).__published)).toEqual([]);
+});
+
+test("sync import keeps its source collapsed and editable, resetting consent before scanning the approved URL", async ({ page }) => {
+  await page.goto("/");
+  const before = await page.evaluate(() => structuredClone((window as any).__fixtureControl.state.profile));
+  await page.getByRole("button", { name: "Sync website", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  const form = dialog.locator("form.listing-import-form");
+  const source = form.locator("details.import-source");
+  const website = source.locator('input[name="source-url"]');
+  const consent = form.getByRole("checkbox");
+  const start = form.getByRole("button", { name: "Start import", exact: true });
+  await expect(dialog.getByRole("heading", { name: "Import your listings", exact: true })).toBeVisible();
+  await expect(source).not.toHaveAttribute("open");
+  await expect(source.locator(".import-source-domain")).toHaveText("agency.be");
+  await expect(website).toHaveValue("https://agency.be");
+  await expect(website).toBeHidden();
+  await expect(consent).toHaveCount(1);
+  await expect(consent).toHaveAttribute("required", "");
+  await expect(start).toBeDisabled();
+  await form.evaluate((form) => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+  expect(await page.evaluate(() => (window as any).__scanControl.listeners())).toBe(0);
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "scan_website"))).toEqual([]);
+  await consent.check();
+  await expect(start).toBeEnabled();
+  await source.locator(":scope > summary").click();
+  await expect(website).toBeVisible();
+  await expect(website).toHaveAttribute("required", "");
+  await website.fill("https://other-agency.be/listings?category=homes");
+  await expect(source.locator(".import-source-domain")).toHaveText("other-agency.be");
+  await expect(source.locator("summary")).not.toContainText("category=homes");
+  await expect(consent).not.toBeChecked();
+  await expect(start).toBeDisabled();
+  await consent.check();
+  await website.fill("https://other-agency.be:443/approved?category=homes");
+  await expect(consent).not.toBeChecked();
+  await expect(start).toBeDisabled();
+  await consent.check();
+  await form.evaluate((form) => {
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  });
+  await expect(page.locator(".scan-progress")).toBeVisible();
+  const scans = await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "scan_website"));
+  expect(scans).toHaveLength(1);
+  expect(scans[0].args.url).toBe("https://other-agency.be:443/approved?category=homes");
+  expect(scans[0].args.scanId).toMatch(/^[\da-f-]{36}$/);
+  expect(await page.evaluate(() => (window as any).__fixtureControl.state.profile)).toEqual(before);
+  await page.evaluate(() => (window as any).__scanControl.finish());
+  await expect(dialog).toHaveCount(0);
+  await page.getByRole("button", { name: "Sync website", exact: true }).click();
+  await expect(dialog.getByRole("checkbox")).not.toBeChecked();
+  await expect(dialog.getByRole("button", { name: "Start import", exact: true })).toBeDisabled();
+  await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["save_profile", "publish_nip05", "publish_changes"].includes(command)))).toEqual([]);
+});
+
+for (const url of ["not a URL", "http://agency.be", "https://agency.local", "https://127.0.0.1", "https://agency.be:8443", "https://user@agency.be", "https://agency.be/#top"]) {
+  test(`invalid import source opens automatically and cannot start even with consent: ${url}`, async ({ page }) => {
+    await page.goto("/");
+    await page.getByRole("button", { name: "Sync website", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    const source = dialog.locator("details.import-source");
+    const website = source.locator('input[name="source-url"]');
+    const consent = dialog.getByRole("checkbox");
+    const start = dialog.getByRole("button", { name: "Start import", exact: true });
+    await source.locator(":scope > summary").click();
+    await website.fill(url);
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    await page.getByRole("button", { name: "Sync website", exact: true }).click();
+    await expect(source).toHaveAttribute("open");
+    await expect(website).toBeVisible();
+    await expect(website).toHaveAttribute("aria-invalid", "true");
+    await expect(dialog.getByRole("alert")).toContainText("Enter a public HTTPS website");
+    await consent.check();
+    await expect(start).toBeDisabled();
+    await source.locator(":scope > summary").click();
+    await expect(source).not.toHaveAttribute("open");
+    await dialog.locator("form").evaluate((form) => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await expect(source).toHaveAttribute("open");
+    await expect(website).toBeFocused();
+    expect(await page.evaluate(() => (window as any).__scanControl.listeners())).toBe(0);
+    expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "scan_website"))).toEqual([]);
+    await website.fill("https://agency.be:443/listings?category=homes");
+    await expect(dialog.getByRole("alert")).toHaveCount(0);
+    await expect(website).not.toHaveAttribute("aria-invalid");
+    await expect(consent).not.toBeChecked();
+    await expect(start).toBeDisabled();
+    await consent.check();
+    await expect(start).toBeEnabled();
+    await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+    expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["scan_website", "save_profile", "publish_nip05", "publish_changes"].includes(command)))).toEqual([]);
+  });
+}
+
+test("import copy and compact controls fit every supported language without starting a scan", async ({ page }) => {
+  await page.goto("/");
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    for (const [language, heading, cta] of [
+      ["en", "Import your listings", "Start import"],
+      ["nl", "Importeer je advertenties", "Import starten"],
+      ["fr", "Importez vos annonces", "D\u00e9marrer l\u2019import"],
+      ["de", "Importiere deine Angebote", "Import starten"],
+    ] as const) {
+      await page.locator(".language-picker").selectOption(language);
+      await page.locator(".portfolio-actions .button.primary").click();
+      const dialog = page.getByRole("dialog");
+      const form = dialog.locator("form.listing-import-form");
+      const start = form.getByRole("button", { name: cta, exact: true });
+      await expect(dialog.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+      await expect(form).toHaveAttribute("lang", language);
+      await expect(start).toBeDisabled();
+      await expect(form.getByRole("checkbox")).toHaveCount(1);
+      await expect(form.locator("details.import-source")).not.toHaveAttribute("open");
+      expect((await dialog.boundingBox())!.width).toBeLessThanOrEqual(600);
+      await expectNoHorizontalOverflow(dialog);
+      await expectNoHorizontalOverflow(form);
+      await form.getByRole("checkbox").check();
+      await expect(start).toBeEnabled();
+      await expectNoHorizontalOverflow(start);
+      await page.keyboard.press("Escape");
+      await expect(dialog).toHaveCount(0);
+    }
+  }
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["scan_website", "save_profile", "publish_nip05", "publish_changes"].includes(command)))).toEqual([]);
+});
+
 test("demo scan keeps review and successful completion without inventing relay deliveries", async ({ page }) => {
   await page.goto("/");
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await dialog.getByRole("textbox", { name: "Website URL to scan", exact: true }).fill("https://demo.screenestate.com");
+  await dialog.locator(".import-source > summary").click();
+  await dialog.locator('input[name="source-url"]').fill("https://demo.screenestate.com");
   await dialog.getByRole("checkbox").check();
-  await dialog.getByRole("button", { name: "Pull listings", exact: true }).click();
+  await dialog.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(page.locator(".scan-progress")).toBeVisible();
   await page.evaluate(() => {
     const state = (window as any).__fixtureControl.state as AppState;
@@ -1403,7 +1592,7 @@ test("postscan overview Publish button is not obscured by the selection bar", as
   await page.goto("/");
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   await page.getByRole("dialog").getByRole("checkbox").check();
-  await page.getByRole("button", { name: "Pull listings", exact: true }).click();
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(page.locator(".scan-progress")).toBeVisible();
   await page.evaluate(() => (window as any).__scanControl.finish());
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1428,16 +1617,18 @@ test("scan animation shows real event stages, counters and current URLs, then cl
   await page.goto("/");
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   const form = page.getByRole("dialog");
-  await expect(form.getByRole("heading", { name: "Import Listing Scan", exact: true })).toBeVisible();
+  await expect(form.getByRole("heading", { name: "Import your listings", exact: true })).toBeVisible();
   await expect(page.locator(".workflow-steps, .journey-progress")).toHaveCount(0);
   await expectNoHorizontalOverflow(form);
   await form.getByRole("checkbox").check();
   await form
-    .getByRole("button", { name: "Pull listings", exact: true })
+    .getByRole("button", { name: "Start import", exact: true })
     .click();
   const progress = page.locator(".scan-progress");
   await expect(progress).toBeVisible();
-  await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import Listing Scan");
+  await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import your listings");
+  await expect(form).toHaveClass(/scan-modal/);
+  if (page.viewportSize()!.width > 720) expect((await form.boundingBox())!.width).toBeGreaterThan(600);
   await expect(page.locator(".workflow-steps, .journey-progress")).toHaveCount(0);
   await expectNoHorizontalOverflow(form);
   await expect(progress.locator(".scan-current-stage")).toContainText(
@@ -1462,7 +1653,7 @@ test("scan animation shows real event stages, counters and current URLs, then cl
   await expect(progress.locator(".scan-current-stage")).toContainText(
     "Reading property pages",
   );
-  await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import Listing Scan");
+  await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import your listings");
   await expect(progress.locator(".scan-counters strong")).toHaveText(["2", "3 / 8", "2", "0"]);
   await expect(progress.getByRole("progressbar")).toHaveAttribute("value", "3");
   await expect(progress.getByRole("progressbar")).toHaveAttribute("max", "8");
@@ -1505,7 +1696,7 @@ test("scan animation shows real event stages, counters and current URLs, then cl
     "Comparing with your Nostr listings",
   );
   await expect(progress.getByRole("progressbar")).not.toHaveAttribute("value");
-  await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import Listing Scan");
+  await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import your listings");
   expect(await page.evaluate(() => (window as any).__published)).toEqual([]);
   await page.evaluate(() => (window as any).__scanControl.finish());
   await expect(progress).toHaveCount(0);
@@ -1528,7 +1719,7 @@ test("failed scans close progress and keep the previous inventory available", as
   const form = page.getByRole("dialog");
   await form.getByRole("checkbox").check();
   await form
-    .getByRole("button", { name: "Pull listings", exact: true })
+    .getByRole("button", { name: "Start import", exact: true })
     .click();
   await expect(page.locator(".scan-current-stage")).toContainText(
     "Checking site rules",
@@ -1552,7 +1743,7 @@ test("first scan goes directly to review; domain setup is offered only after pub
   await page.evaluate(() => { (window as any).__fixtureControl.state.nip05.setup = "not-started"; });
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   await page.getByRole("dialog").getByRole("checkbox").check();
-  await page.getByRole("button", { name: "Pull listings", exact: true }).click();
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(page.locator(".scan-progress")).toBeVisible();
   await page.evaluate(() => (window as any).__scanControl.finish());
   const setup = page.locator(".verification-card");
@@ -1601,7 +1792,7 @@ test("first scan goes directly to review; domain setup is offered only after pub
   expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "skip_nip05"))).toHaveLength(1);
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   await page.getByRole("dialog").getByRole("checkbox").check();
-  await page.getByRole("button", { name: "Pull listings", exact: true }).click();
+  await page.getByRole("button", { name: "Start import", exact: true }).click();
   await expect(page.locator(".scan-progress")).toBeVisible();
   await page.evaluate(() => (window as any).__scanControl.finish());
   await expect(page.getByRole("dialog")).toHaveCount(0);
@@ -1821,19 +2012,49 @@ test("scan dialogs still contain keyboard focus and restore it to the opener", a
   await opener.focus();
   await page.keyboard.press("Enter");
   const dialog = page.getByRole("dialog");
-  await expectContext(page, dialog.getByRole("heading", { name: "Import Listing Scan", exact: true }));
+  await expectContext(page, dialog.getByRole("heading", { name: "Import your listings", exact: true }));
   await expect(dialog).toHaveAttribute("aria-modal", "true");
   await expect(dialog).toHaveAttribute("aria-labelledby", "dialog-title");
   await expect(page.locator("main")).toHaveAttribute("inert");
   const close = dialog.getByRole("button", { name: "Close", exact: true });
   const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+  await expect(cancel).toHaveClass(/skip-button/);
+  expect(await close.evaluate((button) => button.closest("form"))).toBeNull();
+  expect(await cancel.evaluate((button) => button.closest("form"))).toBeNull();
   await expect(close).toBeFocused();
   await page.keyboard.press("Shift+Tab");
   await expect(cancel).toBeFocused();
   await page.keyboard.press("Tab");
   await expect(close).toBeFocused();
   await page.keyboard.press("Tab");
-  await expect(dialog.getByRole("textbox", { name: "Website URL to scan", exact: true })).toBeFocused();
+  const source = dialog.locator("details.import-source");
+  const summary = source.locator(":scope > summary");
+  const website = source.locator('input[name="source-url"]');
+  const consent = dialog.getByRole("checkbox");
+  const start = dialog.getByRole("button", { name: "Start import", exact: true });
+  await expect(summary).toBeFocused();
+  await expect(source).not.toHaveAttribute("open");
+  await expect(website).toBeHidden();
+  await page.keyboard.press("Tab");
+  await expect(consent).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(summary).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(source).toHaveAttribute("open");
+  await expect(summary).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(website).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await page.keyboard.press("Space");
+  await expect(source).not.toHaveAttribute("open");
+  await page.keyboard.press("Tab");
+  await expect(consent).toBeFocused();
+  await expect(start).toBeDisabled();
+  await page.keyboard.press("Space");
+  await expect(consent).toBeChecked();
+  await expect(start).toBeEnabled();
+  await page.keyboard.press("Tab");
+  await expect(start).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect(page.locator("main")).not.toHaveAttribute("inert");
@@ -1859,16 +2080,21 @@ test("editorial profile and scan headings introduce their forms at 320, 390 and 
     await expect(dialog.getByRole("button", { name: "Publish updated profile", exact: true })).toHaveCSS("font-family", /sans-serif/);
     await expectNoHorizontalOverflow(dialog);
     await expectNoHorizontalOverflow(dialog.locator("form"));
+    if (width === 1440) expect((await dialog.boundingBox())!.width).toBeGreaterThan(600);
     if (width === 320) await page.screenshot({ path: testInfo.outputPath("minimal-profile.png") });
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await page.getByRole("button", { name: "Sync website", exact: true }).click();
     const scan = page.getByRole("dialog");
-    const scanHeading = scan.getByRole("heading", { name: "Import Listing Scan", exact: true });
+    const scanHeading = scan.getByRole("heading", { name: "Import your listings", exact: true });
     await expectContext(page, scanHeading);
     await expect(scanHeading).toHaveCSS("font-family", /Cormorant Garamond/);
     await expectHeadingAbove(scanHeading, scan.locator("form"));
-    await expect(scan.getByRole("textbox", { name: "Website URL to scan", exact: true })).toHaveCSS("font-family", /sans-serif/);
-    await expect(scan.getByRole("button", { name: "Pull listings", exact: true })).toHaveCSS("font-family", /sans-serif/);
+    await expect(scan).toHaveClass(/import-modal/);
+    expect((await scan.boundingBox())!.width).toBeLessThanOrEqual(600);
+    await expect(scan.locator("details.import-source")).not.toHaveAttribute("open");
+    await scan.locator(".import-source > summary").click();
+    await expect(scan.locator('input[name="source-url"]')).toHaveCSS("font-family", /sans-serif/);
+    await expect(scan.getByRole("button", { name: "Start import", exact: true })).toHaveCSS("font-family", /sans-serif/);
     await expectNoHorizontalOverflow(scan);
     await expectNoHorizontalOverflow(scan.locator("form"));
     await scan.getByRole("button", { name: "Cancel", exact: true }).click();
@@ -1920,22 +2146,16 @@ test("page context and black text remain readable without mobile or modal overfl
   await expectNoHorizontalOverflow(page.locator("html"));
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await expectContext(page, dialog.getByRole("heading", { name: "Import Listing Scan", exact: true }));
-  const website = dialog.getByRole("textbox", {
-    name: "Website URL to scan",
-    exact: true,
-  });
+  await expectContext(page, dialog.getByRole("heading", { name: "Import your listings", exact: true }));
+  await dialog.locator(".import-source > summary").click();
+  const website = dialog.locator('input[name="source-url"]');
   await website.fill("");
-  await expect(website).toHaveAttribute("placeholder", "https://your-agency.be");
-  expect(
-    await website.evaluate(
-      (input) => getComputedStyle(input, "::placeholder").color,
-    ),
-  ).toBe("rgb(0, 0, 0)");
-  const pull = dialog.getByRole("button", { name: "Pull listings", exact: true });
-  await expect(pull).toBeDisabled();
-  await expect(pull).toHaveCSS("color", "rgb(0, 0, 0)");
-  await expect(pull).toHaveCSS("opacity", "1");
+  await expect(website).toHaveCSS("color", "rgb(0, 0, 0)");
+  await expect(website).toHaveAttribute("aria-invalid", "true");
+  const start = dialog.getByRole("button", { name: "Start import", exact: true });
+  await expect(start).toBeDisabled();
+  await expect(start).toHaveCSS("color", "rgb(0, 0, 0)");
+  await expect(start).toHaveCSS("opacity", "0.55");
   await expectNoHorizontalOverflow(dialog);
   expect(
     await dialog.evaluate((element) => {

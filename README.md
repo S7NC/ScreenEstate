@@ -1,6 +1,18 @@
 # Screen Estate
 
-Version 0.3.5: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
+Version 0.3.6: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
+
+## 0.3.6 Release
+
+- Create new identities from genuine 24-word BIP39 recovery phrases using NIP-06, retaining the private key and phrase in separate OS credential entries without replacing existing identities.
+- Add a focused identity-key handoff with visible public identity, explicitly revealed private details, a numbered recovery-word grid, timed hiding and native private-backup export. Secrets remain outside ordinary application state and frontend persistence.
+- Keep backup and publication separate: handoff Continue is local only, followed by public-profile review and one explicit **Accept terms & publish profile** action rather than three checkboxes.
+- Recover interrupted creation without silently rotating keys, restore the original identity from valid backups, and allow explicit abandonment only of never-activated creation attempts.
+- Center and streamline **Import your listings** with a collapsed, editable source, one ownership-consent checkbox and **Start import**. Source changes reset consent; invalid sources open for correction. The sync dialog uses the same form.
+- Expand localized desktop/mobile, key-recovery, backup, reveal-lifecycle and import-consent regression coverage.
+- Builds remain ad-hoc signed on macOS, without Apple Developer ID signing or notarization. OS security warnings are still expected.
+
+The release tag is `v0.3.6`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## 0.3.5 Release
 
@@ -11,8 +23,6 @@ Version 0.3.5: a minimal desktop Nostr property client and read-only website scr
 - Stop automatically focusing page titles during navigation. Keep keyboard focus indicators on controls, filter selected states, dialog focus trapping and focus restoration.
 - Expand localized desktop/mobile regression coverage for setup, existing-key login, typography, layout and keyboard navigation.
 - Builds remain ad-hoc signed on macOS, without Apple Developer ID signing or notarization. OS security warnings are still expected.
-
-The release tag is `v0.3.5`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## 0.3.4 Release
 
@@ -59,13 +69,17 @@ Default connections, editable in Settings:
 
 ## Three Flows
 
-1. **Start fresh:** choose **Get started** to create a new identity key locally on your device and go directly to **Public profile**. Complete the public broker profile, then export the private key through the native save dialog and explicitly accept the terms and CC0 in **Review & publish**. Nothing is published until you approve. Enter your HTTPS property website URL, scan, and review the discovered listings and warnings before approving anything.
+1. **Start fresh:** choose **Get started** to create a new identity key locally on your device. Complete the public profile fields (step 1), secure and back up the identity key in the private handoff (step 2), then separately **Review your public profile** (step 3). Only **Accept terms & publish profile** accepts the terms and approves profile publication. Continue to **Import your listings**, then review the discovered listings and warnings before separately approving listing publication.
 2. **Use an existing identity key:** choose **Log in** next to the top-right language selector to open a separate dialog. Enter an `nsec` or a valid 24-word BIP39 phrase, with its optional passphrase (NIP-06 derivation), to use the key locally. Load your own relay listings, inspect and edit a listing or your public profile, then review and explicitly approve publication. An `npub` is not a login secret.
 3. **Keep listings current:** reopen and unlock the same identity key, rescan the website, review field-by-field changes, and approve only the intended revisions. Incomplete scans are visibly flagged; disappearance is not an automatic deletion. Inspect delivery results and explicitly retry pending work rather than creating replacements.
 
-New users start with an animated welcome, with the language selector visible in the top-right header and **Log in** beside it. **Get started** creates the identity key immediately; there is no create/existing choice panel. Public profile setup asks for one item per screen: **Name → Broker firm → HTTPS website → Image (optional)**. The website is required for new setup and becomes the scraper's editable default; the image can be skipped. Key backup and explicit profile/terms approval follow these screens. Existing identity keys keep their saved profiles.
+New users start with an animated welcome, with the language selector visible in the top-right header and **Log in** beside it. **Get started** creates the identity key immediately; there is no create/existing choice panel. Public profile setup asks for one item per screen: **Name → Broker firm → HTTPS website → Image (optional)**. The website is required for new setup and becomes the import source's editable default; the image can be skipped. The next action secures the identity key before public review. Existing identity keys keep their saved profiles.
 
-Setup moves from **Public profile** to **Review & publish** without a numbered workflow strip. A quiet text counter shows the current profile field; scans and publication retain their real activity and delivery progress. The listing flow remains **Connect → Review → Publish → Domain identity (optional)**. Domain setup is offered after successful publication rather than interrupting the first scan. It remains available from the profile and can be skipped without blocking listings.
+Setup follows **Public profile fields → Private identity handoff → Public profile approval** without a numbered workflow strip. A quiet text counter shows the current profile field; scans and publication retain their real activity and delivery progress. Handoff **Continue** is local navigation only: it neither accepts terms nor publishes anything. The separate public approval screen summarizes the public contact name, business name, website and picture, identifies the profile relay, and displays the as-is/liability, content-ownership and CC0 statements with the official license link and private-key exclusion. These are readable statements, not three consent checkboxes; a single explicit **Accept terms & publish profile** action accepts them and approves that profile. Listing publication still needs separate approval.
+
+**Import your listings** uses a compact, centered panel. Its source is collapsed by default, showing the domain from the profile website; expand it to edit the full URL. Changing the URL resets website-ownership consent, and an invalid URL expands the editor for correction. Opening the panel or editing its source triggers no remote writes or automatic import; **Start import** explicitly starts the read-only scan. Review imported listings before approving publication. **Skip for now** loads listings belonging to your own Nostr identity rather than starting a website import. The listing flow is **Import → Review → Publish → Domain identity (optional)**. Domain setup is offered after successful publication rather than interrupting the first import. It remains available from the profile and can be skipped without blocking listings.
+
+Existing profile-delivery holds and retry rules still apply. An unresolved profile delivery must be retried before another revision can be published; retries reuse its exact signed event and approved destinations rather than approving current edits. Relay rejection requires reviewing the reason and profile details before a new approval. Pending image work remains visible and must succeed or be explicitly stopped; advancing through the handoff does not bypass these holds.
 
 On first use, the language is suggested from device language preferences, with a coarse timezone fallback for unambiguous supported regions. There is no GPS permission or IP-location service. Saved settings always take precedence, and the header language selector lets you change the suggestion before starting or logging in. Full-width forms share one content rail. Ordinary page navigation does not focus or outline titles; keyboard focus indicators on controls and dialog focus management remain available.
 
@@ -79,9 +93,15 @@ During a scan, the animated activity view shows real sitemap, page, listing, com
 
 Publication has its own restrained property-card animation driven by actual preparation and finished delivery attempts, scoped to the requesting window and batch ID. The command returns an authoritative batch summary even if live events are unavailable. A quiet success check appears only when every selected listing and its images have completed; partial, held, rejected and image-pending outcomes remain explicit. Result-screen retries reuse only that batch's eligible existing deliveries. Animation respects reduced-motion preferences and has no confetti or artificial completion delay.
 
-The terms cover public uploads under **CC0-1.0**, not private keys. Only upload content and images you have the right to publish. Public publication is not confidential and cannot be guaranteed removable from other people's relays or caches.
+The terms cover public uploads under **CC0-1.0**, not private keys, recovery phrases or their backup files. Only upload content and images you have the right to publish. Public publication is not confidential and cannot be guaranteed removable from other people's relays or caches.
 
-Key export is an **unencrypted plaintext secret file**, saved by Rust through a native dialog; the generated secret is never returned to Vue. Keep it private and backed up separately. A cancelled or failed export does not finish new identity key setup. OS credential failures are errors, never permission to silently generate a replacement identity key.
+New identities created from now on use an actual **24-word BIP39 recovery phrase**, with **NIP-06** derivation and an **empty creation passphrase**. The private key remains in the existing `ScreenEstate.Client` OS credential namespace; the actual recovery phrase is retained separately in `ScreenEstate.Client.RecoveryPhrase`, also in OS credential storage. Older or imported identities may have no retained recovery phrase. The UI reports that unavailability truthfully: it never invents words for an existing key or rotates the identity to supply a phrase. OS credential failures are errors, never permission to silently generate a replacement identity key.
+
+Interrupted creation retries the original reserved identity rather than generating a replacement. If no usable credentials survived, **Abandon unfinished creation** discards only a never-activated attempt; established identities and OS credential entries are not deleted. Explicitly importing the original recovery words can restore the same identity after credential-store loss. An `nsec` can restore signing access on its own, but cannot recreate missing original recovery words; backups and reveals that require those words remain held until the genuine phrase is restored.
+
+Generated secrets are returned to the frontend **only through the dedicated local reveal operation** for the active, unlocked identity in the focused local main window. They are never included in normal `AppState` responses, logs, SQLite records or frontend persistence; OS credential storage remains their intended persistent store. The reveal UI makes a best-effort attempt to clear displayed values and local references on **Hide**, leaving the handoff, signing lock, logout, window blur or **60-second expiry**. JavaScript strings and runtime copies cannot be guaranteed erased from memory.
+
+Key export is a **private, unencrypted plaintext backup file**, saved by Rust through a native dialog. It contains the `nsec`, `npub` and the actual recovery phrase when retained; anyone with the secret can act as your identity. Keep it private and backed up separately. New generated-identity setup requires a successful native export: revealing the key or phrase does not count as an export, and a cancelled or failed save never reports success or completes the backup requirement. Export itself neither accepts terms nor publishes the profile.
 
 Never commit key exports or local client data. The default key-export filename, SQLite databases and local image cache are ignored by Git; custom export filenames still require care when staging changes.
 
@@ -127,7 +147,7 @@ The optional NIP-05 assistant generates a public `nostr.json` for `https://your-
 
 ## Local Data
 
-The client uses a fresh **`client.sqlite3`** database and `client-images` cache in Tauri's app-data directory for `com.screenestate.desktop`. Keys use the separate OS credential namespace **`ScreenEstate.Client`**. The old `inventory.sqlite3` database and old credentials are not migrated or deleted; they may contain real user data. SQLite and the image cache are not encrypted backups. Logout does not erase identity key history or remove public events.
+The client uses a fresh **`client.sqlite3`** database and `client-images` cache in Tauri's app-data directory for `com.screenestate.desktop`. Private keys retain the OS credential namespace **`ScreenEstate.Client`**; retained recovery phrases use the separate **`ScreenEstate.Client.RecoveryPhrase`** namespace, not SQLite or the image cache. The old `inventory.sqlite3` database and old credentials are not migrated or deleted; they may contain real user data. SQLite and the image cache are not encrypted backups. Logout does not erase identity key history or remove public events.
 
 ## Checks And Builds
 

@@ -4,6 +4,8 @@ import * as api from "./api";
 import Icon from "./Icon.vue";
 import ProfileFields from "./ProfileFields.vue";
 import ProfileSetup from "./ProfileSetup.vue";
+import IdentityHandoff from "./IdentityHandoff.vue";
+import ListingImport from "./ListingImport.vue";
 import PublishActivity from "./PublishActivity.vue";
 import ListingEditor from "./ListingEditor.vue";
 import ScanActivity from "./ScanProgress.vue";
@@ -17,6 +19,7 @@ import "./publication-overview.css";
 import { publishCopy, type PublishCopyKey } from "./publish-copy";
 import { journeyText, type JourneyKey } from "./journey-text";
 import { suggestLanguage } from "./language";
+import { validImportUrl } from "./import-source";
 import { verificationLabel, nip05Linked } from "./nip05-copy";
 import { translate, type Message } from "./i18n";
 import { priceLabel, reviewFields } from "./format";
@@ -51,7 +54,6 @@ const profile = ref<Profile>({
 });
 const settings = ref<Settings>(defaultSettings());
 const pictureAttachment = ref<PictureAttachment | null>(null);
-const consent = ref([false, false, false]);
 const sourceUrl = ref("");
 const sourceOwned = ref(false);
 const busy = ref("");
@@ -293,7 +295,7 @@ async function start() {
 }
 function resumeIdentity() {
   screen.value = state.value?.onboarded && state.value.termsAccepted ? "listings" : "onboarding";
-  step.value = state.value?.termsAccepted && pendingProfiles.value.length ? 2 : 1;
+  step.value = state.value?.termsAccepted && profileProblems.value.length ? 3 : 1;
 }
 function openLogin() {
   if (!desktop || !state.value || busy.value || state.value.identity.publicKey) return;
@@ -338,7 +340,8 @@ async function exportKey() {
   }
 }
 async function finish() {
-  if (!consent.value.every(Boolean)) return;
+  if (screen.value !== "onboarding" || step.value !== 3 || busy.value
+    || !state.value?.identity.keyExported || state.value.identity.locked || pendingProfiles.value.length) return;
   const previous = new Set(state.value?.deliveries.map((d) => d.id));
   const success = await action(t("signing"), () =>
     api.saveProfile({ ...profile.value }, true, pictureAttachment.value?.id ?? null),
@@ -347,8 +350,13 @@ async function finish() {
   if (success && state.value?.onboarded && !pendingProfiles.value.length) {
     pictureAttachment.value = null;
     sourceUrl.value = profile.value.website;
+    sourceOwned.value = false;
     screen.value = "connect";
   }
+}
+function reviewPublicProfile() {
+  if (busy.value || !state.value?.identity.keyExported || state.value.identity.locked) return;
+  step.value = 3;
 }
 async function retry(ids: string[]) {
   const previousPicture = state.value?.profile?.picture ?? null;
@@ -384,7 +392,9 @@ async function stopProfileUpload(id: string) {
   }
 }
 async function scan() {
-  if (!sourceOwned.value || busy.value || scanRunning.value) return;
+  const url = sourceUrl.value.trim().replace(/^https:\/\//i, "https://");
+  if (!sourceOwned.value || !validImportUrl(url) || busy.value || scanRunning.value
+    || !state.value?.identity.publicKey || state.value.identity.locked) return;
   const scanId = crypto.randomUUID();
   activeScanId.value = scanId;
   scanProgress.value = null;
@@ -412,7 +422,7 @@ async function scan() {
     if (disposed) return;
     const success = await action(
       t("scanning"),
-      () => api.scan(sourceUrl.value.trim(), scanId),
+      () => api.scan(url, scanId),
       t("previewNotice"),
     );
     if (disposed) return;
@@ -688,7 +698,7 @@ async function logout() {
   if (await action(t("working"), api.logout)) {
     screen.value = "splash";
     selected.value = [];
-    consent.value = [false, false, false];
+    sourceOwned.value = false;
     profile.value = {
       name: "",
       businessName: "",
@@ -782,6 +792,7 @@ function keyboard(event: KeyboardEvent) {
 watch(language, (value) => {
   document.documentElement.lang = value;
 }, { immediate: true });
+watch(sourceUrl, () => { sourceOwned.value = false; }, { flush: "sync" });
 onMounted(async () => {
   document.addEventListener("keydown", keyboard);
   clockTimer = setInterval(() => { clock.value = Date.now() / 1000; }, 30000);
@@ -886,6 +897,10 @@ onUnmounted(() => {
           <h1>{{ j("welcomeTitle") }}</h1>
           <p class="lead">{{ j("welcomeBody") }}</p>
           <p v-if="!state?.identity.publicKey" class="welcome-key-note">{{ t("createIdentityHelp") }}</p>
+          <div v-if="state?.identity.creationPending" class="inline-warning" role="status">
+            <p>{{ t("pendingCreationHelp") }}</p>
+            <button class="text-button" :disabled="!!busy" @click="action(t('working'), api.abandonPendingIdentity)">{{ t("abandonCreation") }}</button>
+          </div>
           <div class="welcome-actions"><button
             class="button primary large"
             :disabled="!desktop || !!busy"
@@ -938,9 +953,9 @@ onUnmounted(() => {
             {{ t("settings") }}
           </button>
         </div>
-        <div class="wizard-card account-card" :class="{ 'guided-account-card': step === 1 }">
+        <div class="wizard-card account-card" :class="{ 'guided-account-card': step === 1, 'handoff-card': step === 2, 'profile-approval-card': step === 3 }">
           <div
-            v-if="state?.identity.locked && state.identity.publicKey"
+            v-if="step !== 2 && state?.identity.locked && state.identity.publicKey"
             class="unlock-line"
           >
             <span><Icon name="lock" :size="16" />{{ t("locked") }}</span
@@ -957,44 +972,39 @@ onUnmounted(() => {
               :language="language" :disabled="!!busy" :upload-destination="state?.settings.blossomUrl"
               @selecting="selectingPicture" @back="screen = 'splash'" @complete="step = 2" />
           </template>
+          <IdentityHandoff v-else-if="step === 2 && state" :identity="state.identity" :language="language"
+            :disabled="!!busy" :active="!modalOpen"
+            @export="exportKey" @continue="reviewPublicProfile" @back="step = 1"
+            @unlock="action(t('working'), api.unlock)" />
           <template v-else>
             <header class="account-heading">
               <span class="account-heading-icon"><Icon name="check" :size="22" /></span>
               <div><h2>{{ t("keyTitle") }}</h2><p>{{ t("keyBody") }}</p></div>
             </header>
             <div class="account-body">
-            <div class="key-export">
-              <Icon name="lock" :size="24" />
-              <div>
-                <strong>{{ t("keyBackup") }}</strong>
-                <code>{{ state?.identity.npub }}</code
-                ><span>{{ t("keyNotPublic") }}</span>
-              </div>
-              <button
-                class="button secondary small"
-                :disabled="!!busy || state?.identity.locked"
-                @click="exportKey"
-              >
-                <Icon
-                  :name="state?.identity.keyExported ? 'check' : 'arrow'"
-                  :size="16"
-                />{{ t(state?.identity.keyExported ? "keySaved" : "saveKey") }}
-              </button>
-            </div>
+            <dl class="profile-approval-summary">
+              <div><dt>{{ t("name") }}</dt><dd>{{ profile.name }}</dd></div>
+              <div><dt>{{ t("businessName") }}</dt><dd>{{ profile.businessName }}</dd></div>
+              <div><dt>{{ t("website") }}</dt><dd>{{ profile.website }}</dd></div>
+              <div v-if="profile.phone"><dt>{{ t("phone") }}</dt><dd>{{ profile.phone }}</dd></div>
+              <div class="wide"><dt>{{ t("identity") }} (npub)</dt><dd><code>{{ state?.identity.npub }}</code></dd></div>
+              <div v-if="pictureAttachment || profile.picture" class="wide"><dt>{{ t("picture") }}</dt><dd>
+                <img v-if="pictureAttachment" :src="pictureAttachment.preview" :alt="profile.businessName" class="profile-approval-picture" />
+                <code v-else>{{ profile.picture }}</code>
+                <p v-if="pictureAttachment" class="form-help">{{ t("blossom") }}: <code>{{ state?.settings.blossomUrl }}</code></p>
+              </dd></div>
+            </dl>
+            <p class="approval-consent-note">{{ t("acceptTermsNotice") }}</p>
             <div class="terms">
-              <label
-                v-for="(key, i) in [
+              <p
+                v-for="key in [
                   'termsAsIs',
                   'termsOwnership',
                   'termsCc0',
                 ] as const"
                 :key="key"
-                class="check"
-                ><input
-                  v-model="consent[i]"
-                  type="checkbox"
-                  :disabled="!!busy"
-                /><span>{{ t(key) }}</span></label
+                class="terms-statement"
+                >{{ t(key) }}</p
               ><button
                 class="text-button"
                 @click="
@@ -1006,6 +1016,7 @@ onUnmounted(() => {
                 {{ t("officialLicense") }}<Icon name="external" :size="13" />
               </button>
             </div>
+            <p class="form-help">{{ t("keyNotPublic") }}</p>
             <p class="form-help">
               {{
                 t("publicProfileNote", {
@@ -1034,13 +1045,12 @@ onUnmounted(() => {
               </button>
             </div>
             <div class="wizard-actions">
-              <button class="text-button" :disabled="!!busy" @click="step = 1">
+              <button class="text-button" :disabled="!!busy" @click="step = 2">
                 {{ t("back") }}</button
               ><button
                 class="button primary"
                 :disabled="
                   !state?.identity.keyExported ||
-                  !consent.every(Boolean) ||
                   !!busy ||
                   pendingProfiles.length > 0 ||
                   state?.identity.locked
@@ -1054,31 +1064,13 @@ onUnmounted(() => {
         </div>
       </section>
 
-      <section v-else-if="screen === 'connect'" class="connect-card">
+      <section v-else-if="screen === 'connect'" class="import-screen">
+        <section class="connect-card" aria-labelledby="connect-title">
         <div class="import-heading">
-          <h2>{{ t("connectTitle") }}</h2>
-          <span class="account-info-label"><Icon name="search" :size="14" />{{ t("previewOnly") }}</span>
+          <h2 id="connect-title">{{ t("connectTitle") }}</h2>
         </div>
-        <p class="section-description">{{ t("connectBody") }}</p>
-        <form @submit.prevent="scan">
-          <label
-            >{{ t("scanWebsite")
-            }}<input
-              v-model="sourceUrl"
-              type="url"
-              placeholder="https://your-agency.be"
-              required /></label
-          ><label class="check"
-            ><input v-model="sourceOwned" type="checkbox" />{{
-              t("ownWebsite")
-            }}</label
-          ><button
-            class="button primary full"
-            :disabled="!!busy || !sourceOwned || state?.identity.locked"
-          >
-            {{ t("pullListings") }}<Icon name="arrow" :size="17" />
-          </button>
-        </form>
+        <ListingImport v-model:url="sourceUrl" v-model:consent="sourceOwned" :language="language"
+          :disabled="!!busy || scanRunning || state?.identity.locked" @submit="scan" />
         <button
           class="text-button skip-button"
           :disabled="!!busy"
@@ -1086,6 +1078,7 @@ onUnmounted(() => {
         >
           {{ t("skip") }}
         </button>
+        </section>
       </section>
 
       <section v-else-if="screen === 'verification' && state" class="verification-card">
@@ -1422,7 +1415,7 @@ onUnmounted(() => {
     </main>
     <footer :inert="modalOpen">
       <span>{{ t("appTag") }}</span
-      ><span>SCREEN ESTATE <b>0.3.5</b></span>
+      ><span>SCREEN ESTATE <b>0.3.6</b></span>
     </footer>
 
     <div v-if="modalOpen" class="modal-backdrop" @click.self="closeModal">
@@ -1523,36 +1516,10 @@ onUnmounted(() => {
                 &times;
               </button>
             </div>
-            <p class="section-description">{{ t("connectBody") }}</p>
-            <form @submit.prevent="scan">
-              <label
-                >{{ t("scanWebsite")
-                }}<input
-                  v-model="sourceUrl"
-                  type="url"
-                  required
-                  placeholder="https://your-agency.be" /></label
-              ><label class="check"
-                ><input v-model="sourceOwned" type="checkbox" />{{
-                  t("ownWebsite")
-                }}</label
-              >
-              <p class="form-help">{{ t("extraSafe") }}</p>
-              <div class="modal-actions">
-                <button
-                  type="button"
-                  class="button secondary"
-                  @click="closeModal"
-                >
-                  {{ t("cancel") }}</button
-                ><button
-                  class="button primary"
-                  :disabled="!!busy || !sourceOwned"
-                >
-                  {{ t("pullListings") }}<Icon name="arrow" :size="16" />
-                </button>
-              </div></form
-          ></template>
+            <ListingImport v-model:url="sourceUrl" v-model:consent="sourceOwned" :language="language"
+              :disabled="!!busy || scanRunning || state?.identity.locked" @submit="scan" />
+            <button type="button" class="text-button skip-button" :disabled="!!busy" @click="closeModal">{{ t("cancel") }}</button>
+          </template>
           <template v-else-if="modal === 'batch'"
             ><div class="modal-heading">
               <div>

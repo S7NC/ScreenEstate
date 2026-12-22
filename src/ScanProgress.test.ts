@@ -105,7 +105,7 @@ describe("scan animation and truthful progress", () => {
         live: true,
       },
     });
-    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import your listings");
     await vi.advanceTimersByTimeAsync(3000);
     await nextTick();
     expect(wrapper.find(".scan-time").text()).toContain("0:03");
@@ -129,7 +129,7 @@ describe("scan animation and truthful progress", () => {
         live: true,
       },
     });
-    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import your listings");
     expect(wrapper.find("progress").attributes("value")).toBe("3");
     expect(wrapper.find("progress").attributes("max")).toBe("12");
     await wrapper.setProps({
@@ -140,7 +140,7 @@ describe("scan animation and truthful progress", () => {
       }),
     });
     expect(wrapper.find("progress").attributes("value")).toBeUndefined();
-    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import your listings");
     expect(wrapper.find(".scan-extra-counts").text()).toContain(
       "Unique listings: 6",
     );
@@ -153,7 +153,7 @@ describe("scan animation and truthful progress", () => {
     });
     expect(wrapper.find("progress").attributes("value")).toBe("2");
     expect(wrapper.find("progress").attributes("max")).toBe("6");
-    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import your listings");
     wrapper.unmount();
   });
   it("does not treat a finished partial scan as a complete inventory", () => {
@@ -181,7 +181,7 @@ describe("scan animation and truthful progress", () => {
     const wrapper = mount(ScanActivity, {
       props: { progress: snapshot(), history: [], language: "en", source: "https://agency.be", live: true },
     });
-    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".scan-progress-heading h2").text()).toBe("Import your listings");
     await wrapper.setProps({
       progress: snapshot({ phase: "failed", complete: false, errors: 1, lastError: "Source unavailable" }),
     });

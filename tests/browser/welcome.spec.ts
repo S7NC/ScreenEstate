@@ -1,7 +1,13 @@
 import { expect, test, type Locator, type Page, type Request } from "@playwright/test";
-import { defaultSettings, type AppState } from "../../src/types";
+import { defaultSettings, type AppState, type IdentityReveal, type Language, type ScanProgress } from "../../src/types";
 import { profileSetupCopy } from "../../src/profile-setup-copy";
+import { identityHandoffCopy } from "../../src/identity-handoff-copy";
+import { listingImportCopy } from "../../src/listing-import-copy";
 import { translate } from "../../src/i18n";
+
+// Shape-only synthetic fixtures, not a valid key or recovery mnemonic.
+const privateKey = `nsec1${"q".repeat(58)}`;
+const recoveryWords = Array.from({ length: 24 }, (_, index) => `fixture${String.fromCharCode(97 + index)}`);
 
 async function expectHeader(page: Page, loginVisible = true) {
   await expect(page.locator(".workflow-steps, .journey-progress, .profile-setup-progress")).toHaveCount(0);
@@ -96,6 +102,68 @@ async function expectLoadedHeadingFont(heading: Locator, family: string) {
   expect(loaded.checked).toBe(true);
 }
 
+async function openHandoff(page: Page) {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Get started", exact: true }).click();
+  const setup = page.locator(".profile-setup");
+  for (const [name, value] of [["name", "Fixture broker"], ["business", "Fixture agency"], ["website", "agency.be"]] as const) {
+    await setup.locator(`input[name="${name}"]`).fill(value);
+    await setup.locator('button[type="submit"]').click();
+  }
+  await setup.getByRole("button", { name: "Skip image", exact: true }).click();
+  await expect(page.locator(".identity-handoff")).toBeVisible();
+}
+
+async function openImport(page: Page) {
+  await openHandoff(page);
+  await page.locator(".identity-handoff-save").click();
+  await expect(page.locator(".identity-handoff-next")).toBeEnabled();
+  await page.locator(".identity-handoff-next").click();
+  await page.getByRole("button", { name: "Accept terms & publish profile", exact: true }).click();
+  await expect(page.locator(".import-screen > .connect-card")).toBeVisible();
+}
+
+async function expectNoPublication(page: Page) {
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) =>
+    ["save_profile", "publish_changes", "publish_nip05"].includes(command),
+  ))).toEqual([]);
+}
+
+async function expectPrivateMasked(page: Page) {
+  await expect(page.getByTestId("private-key")).toHaveCount(0);
+  await expect(page.locator(".identity-handoff-words")).toHaveCount(0);
+  await expect(page.locator("body")).not.toContainText(privateKey);
+  await expect(page.locator("body")).not.toContainText(recoveryWords[0]!);
+}
+
+async function expectNoPrivateState(page: Page) {
+  const data = await page.evaluate(async () => ({
+    state: await (window as any).__TAURI_INTERNALS__.invoke("client_state"),
+    storage: [JSON.stringify(sessionStorage), JSON.stringify(localStorage)],
+  }));
+  for (const value of [JSON.stringify(data.state), ...data.storage]) {
+    expect(value).not.toContain(privateKey);
+    expect(value).not.toContain(recoveryWords[0]);
+    expect(value).not.toContain('"nsec"');
+    expect(value).not.toContain('"recoveryPhrase"');
+  }
+}
+
+async function expectApproval(page: Page, language: Language) {
+  const card = page.locator(".wizard-card");
+  await expect(card.getByRole("heading", { level: 2 })).toHaveText(translate(language, "keyTitle"));
+  await expect(card.locator(".profile-approval-summary")).toBeVisible();
+  await expect(card.locator(".profile-approval-summary input, .profile-approval-summary textarea, .profile-approval-summary select, .profile-approval-summary [contenteditable=true]")).toHaveCount(0);
+  await expect(card.getByRole("checkbox")).toHaveCount(0);
+  await expect(card.locator(".terms > p")).toHaveText([
+    translate(language, "termsAsIs"), translate(language, "termsOwnership"), translate(language, "termsCc0"),
+  ]);
+  for (const term of await card.locator(".terms > p").all()) await expect(term).toBeVisible();
+  await expect(card.getByRole("button", { name: translate(language, "finishOnboarding"), exact: true })).toBeEnabled();
+  await expect(page.locator(".identity-handoff")).toHaveCount(0);
+  await expectPrivateMasked(page);
+}
+
 test.beforeEach(async ({ page, baseURL }) => {
   await page.route("**/*", (route) =>
     new URL(route.request().url()).origin === new URL(baseURL!).origin
@@ -112,7 +180,7 @@ test.beforeEach(async ({ page, baseURL }) => {
     onboarded: false,
     listings: [], changes: [], deliveries: [], previews: {}, previewErrors: {}, scan: null,
   };
-  await page.addInitScript((initial: AppState) => {
+  await page.addInitScript(({ initial, privateKey, recoveryPhrase }: { initial: AppState; privateKey: string; recoveryPhrase: string }) => {
     const persistedState = sessionStorage.getItem("welcome-fixture-state");
     const state: AppState = persistedState ? JSON.parse(persistedState) : structuredClone(initial);
     const persisted = sessionStorage.getItem("welcome-fixture-settings");
@@ -121,15 +189,69 @@ test.beforeEach(async ({ page, baseURL }) => {
       state.languageChosen = true;
     }
     const calls: { command: string; args: Record<string, any> }[] = [];
-    const control = { failSettings: false, missingLogin: false, loginOnboarded: false, loginTermsAccepted: false };
+    const control = {
+      state, failSettings: false, missingLogin: false, loginOnboarded: false, loginTermsAccepted: false,
+      cancelExport: false, holdReveal: false, recoveryPhraseAvailable: true,
+    };
     const persist = () => sessionStorage.setItem("welcome-fixture-state", JSON.stringify(state));
+    const clipboard: string[] = [];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: {
+      writeText: async (value: string) => { clipboard.push(value); },
+    } });
+    let finishReveal: (() => void) | undefined;
+    let callbackId = 0;
+    const callbacks = new Map<number, (event: unknown) => void>();
+    const listeners = new Map<number, { event: string; handler: number }>();
+    let progress: ScanProgress;
+    let finishScan: ((state: AppState) => void) | undefined;
+    function emitScan(values: Partial<ScanProgress>) {
+      progress = { ...progress, ...values };
+      for (const [id, listener] of listeners) {
+        callbacks.get(listener.handler)?.({ event: listener.event, id, payload: structuredClone(progress) });
+      }
+    }
     Object.assign(window, {
       isTauri: true,
       __welcomeCalls: calls,
       __welcomeControl: control,
+      __welcomeClipboard: clipboard,
+      __welcomeReveal: {
+        pending: () => !!finishReveal,
+        release: () => { const finish = finishReveal; finishReveal = undefined; finish?.(); },
+      },
+      __welcomeScan: {
+        emit: emitScan,
+        listeners: () => listeners.size,
+        finish: () => {
+          emitScan({ phase: "complete", complete: true, message: "Fixture import complete" });
+          state.scan = { pagesDiscovered: progress.pagesDiscovered, pagesScanned: progress.pagesScanned,
+            listingPages: progress.listingPages, complete: true, errors: [] };
+          persist();
+          finishScan?.(structuredClone(state));
+          finishScan = undefined;
+        },
+      },
+      __TAURI_EVENT_PLUGIN_INTERNALS__: {
+        unregisterListener: (_event: string, id: number) => listeners.delete(id),
+      },
       __TAURI_INTERNALS__: {
+        metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
+        transformCallback: (handler: (event: unknown) => void) => {
+          callbacks.set(++callbackId, handler);
+          return callbackId;
+        },
         invoke: async (command: string, args: Record<string, any> = {}) => {
           calls.push({ command, args: JSON.parse(JSON.stringify(args)) });
+          if (command === "plugin:event|listen") {
+            if (args.event !== "scan-progress" || args.target.kind !== "WebviewWindow" || args.target.label !== "main")
+              throw "Incorrect scan event target";
+            listeners.set(args.handler, { event: args.event, handler: args.handler });
+            return args.handler;
+          }
+          if (command === "plugin:event|unlisten") {
+            listeners.delete(args.eventId);
+            return;
+          }
           if (command === "client_state") return structuredClone(state);
           if (command === "save_settings") {
             if (control.failSettings) throw "Settings could not be saved";
@@ -141,6 +263,21 @@ test.beforeEach(async ({ page, baseURL }) => {
           }
           if (command === "create_identity") {
             state.identity = { publicKey: "a".repeat(64), npub: "npub-welcome-fixture", locked: false, keyExported: false };
+            persist();
+            return structuredClone(state);
+          }
+          if (command === "reveal_identity") {
+            if (args.publicKey !== state.identity.publicKey) throw "Incorrect identity reveal target";
+            const response: IdentityReveal = {
+              publicKey: state.identity.publicKey!, npub: state.identity.npub!, nsec: privateKey,
+              recoveryPhrase: control.recoveryPhraseAvailable ? recoveryPhrase : null,
+            };
+            if (control.holdReveal) await new Promise<void>((resolve) => { finishReveal = resolve; });
+            return response;
+          }
+          if (command === "abandon_pending_identity") {
+            if (Object.keys(args).length || !state.identity.creationPending) throw "No pending identity to abandon";
+            state.identity = { publicKey: null, npub: null, locked: false, keyExported: false, creationPending: false };
             persist();
             return structuredClone(state);
           }
@@ -157,6 +294,7 @@ test.beforeEach(async ({ page, baseURL }) => {
             return structuredClone(state);
           }
           if (command === "export_key") {
+            if (control.cancelExport) return false;
             state.identity.keyExported = true;
             persist();
             return true;
@@ -170,11 +308,23 @@ test.beforeEach(async ({ page, baseURL }) => {
             persist();
             return structuredClone(state);
           }
+          if (command === "load_listings") return structuredClone(state);
+          if (command === "scan_website") {
+            if (!listeners.size) throw "Subscribe to scan progress before importing";
+            progress = {
+              scanId: args.scanId, phase: "robots", currentUrl: args.url, sitemapsRead: 0,
+              pagesDiscovered: 1, pagesScanned: 0, listingPages: 0, uniqueListings: 0, errors: 0,
+              thumbnailsProcessed: 0, thumbnailsTotal: 0, interpreted: 0, interpretationTotal: 0,
+              complete: null, message: "Fixture checking source", lastError: null,
+            };
+            emitScan({});
+            return new Promise<AppState>((resolve) => { finishScan = resolve; });
+          }
           throw `Unexpected welcome IPC command: ${command}`;
         },
       },
     });
-  }, initial);
+  }, { initial, privateKey, recoveryPhrase: recoveryWords.join(" ") });
 });
 
 test("welcome has one header language selector, localized actions, black text and reduced motion at 320, 390 and desktop widths", async ({ page }, testInfo) => {
@@ -374,7 +524,7 @@ for (const [label, onboarded, termsAccepted] of [
   ["unfinished with terms", false, true],
   ["unfinished without terms", false, false],
 ] as const) {
-  test(`keyboard login saves the selected language before login_identity and routes an identity ${label}`, async ({ page }) => {
+  test(`keyboard login saves language and routes an identity ${label} without automatic backup or publication`, async ({ page }) => {
     await page.goto("/");
     await page.locator(".topbar .language-picker").selectOption("nl");
     await page.evaluate(({ onboarded, termsAccepted }) => {
@@ -513,7 +663,216 @@ test("Back from the first profile field returns to welcome and Continue resumes 
   expect(await page.evaluate(() => (window as any).__welcomeCalls.map(({ command }: { command: string }) => command))).toEqual(["client_state", "save_settings", "create_identity", "save_settings"]);
 });
 
-test("first identity uses local editorial fonts and a single content rail with export and consent publication gates", async ({ page, baseURL }) => {
+for (const hasPhrase of [true, false]) {
+  test(`private details are masked until native reveal with ${hasPhrase ? "24 synthetic words" : "no recovery phrase"} and never enter AppState or storage`, async ({ page }) => {
+    await openHandoff(page);
+    const handoff = page.locator(".identity-handoff");
+    await expectPrivateMasked(page);
+    await expect(handoff.locator(".identity-handoff-mask")).toHaveCount(2);
+    expect(await page.evaluate(() => (window as any).__welcomeCalls.some(({ command }: { command: string }) => command === "reveal_identity"))).toBe(false);
+    await page.evaluate((hasPhrase) => { (window as any).__welcomeControl.recoveryPhraseAvailable = hasPhrase; }, hasPhrase);
+    await handoff.getByRole("button", { name: "Reveal private details", exact: true }).click();
+    await expect(handoff.getByTestId("private-key")).toHaveText(privateKey);
+    if (hasPhrase) await expect(handoff.locator(".identity-handoff-words li")).toHaveText(recoveryWords.map((word, index) => `${index + 1}${word}`));
+    else {
+      await expect(handoff.locator(".identity-handoff-words")).toHaveCount(0);
+      await expect(handoff.locator(".identity-handoff-unavailable")).toHaveText(identityHandoffCopy("en", "unavailablePhrase"));
+    }
+    expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "reveal_identity")))
+      .toEqual([{ command: "reveal_identity", args: { publicKey: "a".repeat(64) } }]);
+    await expectNoPrivateState(page);
+    await expectNoPublication(page);
+    await handoff.getByRole("button", { name: "Hide private details", exact: true }).click();
+    await expectPrivateMasked(page);
+    await expect(handoff.locator(".identity-handoff-mask")).toHaveCount(2);
+  });
+}
+
+test("revealed private details hide after 60 seconds, on window blur and on navigation", async ({ page }) => {
+  await page.clock.install();
+  await openHandoff(page);
+  const handoff = page.locator(".identity-handoff");
+  const reveal = handoff.getByRole("button", { name: "Reveal private details", exact: true });
+  await reveal.click();
+  await expect(handoff.getByTestId("private-key")).toBeVisible();
+  await page.clock.fastForward(59_000);
+  await expect(handoff.getByTestId("private-key")).toBeVisible();
+  await page.clock.fastForward(1_000);
+  await expectPrivateMasked(page);
+  await reveal.click();
+  await expect(handoff.getByTestId("private-key")).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+  await expectPrivateMasked(page);
+  await reveal.click();
+  await expect(handoff.getByTestId("private-key")).toBeVisible();
+  await handoff.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(page.locator(".profile-setup")).toBeVisible();
+  await expectPrivateMasked(page);
+  await expectNoPrivateState(page);
+  await expectNoPublication(page);
+});
+
+test("a late native reveal cannot repopulate a handoff after navigating away and returning", async ({ page }) => {
+  await openHandoff(page);
+  await page.evaluate(() => { (window as any).__welcomeControl.holdReveal = true; });
+  const handoff = page.locator(".identity-handoff");
+  await handoff.getByRole("button", { name: "Reveal private details", exact: true }).click();
+  await expect(handoff.locator(".identity-handoff-private")).toHaveAttribute("aria-busy", "true");
+  await expect.poll(() => page.evaluate(() => (window as any).__welcomeReveal.pending())).toBe(true);
+  await handoff.getByRole("button", { name: "Back", exact: true }).click();
+  const setup = page.locator(".profile-setup");
+  for (const [name, value] of [["name", "Fixture broker"], ["business", "Fixture agency"], ["website", "https://agency.be"]] as const) {
+    await expect(setup.locator(`input[name="${name}"]`)).toHaveValue(value);
+    await setup.locator('button[type="submit"]').click();
+  }
+  await setup.getByRole("button", { name: "Skip image", exact: true }).click();
+  await expect(handoff).toBeVisible();
+  await page.evaluate(() => { (window as any).__welcomeReveal.release(); });
+  await expectPrivateMasked(page);
+  await expect(handoff.locator(".identity-handoff-mask")).toHaveCount(2);
+  await expect(handoff.locator(".identity-handoff-private")).toHaveAttribute("aria-busy", "false");
+  await page.evaluate(() => { (window as any).__welcomeControl.holdReveal = false; });
+  await handoff.getByRole("button", { name: "Reveal private details", exact: true }).click();
+  await expect(handoff.getByTestId("private-key")).toHaveText(privateKey);
+  await expectNoPrivateState(page);
+  await expectNoPublication(page);
+});
+
+test("Copy public key copies only npub even while private details are revealed", async ({ page }) => {
+  await openHandoff(page);
+  const handoff = page.locator(".identity-handoff");
+  const copy = handoff.getByRole("button", { name: "Copy public key", exact: true });
+  await copy.click();
+  await handoff.getByRole("button", { name: "Reveal private details", exact: true }).click();
+  await expect(handoff.getByTestId("private-key")).toHaveText(privateKey);
+  await copy.click();
+  await expect(handoff.getByRole("status").filter({ hasText: "Public key copied." })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__welcomeClipboard)).toEqual(["npub-welcome-fixture", "npub-welcome-fixture"]);
+  await expect(handoff.getByRole("button", { name: /copy/i })).toHaveCount(1);
+  await expectNoPrivateState(page);
+  await expectNoPublication(page);
+});
+
+test("cancelling native backup blocks Continue; saving, reviewing and going Back never accepts terms or publishes", async ({ page }) => {
+  await openHandoff(page);
+  const handoff = page.locator(".identity-handoff");
+  await page.evaluate(() => { (window as any).__welcomeControl.cancelExport = true; });
+  await handoff.getByRole("button", { name: "Save private backup", exact: true }).click();
+  await expect(handoff.getByRole("button", { name: "Save private backup", exact: true })).toBeEnabled();
+  await expect(handoff.locator(".identity-handoff-next")).toBeDisabled();
+  await expect(handoff.getByRole("status").filter({ hasText: identityHandoffCopy("en", "backupNeeded") })).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__welcomeControl.state.identity.keyExported)).toBe(false);
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "export_key")))
+    .toEqual([{ command: "export_key", args: {} }]);
+  await expect(page.locator(".profile-approval-summary")).toHaveCount(0);
+  await expectNoPublication(page);
+  await page.evaluate(() => { (window as any).__welcomeControl.cancelExport = false; });
+  await handoff.getByRole("button", { name: "Save private backup", exact: true }).click();
+  await expect(handoff.locator(".identity-handoff-next")).toBeEnabled();
+  await handoff.locator(".identity-handoff-next").click();
+  await expectApproval(page, "en");
+  await page.locator(".wizard-card").getByRole("button", { name: "Back", exact: true }).click();
+  await expect(handoff).toBeVisible();
+  await expect(handoff.locator(".identity-handoff-next")).toBeEnabled();
+  await expect(handoff.getByRole("checkbox")).toHaveCount(0);
+  await expectPrivateMasked(page);
+  await handoff.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(page.locator('.profile-setup input[name="name"]')).toHaveValue("Fixture broker");
+  await expectNoPublication(page);
+  expect(await page.evaluate(() => ({
+    termsAccepted: (window as any).__welcomeControl.state.termsAccepted,
+    onboarded: (window as any).__welcomeControl.state.onboarded,
+    profile: (window as any).__welcomeControl.state.profile,
+  }))).toEqual({ termsAccepted: false, onboarded: false, profile: null });
+});
+
+test("first import is compact and vertically centered, with one ownership checkbox and an editable collapsed source", async ({ page }) => {
+  await openImport(page);
+  const connect = page.locator(".import-screen > .connect-card");
+  const form = connect.locator(".listing-import-form");
+  const source = form.locator("details.import-source");
+  const input = source.locator('input[name="source-url"]');
+  const consent = form.getByRole("checkbox", { name: listingImportCopy("en", "consent"), exact: true });
+  const start = form.getByRole("button", { name: "Start import", exact: true });
+  await expect(connect.getByRole("heading", { level: 2 })).toHaveText("Import your listings");
+  await expect(connect.locator("form")).toHaveCount(1);
+  await expect(source).not.toHaveAttribute("open");
+  await expect(source.locator("summary")).toContainText("agency.be");
+  await expect(input).toHaveValue("https://agency.be");
+  await expect(input).not.toBeVisible();
+  await expect(input).not.toHaveAttribute("readonly");
+  await expect(page.getByRole("checkbox")).toHaveCount(1);
+  await expect(consent).toHaveAttribute("name", "consent");
+  await expect(consent).not.toBeChecked();
+  await expect(start).toHaveClass(/\bprimary\b/);
+  await expect(start).toBeDisabled();
+  await expect(connect.locator(".skip-button")).toHaveClass(/\btext-button\b/);
+  await expect(connect.locator(".skip-button")).not.toHaveClass(/\bprimary\b/);
+  for (const width of [320, 390, 1440]) {
+    await page.setViewportSize({ width, height: 1000 });
+    await expectSingleContentRail(page, connect);
+    const geometry = await connect.evaluate((element) => {
+      const bounds = element.getBoundingClientRect();
+      const main = element.closest("main")!.getBoundingClientRect();
+      return { width: bounds.width, height: bounds.height, mainHeight: main.height,
+        center: bounds.top + bounds.height / 2, mainCenter: main.top + main.height / 2 };
+    });
+    expect(geometry.width).toBeLessThanOrEqual(560);
+    expect(geometry.height).toBeLessThan(geometry.mainHeight);
+    expect(Math.abs(geometry.center - geometry.mainCenter)).toBeLessThanOrEqual(2);
+    await expectFits(page.locator("html"));
+  }
+  await consent.check();
+  await expect(start).toBeEnabled();
+  await source.locator("summary").click();
+  await expect(input).toBeVisible();
+  await input.fill("https://other-agency.be/listings");
+  await expect(consent).not.toBeChecked();
+  await expect(start).toBeDisabled();
+  await expect(source.locator("summary")).toContainText("other-agency.be");
+  await expect(form.locator(".import-source-help")).toHaveText(listingImportCopy("en", "sourceHelp"));
+  await input.fill("http://localhost");
+  await expect(source).toHaveAttribute("open", "");
+  await expect(input).toHaveAttribute("aria-invalid", "true");
+  await expect(form.getByRole("alert")).toHaveText(listingImportCopy("en", "sourceInvalid"));
+  await expect(start).toBeDisabled();
+  expect(await page.evaluate(() => (window as any).__welcomeControl.state.profile.website)).toBe("https://agency.be");
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "scan_website"))).toEqual([]);
+});
+
+test("Start import subscribes to native scan events and returns to private review without publishing listings", async ({ page }) => {
+  await openImport(page);
+  const form = page.locator(".import-screen .listing-import-form");
+  await form.locator('input[name="consent"]').check();
+  await form.getByRole("button", { name: "Start import", exact: true }).click();
+  await expect(page.getByRole("dialog").locator(".scan-progress")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__welcomeScan.listeners())).toBe(1);
+  const scans = await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "scan_website"));
+  expect(scans).toEqual([{ command: "scan_website", args: { url: "https://agency.be", scanId: expect.any(String) } }]);
+  await page.evaluate(() => { (window as any).__welcomeScan.emit({
+    phase: "page", pagesDiscovered: 4, pagesScanned: 2, listingPages: 0, message: "Fixture scanning pages",
+  }); });
+  await expect(page.getByRole("progressbar")).toHaveAttribute("value", "2");
+  await expect(page.getByRole("progressbar")).toHaveAttribute("max", "4");
+  await page.evaluate(() => { (window as any).__welcomeScan.finish(); });
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator(".portfolio")).toBeVisible();
+  await expect.poll(() => page.evaluate(() => (window as any).__welcomeScan.listeners())).toBe(0);
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => ["publish_changes", "publish_nip05"].includes(command)))).toEqual([]);
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "save_profile"))).toHaveLength(1);
+});
+
+test("quiet Skip loads existing listings without source ownership consent or a scan", async ({ page }) => {
+  await openImport(page);
+  await expect(page.locator('.import-screen input[name="consent"]')).not.toBeChecked();
+  await page.locator(".import-screen .skip-button").click();
+  await expect(page.locator(".portfolio")).toBeVisible();
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) =>
+    ["load_listings", "scan_website", "publish_changes"].includes(command),
+  ))).toEqual([{ command: "load_listings", args: {} }]);
+});
+
+test("first identity uses local fonts and separates private backup from explicit public approval", async ({ page, baseURL }) => {
   const fontRequests: Request[] = [];
   const external: string[] = [];
   page.on("request", (request) => {
@@ -548,45 +907,53 @@ test("first identity uses local editorial fonts and a single content rail with e
   await expect(card.locator(".profile-setup-counter")).toHaveText("Profile 4 of 4");
   await card.getByRole("button", { name: "Use an image link", exact: true }).click();
   await card.locator('input[name="picture"]').fill("https://agency.be/skipped-logo.jpg");
+  await expect(card.locator('button[type="submit"]')).toHaveAccessibleName("Secure identity key");
   await card.getByRole("button", { name: "Skip image", exact: true }).click();
-  await expect(card.locator(".account-heading h2")).toHaveText(translate("en", "keyTitle"));
-  await expectLoadedHeadingFont(card.locator(".account-heading h2"), "Cormorant Garamond");
+  const handoff = card.locator(".identity-handoff");
+  await expect(handoff.getByRole("heading", { level: 2 })).toHaveText(identityHandoffCopy("en", "heading"));
+  await expectLoadedHeadingFont(handoff.locator("h2"), "Cormorant Garamond");
+  await expect(handoff.getByRole("checkbox")).toHaveCount(0);
+  await expectPrivateMasked(page);
+  await expect(handoff.locator(".identity-handoff-next")).toHaveAccessibleName("Continue to public review");
+  await expect(handoff.locator(".identity-handoff-next")).toBeDisabled();
+  await expect(handoff.getByRole("button", { name: "Accept terms & publish profile", exact: true })).toHaveCount(0);
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     await expectSingleContentRail(page, card);
     await expectHeader(page, false);
     await expectFits(page.locator("html"));
   }
-  const publish = card.getByRole("button", { name: "Publish brokerage profile", exact: true });
-  const checkboxes = card.getByRole("checkbox");
-  await expect(checkboxes).toHaveCount(3);
-  await expect(publish).toBeDisabled();
-  for (const checkbox of await checkboxes.all()) await checkbox.check();
-  await expect(publish).toBeDisabled();
-  for (const checkbox of await checkboxes.all()) await checkbox.uncheck();
-  await card.getByRole("button", { name: "Save private key .txt", exact: true }).click();
-  await expect(card.getByRole("button", { name: "Key file saved", exact: true })).toBeVisible();
-  await expect(publish).toBeDisabled();
-  for (const checkbox of await checkboxes.all()) await checkbox.check();
-  await expect(publish).toBeEnabled();
-  for (const checkbox of await checkboxes.all()) {
-    await checkbox.uncheck();
-    await expect(publish).toBeDisabled();
-    await checkbox.check();
-    await expect(publish).toBeEnabled();
-  }
-  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => ["save_profile", "publish_changes", "publish_nip05"].includes(command)))).toEqual([]);
+  await expectNoPublication(page);
+  await handoff.getByRole("button", { name: "Save private backup", exact: true }).click();
+  await expect(handoff.getByRole("status").filter({ hasText: identityHandoffCopy("en", "backupSaved") })).toBeVisible();
+  await expect(handoff.locator(".identity-handoff-next")).toBeEnabled();
+  expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "export_key")))
+    .toEqual([{ command: "export_key", args: {} }]);
+  await expectNoPublication(page);
+  expect(await page.evaluate(() => (window as any).__welcomeControl.state.termsAccepted)).toBe(false);
+  await handoff.locator(".identity-handoff-next").click();
+  await expectApproval(page, "en");
+  await expect(card.locator(".account-heading h2")).toHaveText("Review your public profile");
+  await expect(card.locator(".profile-approval-summary")).toContainText("Fixture broker");
+  await expect(card.locator(".profile-approval-summary")).toContainText("Fixture agency");
+  await expect(card.locator(".profile-approval-summary")).toContainText("https://agency.be");
+  await expect(card.locator(".profile-approval-summary")).not.toContainText("skipped-logo.jpg");
+  await expectNoPublication(page);
+  expect(await page.evaluate(() => (window as any).__welcomeControl.state.termsAccepted)).toBe(false);
+  const publish = card.getByRole("button", { name: "Accept terms & publish profile", exact: true });
   await publish.click();
-  const connect = page.locator(".connect-card");
+  const connect = page.locator(".import-screen > .connect-card");
   await expect(connect).toBeVisible();
-  await expect(connect.getByRole("heading", { name: "Import Listing Scan", exact: true })).toBeVisible();
+  await expect(connect.getByRole("heading", { name: "Import your listings", exact: true })).toBeVisible();
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     await expectSingleContentRail(page, connect);
     await expectHeader(page, false);
     await expectFits(page.locator("html"));
   }
-  await expect(connect.getByRole("textbox", { name: "Website URL to scan", exact: true })).toHaveValue("https://agency.be");
+  await expect(connect.locator('input[name="source-url"]')).toHaveValue("https://agency.be");
+  await expect(connect.locator("details.import-source")).not.toHaveAttribute("open");
+  await expect(connect.getByRole("checkbox")).toHaveCount(1);
   await expect(page.locator(".topbar .wordmark")).toBeVisible();
   await expect(page.locator(".topbar .language-picker")).toBeVisible();
   expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "save_profile").map(({ args }: { args: unknown }) => args))).toEqual([{
@@ -609,7 +976,8 @@ test("first identity uses local editorial fonts and a single content rail with e
 });
 
 for (const language of ["en", "nl", "fr", "de"] as const) {
-  test(`direct profile and review in ${language} validate required fields and fit all widths without publication`, async ({ page }, testInfo) => {
+  test(`profile, handoff, approval and import in ${language} validate fields and fit all widths with explicit publication only`, async ({ page }, testInfo) => {
+    test.setTimeout(60_000);
     await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto("/");
     await page.locator(".topbar .language-picker").selectOption(language);
@@ -666,6 +1034,7 @@ for (const language of ["en", "nl", "fr", "de"] as const) {
     await setup.locator(".picture-modes button").last().click();
     await expect(setup.locator('input[name="picture"]')).not.toHaveAttribute("required");
     await setup.locator('input[name="picture"]').fill("not-an-image-url");
+    await expect(next).toHaveAccessibleName(profileSetupCopy(language, "review"));
     await next.click();
     await expect(setup.getByRole("alert")).toHaveText(profileSetupCopy(language, "pictureInvalid"));
     await page.setViewportSize(testInfo.project.use.viewport!);
@@ -682,19 +1051,95 @@ for (const language of ["en", "nl", "fr", "de"] as const) {
     }
     await setup.getByRole("button", { name: profileSetupCopy(language, "skip"), exact: true }).click();
     await expect(setup).toHaveCount(0);
-    await expect(card.getByRole("heading", { level: 2 })).toHaveText(translate(language, "keyTitle"));
-    await expect(card.getByRole("checkbox")).toHaveCount(3);
-    await expect(card.getByRole("button", { name: translate(language, "finishOnboarding"), exact: true })).toBeDisabled();
+    const handoff = card.locator(".identity-handoff");
+    await expect(handoff).toHaveAttribute("lang", language);
+    await expect(handoff.getByRole("heading", { level: 2 })).toHaveText(identityHandoffCopy(language, "heading"));
+    await expect(handoff.getByRole("checkbox")).toHaveCount(0);
+    await expect(handoff.getByTestId("public-key")).toHaveText("npub-welcome-fixture");
+    await expect(handoff.locator(".identity-handoff-mask")).toHaveCount(2);
+    await expectPrivateMasked(page);
+    await expect(handoff.locator(".identity-handoff-next")).toHaveAccessibleName(identityHandoffCopy(language, "continue"));
+    await expect(handoff.locator(".identity-handoff-next")).toBeDisabled();
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await expectSingleContentRail(page, card);
+      await expectHeader(page, false);
+      await expect(handoff.locator("h2")).toHaveCSS("font-family", /^["']?Cormorant Garamond["']?(?:,|$)/);
+      await expectFits(handoff);
+      await expectFits(handoff.getByTestId("public-key"));
+      for (const control of await card.getByRole("button").all()) await expectFits(control);
+      await expectFits(page.locator("html"));
+    }
+    expect(await page.evaluate(() => (window as any).__welcomeCalls.map(({ command }: { command: string }) => command)))
+       .toEqual(["client_state", "save_settings", "create_identity"]);
+    if (language === "en") {
+      await page.setViewportSize(testInfo.project.use.viewport!);
+      await page.screenshot({ path: testInfo.outputPath("key-handoff-masked.png"), fullPage: true });
+    }
+    await handoff.getByRole("button", { name: identityHandoffCopy(language, "reveal"), exact: true }).click();
+    await expect(handoff.getByTestId("private-key")).toHaveText(privateKey);
+    await expect(handoff.locator(".identity-handoff-words li")).toHaveCount(24);
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await expectFits(handoff.getByTestId("private-key"));
+      await expectFits(handoff.locator(".identity-handoff-words"));
+      for (const control of await handoff.getByRole("button").all()) await expectFits(control);
+      await expectFits(page.locator("html"));
+    }
+    if (language === "en") {
+      await page.setViewportSize(testInfo.project.use.viewport!);
+      await page.screenshot({ path: testInfo.outputPath("key-handoff-fixture-revealed.png"), fullPage: true });
+    }
+    await handoff.getByRole("button", { name: identityHandoffCopy(language, "hide"), exact: true }).click();
+    await expectPrivateMasked(page);
+    await expectNoPublication(page);
+    await handoff.getByRole("button", { name: identityHandoffCopy(language, "backup"), exact: true }).click();
+    await expect(handoff.locator(".identity-handoff-next")).toBeEnabled();
+    await handoff.locator(".identity-handoff-next").click();
+    await expectApproval(page, language);
+    for (const value of ["Alex Morgan", "Canal & Garden Realty", "https://agency.be"])
+      await expect(card.locator(".profile-approval-summary")).toContainText(value);
+    await expectNoPublication(page);
+    expect(await page.evaluate(() => (window as any).__welcomeControl.state.termsAccepted)).toBe(false);
     for (const width of [320, 390, 1440]) {
       await page.setViewportSize({ width, height: 1000 });
       await expectSingleContentRail(page, card);
       await expectHeader(page, false);
       await expect(card.locator(".account-heading h2")).toHaveCSS("font-family", /^["']?Cormorant Garamond["']?(?:,|$)/);
       await expect(card.locator(".account-heading h2")).toHaveCSS("color", "rgb(0, 0, 0)");
-      for (const control of await card.getByRole("button").all()) await expectFits(control);
+      await expectFits(card.locator(".profile-approval-summary"));
+      for (const control of await card.locator("button, .terms > p").all()) await expectFits(control);
       await expectFits(page.locator("html"));
     }
-    expect(await page.evaluate(() => (window as any).__welcomeCalls.map(({ command }: { command: string }) => command)))
-      .toEqual(["client_state", "save_settings", "create_identity"]);
+    if (language === "en") {
+      await page.setViewportSize(testInfo.project.use.viewport!);
+      await page.screenshot({ path: testInfo.outputPath("public-profile-approval.png"), fullPage: true });
+    }
+    await card.getByRole("button", { name: translate(language, "finishOnboarding"), exact: true }).click();
+    const connect = page.locator(".import-screen > .connect-card");
+    await expect(connect.getByRole("heading", { level: 2 })).toHaveText(translate(language, "connectTitle"));
+    await expect(connect.locator(".listing-import-preview")).toHaveText(listingImportCopy(language, "preview"));
+    await expect(connect.getByRole("checkbox")).toHaveCount(1);
+    await expect(connect.getByRole("checkbox")).toHaveAccessibleName(listingImportCopy(language, "consent"));
+    await expect(connect.locator(".listing-import-start")).toHaveText(listingImportCopy(language, "start"));
+    await expect(connect.locator(".listing-import-start")).toBeDisabled();
+    await expect(connect.locator(".skip-button")).toHaveText(translate(language, "skip"));
+    await expect(connect.locator("details.import-source")).not.toHaveAttribute("open");
+    for (const width of [320, 390, 1440]) {
+      await page.setViewportSize({ width, height: 1000 });
+      await expectSingleContentRail(page, connect);
+      await expectHeader(page, false);
+      for (const control of await connect.locator("summary, label, button, .listing-import-preview").all()) await expectFits(control);
+      await expectFits(page.locator("html"));
+    }
+    if (language === "en") {
+      await page.setViewportSize(testInfo.project.use.viewport!);
+      await page.screenshot({ path: testInfo.outputPath("centered-listing-import.png"), fullPage: true });
+    }
+    expect(await page.evaluate(() => (window as any).__welcomeCalls.filter(({ command }: { command: string }) => command === "save_profile").map(({ args }: { args: unknown }) => args)))
+      .toEqual([{
+        profile: { name: "Alex Morgan", businessName: "Canal & Garden Realty", website: "https://agency.be", phone: "", picture: null },
+        acceptTerms: true, pictureAttachment: null,
+      }]);
   });
 }

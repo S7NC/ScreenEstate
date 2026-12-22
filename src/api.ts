@@ -11,12 +11,16 @@ import type {
   UpdateCheck,
   PublishProgress,
   PublishResponse,
+  IdentityReveal,
 } from "./types";
 
 export const available = () => isTauri();
 export const checkForUpdates = () => invoke<UpdateCheck>("check_for_updates");
 export const state = () => invoke<AppState>("client_state");
 export const createIdentity = () => invoke<AppState>("create_identity");
+export const abandonPendingIdentity = () => invoke<AppState>("abandon_pending_identity");
+export const revealIdentity = (publicKey: string) =>
+  invoke<IdentityReveal>("reveal_identity", { publicKey });
 export const login = (secret: string, passphrase: string) =>
   invoke<AppState>("login_identity", { secret, passphrase });
 export const unlock = () => invoke<AppState>("unlock_identity");

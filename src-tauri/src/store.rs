@@ -17,6 +17,10 @@ use std::{
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Account {
     generated: bool,
+    #[serde(default)]
+    recovery_phrase_required: bool,
+    #[serde(default)]
+    creation_pending: bool,
     exported: bool,
     terms: Option<Consent>,
     profile: Option<Profile>,
@@ -148,6 +152,7 @@ pub struct Store {
     cache: Cache,
     active: Option<String>,
     keys: Option<Keys>,
+    pending_creation: Option<(Keys, zeroize::Zeroizing<String>)>,
     nip05_session: u64,
     scan_generation: u64,
     settings: Settings,
@@ -206,6 +211,7 @@ impl Store {
             cache,
             active,
             keys: None,
+            pending_creation: None,
             nip05_session: 0,
             scan_generation: 0,
             settings,
@@ -218,6 +224,16 @@ impl Store {
         self.active
             .clone()
             .ok_or_else(|| fail("Create or log in to an identity first"))
+    }
+    fn pending_identity(&self) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT value FROM config WHERE key='pending_identity'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?)
     }
     fn unlocked(&self) -> Result<&Keys> {
         let keys = self
@@ -382,6 +398,7 @@ impl Store {
                 npub,
                 locked: self.keys.is_none(),
                 key_exported: account.as_ref().is_some_and(|a| a.exported),
+                creation_pending: self.active.is_none() && self.pending_identity()?.is_some(),
             },
             profile: account.as_ref().and_then(|a| a.profile.clone()),
             nip05: account
@@ -540,19 +557,58 @@ impl Store {
         Ok(state)
     }
     fn activate(&mut self, keys: Keys, generated: bool) -> Result<AppState> {
-        self.vault.put(&keys)?;
         let public = keys.public_key().to_hex();
-        let account = Account {
+        let existing: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM accounts WHERE pubkey=?1",
+                [&public],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let existing = existing
+            .map(|value| serde_json::from_str::<Account>(&value))
+            .transpose()?;
+        let mut account = existing.unwrap_or(Account {
             generated,
             ..Account::default()
-        };
+        });
+        self.vault.put(&keys)?;
+        let restored = identity::stored_key(self.vault.as_ref(), &public)?;
+        if restored.secret_key() != keys.secret_key() {
+            return Err(fail("OS key store verification failed"));
+        }
+        // Automatic creation must verify both entries. Explicit backup imports may
+        // restore signing access without a phrase, but never downgrade its marker.
+        if generated && account.creation_pending {
+            let (restored, _) = identity::stored(self.vault.as_ref(), &public, true)?;
+            if restored.secret_key() != keys.secret_key() {
+                return Err(fail("OS key store verification failed"));
+            }
+        }
+        let was_pending = account.creation_pending;
+        account.creation_pending = false;
         let tx = self.db.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO accounts VALUES(?1,?2)",
             params![public, serde_json::to_string(&account)?],
         )?;
+        if was_pending {
+            tx.execute("UPDATE accounts SET value=json_set(value,'$.creation_pending',json('false')) WHERE pubkey=?1", [&public])?;
+        }
         tx.execute("INSERT INTO config VALUES('active',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value", [&public])?;
+        tx.execute(
+            "DELETE FROM config WHERE key='pending_identity' AND value=?1",
+            [&public],
+        )?;
         tx.commit()?;
+        if self
+            .pending_creation
+            .as_ref()
+            .is_some_and(|(keys, _)| keys.public_key().to_hex() == public)
+        {
+            self.pending_creation = None;
+        }
         self.keys = Some(keys);
         self.active = Some(public);
         self.nip05_session = self.nip05_session.wrapping_add(1);
@@ -564,23 +620,239 @@ impl Store {
                 "Log out before explicitly creating a different identity",
             ));
         }
-        self.activate(Keys::generate(), true)
+        let public = if let Some(public) = self.pending_identity()? {
+            let value: String = self.db.query_row(
+                "SELECT value FROM accounts WHERE pubkey=?1",
+                [&public],
+                |r| r.get(0),
+            )?;
+            let account: Account = serde_json::from_str(&value)?;
+            if !account.creation_pending || !account.generated || !account.recovery_phrase_required
+            {
+                return Err(fail(
+                    "Unfinished reservation does not belong to a never-activated creation",
+                ));
+            }
+            if self.pending_creation.is_none() {
+                let phrase = self.vault.get_phrase(&public)?.ok_or_else(|| fail(
+                    "Unfinished creation has no saved recovery phrase; import its original backup or explicitly abandon it",
+                ))?;
+                let (keys, phrase) = identity::import_with_phrase(&phrase, "").map_err(|_| {
+                    fail("Saved recovery phrase is invalid; unfinished identity was not replaced")
+                })?;
+                let phrase = phrase.ok_or_else(|| fail("Saved recovery phrase is invalid"))?;
+                if keys.public_key().to_hex() != public {
+                    return Err(fail(
+                        "Saved recovery phrase does not match the unfinished identity",
+                    ));
+                }
+                self.pending_creation = Some((keys, phrase));
+            }
+            public
+        } else {
+            let (keys, phrase) = identity::generate()?;
+            let public = keys.public_key().to_hex();
+            let account = Account {
+                generated: true,
+                recovery_phrase_required: true,
+                creation_pending: true,
+                ..Account::default()
+            };
+            let tx = self.db.transaction()?;
+            tx.execute(
+                "INSERT INTO accounts VALUES(?1,?2)",
+                params![public, serde_json::to_string(&account)?],
+            )?;
+            tx.execute(
+                "INSERT INTO config VALUES('pending_identity',?1)",
+                [&public],
+            )?;
+            tx.commit()?;
+            self.pending_creation = Some((keys, phrase));
+            public
+        };
+        let (keys, phrase) = self
+            .pending_creation
+            .as_ref()
+            .ok_or_else(|| fail("Unfinished identity is unavailable"))?;
+        if keys.public_key().to_hex() != public {
+            return Err(fail("Unfinished identity does not match its reservation"));
+        }
+        // Retain the original pair in native memory on every failure, and save the
+        // phrase first so a restart can repair a failed private-key write.
+        self.vault.put_phrase(&public, phrase)?;
+        self.activate(keys.clone(), true)
+    }
+    pub fn abandon_pending_identity(&mut self) -> Result<AppState> {
+        if self.active.is_some() || self.keys.is_some() {
+            return Err(fail("Log out before abandoning an unfinished creation"));
+        }
+        let public = self
+            .pending_identity()?
+            .ok_or_else(|| fail("There is no unfinished creation to abandon"))?;
+        let tx = self.db.transaction()?;
+        let value: String = tx.query_row(
+            "SELECT value FROM accounts WHERE pubkey=?1",
+            [&public],
+            |r| r.get(0),
+        )?;
+        let account: Account = serde_json::from_str(&value)?;
+        if !account.creation_pending
+            || !account.generated
+            || !account.recovery_phrase_required
+            || account.exported
+            || account.onboarded
+            || account.terms.is_some()
+            || account.profile.is_some()
+            || account.nip05.skipped
+            || account.nip05.revision != 0
+            || account.nip05.evidence.is_some()
+        {
+            return Err(fail(
+                "Only a never-activated unfinished creation can be abandoned",
+            ));
+        }
+        let occupied: bool = tx.query_row(
+            "SELECT EXISTS(
+            SELECT 1 FROM config WHERE key='active'
+            UNION ALL SELECT 1 FROM events WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM outbox WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM drafts WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM demo_listings WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM mappings WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM scans WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM profile_pictures WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM preview_sources WHERE pubkey=?1
+            UNION ALL SELECT 1 FROM preview_errors WHERE pubkey=?1
+        )",
+            [&public],
+            |r| r.get(0),
+        )?;
+        if occupied {
+            return Err(fail(
+                "An identity with saved account data cannot be abandoned",
+            ));
+        }
+        tx.execute("DELETE FROM accounts WHERE pubkey=?1", [&public])?;
+        tx.execute(
+            "DELETE FROM config WHERE key='pending_identity' AND value=?1",
+            [&public],
+        )?;
+        tx.commit()?;
+        self.pending_creation = None;
+        // Deliberately leave unused OS entries intact: deleting them could destroy
+        // valid credentials retained independently of this unfinished reservation.
+        self.nip05_session = self.nip05_session.wrapping_add(1);
+        self.client_state()
     }
     pub fn login_identity(&mut self, secret: &str, passphrase: &str) -> Result<AppState> {
-        self.activate(identity::import(secret, passphrase)?, false)?;
+        let (keys, phrase) = identity::import_with_phrase(secret, passphrase)?;
+        if let Some(phrase) = phrase {
+            let required: bool = self
+                .db
+                .query_row(
+                    "SELECT value FROM accounts WHERE pubkey=?1",
+                    [keys.public_key().to_hex()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?
+                .map(|value| serde_json::from_str::<Account>(&value))
+                .transpose()?
+                .is_some_and(|account| account.recovery_phrase_required);
+            if required {
+                self.vault
+                    .put_phrase(&keys.public_key().to_hex(), &phrase)?;
+                let saved = self
+                    .vault
+                    .get_phrase(&keys.public_key().to_hex())?
+                    .ok_or_else(|| fail("OS recovery phrase store verification failed"))?;
+                if saved.as_str() != phrase.as_str() {
+                    return Err(fail("OS recovery phrase store verification failed"));
+                }
+            }
+        }
+        self.activate(keys, false)?;
         // Login remains possible offline, but every save still requires a successful fresh read.
         let _ = self.refresh_profile();
         self.client_state()
     }
     pub fn unlock_identity(&mut self) -> Result<AppState> {
         let public = self.public()?;
-        let keys = self.vault.get(&public)?;
+        let keys = identity::stored_key(self.vault.as_ref(), &public)?;
         self.keys = Some(keys);
+        self.nip05_session = self.nip05_session.wrapping_add(1);
         self.client_state()
+    }
+    pub fn reveal_identity(&self, expected_public_key: &str) -> Result<IdentityReveal> {
+        let unlocked = self.unlocked()?;
+        let public = self.public()?;
+        if public != expected_public_key {
+            return Err(fail(
+                "Selected identity changed; request the active identity again",
+            ));
+        }
+        let (keys, phrase) = identity::stored(
+            self.vault.as_ref(),
+            &public,
+            self.account()?.recovery_phrase_required,
+        )?;
+        if keys.secret_key() != unlocked.secret_key() {
+            return Err(fail("OS key store verification failed"));
+        }
+        Ok(IdentityReveal {
+            public_key: public,
+            npub: keys
+                .public_key()
+                .to_bech32()
+                .map_err(|_| fail("Cannot encode public key"))?,
+            nsec: keys
+                .secret_key()
+                .to_bech32()
+                .map_err(|_| fail("Cannot encode private key"))?,
+            recovery_phrase: phrase.map(|phrase| phrase.to_string()),
+        })
+    }
+    #[cfg(any(feature = "desktop", test))]
+    pub(crate) fn export_key_shared(
+        shared: &std::sync::Mutex<Self>,
+        picker: impl FnOnce() -> Result<Option<std::path::PathBuf>>,
+    ) -> Result<bool> {
+        let lock = || {
+            shared
+                .lock()
+                .map_err(|_| fail("Client lock unavailable; restart the application"))
+        };
+        let (public, session) = {
+            let store = lock()?;
+            store.unlocked()?;
+            (store.public()?, store.nip05_session)
+        };
+        let Some(path) = picker()? else {
+            return Ok(false);
+        };
+        let mut store = lock()?;
+        if store.nip05_session != session || store.public()? != public {
+            return Err(fail(
+                "Identity session changed while exporting; choose the backup again",
+            ));
+        }
+        // Hold the lock through validation, secret reads and the atomic write.
+        store.export_to(&path)
     }
     #[cfg(any(feature = "desktop", test))]
     pub(crate) fn export_to(&mut self, path: &Path) -> Result<bool> {
-        identity::export(self.unlocked()?, path)?;
+        let unlocked = self.unlocked()?;
+        let (keys, phrase) = identity::stored(
+            self.vault.as_ref(),
+            &self.public()?,
+            self.account()?.recovery_phrase_required,
+        )?;
+        if keys.secret_key() != unlocked.secret_key() {
+            return Err(fail("OS key store verification failed"));
+        }
+        identity::export(&keys, path, phrase.as_ref().map(|p| p.as_str())).map_err(|_| {
+            fail("Private backup could not be written securely; export was not recorded")
+        })?;
         let mut account = self.account()?;
         account.exported = true;
         self.put_account(&account)?;
@@ -3155,22 +3427,66 @@ mod tests {
         }
     }
     #[derive(Clone, Default)]
-    struct FakeVault(Arc<Mutex<BTreeMap<String, String>>>);
+    struct FakeVault(
+        Arc<Mutex<BTreeMap<String, String>>>,
+        Arc<Mutex<BTreeMap<String, String>>>,
+        Arc<Mutex<Option<&'static str>>>,
+    );
     impl Vault for FakeVault {
         fn put(&self, keys: &Keys) -> Result<()> {
+            if *self.2.lock().unwrap() == Some("put_key") {
+                return Err(fail("OS key store refused the secret"));
+            }
             self.0.lock().unwrap().insert(
                 keys.public_key().to_hex(),
-                keys.secret_key().to_secret_hex(),
+                if *self.2.lock().unwrap() == Some("put_key_corrupt") {
+                    "invalid stored key".into()
+                } else {
+                    keys.secret_key().to_secret_hex()
+                },
             );
             Ok(())
         }
         fn get(&self, public: &str) -> Result<Keys> {
+            if *self.2.lock().unwrap() == Some("get_key") {
+                return Err(fail("OS key store unavailable"));
+            }
             self.0
                 .lock()
                 .unwrap()
                 .get(public)
-                .map(|s| Keys::new(SecretKey::from_hex(s).unwrap()))
                 .ok_or_else(|| fail("OS key store unavailable"))
+                .and_then(|s| {
+                    SecretKey::from_hex(s)
+                        .map(Keys::new)
+                        .map_err(|_| fail("Invalid stored key"))
+                })
+        }
+        fn put_phrase(&self, public: &str, phrase: &str) -> Result<()> {
+            if *self.2.lock().unwrap() == Some("put_phrase") {
+                return Err(fail("OS key store refused the recovery phrase"));
+            }
+            self.1.lock().unwrap().insert(
+                public.into(),
+                if *self.2.lock().unwrap() == Some("put_phrase_corrupt") {
+                    "invalid stored phrase".into()
+                } else {
+                    phrase.into()
+                },
+            );
+            Ok(())
+        }
+        fn get_phrase(&self, public: &str) -> Result<Option<zeroize::Zeroizing<String>>> {
+            if *self.2.lock().unwrap() == Some("get_phrase") {
+                return Err(fail("OS recovery phrase store unavailable"));
+            }
+            Ok(self
+                .1
+                .lock()
+                .unwrap()
+                .get(public)
+                .cloned()
+                .map(zeroize::Zeroizing::new))
         }
     }
     struct Harness {
@@ -7786,6 +8102,962 @@ mod tests {
         assert!(h.store.unlock_identity().is_err());
         assert!(h.store.client_state().unwrap().identity.locked);
         assert_eq!(h.store.public().unwrap(), public);
+    }
+    #[test]
+    fn identity_generated_phrase_restores_same_key_and_never_enters_state_or_database() {
+        let mut h = Harness::new();
+        let state = h.store.create_identity().unwrap();
+        let public = state.identity.public_key.as_deref().unwrap();
+        let before = serde_json::to_value(&state).unwrap();
+        let reveal = h.store.reveal_identity(public).unwrap();
+        let phrase = reveal.recovery_phrase.as_deref().unwrap();
+        assert_eq!(phrase.split_whitespace().count(), 24);
+        bip39::Mnemonic::parse_in(bip39::Language::English, phrase).unwrap();
+        assert_eq!(
+            identity::import(phrase, "").unwrap().public_key().to_hex(),
+            public
+        );
+        assert_eq!(
+            identity::import(&reveal.nsec, "")
+                .unwrap()
+                .public_key()
+                .to_hex(),
+            public
+        );
+        assert_eq!(reveal.npub, state.identity.npub.as_deref().unwrap());
+        let json = serde_json::to_value(&reveal).unwrap();
+        assert_eq!(
+            json.as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["npub", "nsec", "publicKey", "recoveryPhrase"]
+        );
+        assert_eq!(json["recoveryPhrase"], phrase);
+        assert_eq!(
+            before,
+            serde_json::to_value(h.store.client_state().unwrap()).unwrap()
+        );
+        assert!(!state.identity.key_exported);
+        assert!(h
+            .store
+            .save_profile(profile(), true)
+            .unwrap_err()
+            .to_string()
+            .contains("Export"));
+        assert!(h.store.account().unwrap().recovery_phrase_required);
+        assert!(before["identity"].get("recoveryPhrase").is_none());
+        assert!(before["identity"].get("recoveryPhraseRequired").is_none());
+        let hex = h.store.unlocked().unwrap().secret_key().to_secret_hex();
+        let state_text = serde_json::to_string(&before).unwrap();
+        for secret in [phrase, reveal.nsec.as_str(), hex.as_str()] {
+            assert!(!state_text.contains(secret));
+            for name in ["client.sqlite3", "client.sqlite3-wal", "client.sqlite3-shm"] {
+                let bytes = std::fs::read(h.dir.path().join(name)).unwrap_or_default();
+                assert!(!bytes
+                    .windows(secret.len())
+                    .any(|window| window == secret.as_bytes()));
+            }
+        }
+        assert_eq!(h.vault.0.lock().unwrap().len(), 1);
+        assert_eq!(h.vault.1.lock().unwrap().get(public).unwrap(), phrase);
+        let mut restored = Harness::new();
+        assert_eq!(
+            restored
+                .store
+                .login_identity(phrase, "")
+                .unwrap()
+                .identity
+                .public_key
+                .as_deref(),
+            Some(public)
+        );
+        // Imports still do not retain or fabricate a phrase.
+        assert!(restored
+            .store
+            .reveal_identity(public)
+            .unwrap()
+            .recovery_phrase
+            .is_none());
+    }
+    #[test]
+    fn identity_reveal_requires_matching_active_unlocked_identity_without_implicit_unlock() {
+        let mut h = Harness::new();
+        assert!(h.store.reveal_identity("not active").is_err());
+        h.store.create_identity().unwrap();
+        let public = h.store.public().unwrap();
+        let other = Keys::generate();
+        assert!(h
+            .store
+            .reveal_identity(&other.public_key().to_hex())
+            .is_err());
+        h.store.keys = None;
+        assert!(h.store.reveal_identity(&public).is_err());
+        assert!(h.store.keys.is_none());
+        h.store.unlock_identity().unwrap();
+        h.store.keys = Some(other);
+        assert!(h.store.reveal_identity(&public).is_err());
+        h.store.logout().unwrap();
+        assert!(h.store.reveal_identity(&public).is_err());
+        assert!(h.store.active.is_none() && h.store.keys.is_none());
+    }
+    #[test]
+    fn identity_legacy_accounts_and_imports_reveal_null_phrase_without_changing_keys() {
+        let mut h = Harness::new();
+        let keys = Keys::generate();
+        let public = keys.public_key().to_hex();
+        h.store.activate(keys.clone(), true).unwrap();
+        // A shipped generated account has no recovery-phrase marker or saved mnemonic.
+        let mut legacy = serde_json::to_value(h.store.account().unwrap()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("recovery_phrase_required");
+        h.store
+            .db
+            .execute(
+                "UPDATE accounts SET value=?1 WHERE pubkey=?2",
+                params![legacy.to_string(), public],
+            )
+            .unwrap();
+        h.store.keys = None;
+        h.store.unlock_identity().unwrap();
+        let reveal = h.store.reveal_identity(&public).unwrap();
+        assert_eq!(reveal.nsec, keys.secret_key().to_bech32().unwrap());
+        assert!(reveal.recovery_phrase.is_none());
+        assert!(serde_json::to_value(&reveal).unwrap()["recoveryPhrase"].is_null());
+        assert!(h.store.account().unwrap().generated);
+        assert!(!h.store.account().unwrap().recovery_phrase_required);
+        let backup = h.dir.path().join("legacy.txt");
+        h.store.export_to(&backup).unwrap();
+        assert!(!std::fs::read_to_string(backup)
+            .unwrap()
+            .contains("Recovery phrase"));
+        let (_, phrase) = identity::generate().unwrap();
+        for (secret, passphrase) in [
+            (keys.secret_key().to_bech32().unwrap(), ""),
+            (phrase.to_string(), ""),
+            (phrase.to_string(), "TREZOR"),
+        ] {
+            h.store.logout().unwrap();
+            let expected = identity::import(&secret, passphrase)
+                .unwrap()
+                .public_key()
+                .to_hex();
+            h.store.login_identity(&secret, passphrase).unwrap();
+            assert_eq!(h.store.public().unwrap(), expected);
+            assert!(h
+                .store
+                .reveal_identity(&expected)
+                .unwrap()
+                .recovery_phrase
+                .is_none());
+        }
+        assert!(h.vault.1.lock().unwrap().is_empty());
+    }
+    #[test]
+    fn identity_generated_phrase_survives_restart_unlock_logout_and_nsec_login() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        let public = h.store.public().unwrap();
+        let original = h.store.reveal_identity(&public).unwrap();
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        assert!(reopened.client_state().unwrap().identity.locked);
+        assert!(reopened.reveal_identity(&public).is_err());
+        reopened.unlock_identity().unwrap();
+        assert_eq!(
+            reopened.reveal_identity(&public).unwrap().recovery_phrase,
+            original.recovery_phrase
+        );
+        reopened.logout().unwrap();
+        reopened.login_identity(&original.nsec, "").unwrap();
+        assert_eq!(
+            reopened.reveal_identity(&public).unwrap().recovery_phrase,
+            original.recovery_phrase
+        );
+        assert!(
+            reopened.account().unwrap().generated
+                && reopened.account().unwrap().recovery_phrase_required
+        );
+        assert!(!reopened.account().unwrap().exported);
+    }
+    #[test]
+    fn identity_reveal_fails_closed_but_phrase_is_not_an_unlock_or_nsec_restore_factor() {
+        for failure in [
+            "missing_phrase",
+            "corrupt_phrase",
+            "mismatched_phrase",
+            "nsec_as_phrase",
+            "missing_key",
+            "mismatched_key",
+            "corrupt_key",
+            "get_key",
+            "get_phrase",
+        ] {
+            let mut h = Harness::new();
+            h.store.create_identity().unwrap();
+            let public = h.store.public().unwrap();
+            let original = h.store.reveal_identity(&public).unwrap();
+            match failure {
+                "missing_phrase" => {
+                    h.vault.1.lock().unwrap().remove(&public);
+                }
+                "corrupt_phrase" => {
+                    h.vault
+                        .1
+                        .lock()
+                        .unwrap()
+                        .insert(public.clone(), "private invalid mnemonic".into());
+                }
+                "mismatched_phrase" => {
+                    h.vault
+                        .1
+                        .lock()
+                        .unwrap()
+                        .insert(public.clone(), identity::generate().unwrap().1.to_string());
+                }
+                "nsec_as_phrase" => {
+                    h.vault
+                        .1
+                        .lock()
+                        .unwrap()
+                        .insert(public.clone(), original.nsec.clone());
+                }
+                "missing_key" => {
+                    h.vault.0.lock().unwrap().remove(&public);
+                }
+                "mismatched_key" => {
+                    h.vault.0.lock().unwrap().insert(
+                        public.clone(),
+                        Keys::generate().secret_key().to_secret_hex(),
+                    );
+                }
+                "corrupt_key" => {
+                    h.vault
+                        .0
+                        .lock()
+                        .unwrap()
+                        .insert(public.clone(), "private invalid key".into());
+                }
+                mode => {
+                    *h.vault.2.lock().unwrap() = Some(mode);
+                }
+            }
+            let keys_before = h.vault.0.lock().unwrap().clone();
+            let phrases_before = h.vault.1.lock().unwrap().clone();
+            let error = h.store.reveal_identity(&public).err().unwrap().to_string();
+            for secret in [
+                original.nsec.as_str(),
+                original.recovery_phrase.as_deref().unwrap(),
+                "private invalid",
+            ] {
+                assert!(!error.contains(secret));
+            }
+            let backup = h.dir.path().join("backup.txt");
+            std::fs::write(&backup, "previous backup").unwrap();
+            assert!(h.store.export_to(&backup).is_err(), "{failure}");
+            assert_eq!(std::fs::read_to_string(&backup).unwrap(), "previous backup");
+            assert!(!h.store.account().unwrap().exported);
+            h.store.keys = None;
+            let primary_failed = matches!(
+                failure,
+                "missing_key" | "mismatched_key" | "corrupt_key" | "get_key"
+            );
+            assert_eq!(
+                h.store.unlock_identity().is_err(),
+                primary_failed,
+                "{failure}"
+            );
+            assert_eq!(h.store.keys.is_none(), primary_failed);
+            assert!(h.store.create_identity().is_err());
+            assert_eq!(*h.vault.0.lock().unwrap(), keys_before);
+            assert_eq!(*h.vault.1.lock().unwrap(), phrases_before);
+            h.store.logout().unwrap();
+            if failure == "get_key" {
+                assert!(h.store.login_identity(&original.nsec, "").is_err());
+                assert!(h.store.active.is_none() && h.store.keys.is_none());
+            } else {
+                h.store.login_identity(&original.nsec, "").unwrap();
+                assert_eq!(h.store.public().unwrap(), public);
+                assert!(h.store.account().unwrap().recovery_phrase_required);
+                assert!(h.store.account().unwrap().generated);
+                assert!(!h.store.account().unwrap().exported);
+                assert_eq!(
+                    h.store.reveal_identity(&public).is_err(),
+                    !primary_failed,
+                    "{failure}"
+                );
+                assert_eq!(
+                    h.store.unlocked().unwrap().secret_key(),
+                    identity::import(&original.nsec, "").unwrap().secret_key()
+                );
+            }
+            assert_eq!(*h.vault.1.lock().unwrap(), phrases_before);
+        }
+    }
+    #[test]
+    fn identity_keystore_creation_failures_retry_the_original_pair_in_process_without_rotation() {
+        for failure in [
+            "put_key",
+            "put_phrase",
+            "get_key",
+            "get_phrase",
+            "put_key_corrupt",
+            "put_phrase_corrupt",
+        ] {
+            let mut h = Harness::new();
+            *h.vault.2.lock().unwrap() = Some(failure);
+            assert!(h.store.create_identity().is_err(), "{failure}");
+            assert!(h.store.active.is_none() && h.store.keys.is_none());
+            let public = h.store.pending_identity().unwrap().unwrap();
+            let (original_keys, original_phrase) = h.store.pending_creation.as_ref().unwrap();
+            let original_nsec = original_keys.secret_key().to_bech32().unwrap();
+            let original_phrase = original_phrase.to_string();
+            let state = h.store.client_state().unwrap();
+            assert!(state.identity.creation_pending && state.identity.public_key.is_none());
+            let json = serde_json::to_string(&state).unwrap();
+            assert!(!json.contains(&original_phrase) && !json.contains(&original_nsec));
+            for name in ["client.sqlite3", "client.sqlite3-wal", "client.sqlite3-shm"] {
+                let bytes = std::fs::read(h.dir.path().join(name)).unwrap_or_default();
+                for secret in [original_phrase.as_str(), original_nsec.as_str()] {
+                    assert!(!bytes
+                        .windows(secret.len())
+                        .any(|window| window == secret.as_bytes()));
+                }
+            }
+            let keys_before = h.vault.0.lock().unwrap().clone();
+            let phrases_before = h.vault.1.lock().unwrap().clone();
+            assert!(h.store.create_identity().is_err());
+            assert_eq!(*h.vault.0.lock().unwrap(), keys_before);
+            assert_eq!(*h.vault.1.lock().unwrap(), phrases_before);
+            *h.vault.2.lock().unwrap() = None;
+            let state = h.store.create_identity().unwrap();
+            assert_eq!(state.identity.public_key.as_deref(), Some(public.as_str()));
+            assert!(!state.identity.creation_pending);
+            let reveal = h.store.reveal_identity(&public).unwrap();
+            assert_eq!(reveal.nsec, original_nsec);
+            assert_eq!(
+                reveal.recovery_phrase.as_deref(),
+                Some(original_phrase.as_str())
+            );
+            assert!(h.store.pending_creation.is_none());
+            assert!(h.store.pending_identity().unwrap().is_none());
+            assert!(!h.store.account().unwrap().creation_pending);
+            assert_eq!(h.vault.0.lock().unwrap().len(), 1);
+            assert_eq!(h.vault.1.lock().unwrap().len(), 1);
+            let count: usize = h
+                .store
+                .db
+                .query_row("SELECT count(*) FROM accounts", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+    }
+    #[test]
+    fn identity_restart_uses_retained_original_phrase_to_repair_only_the_reserved_key() {
+        for failure in ["put_key", "get_key", "put_key_corrupt", "get_phrase"] {
+            let mut h = Harness::new();
+            *h.vault.2.lock().unwrap() = Some(failure);
+            assert!(h.store.create_identity().is_err());
+            let public = h.store.pending_identity().unwrap().unwrap();
+            let original_phrase = h.vault.1.lock().unwrap()[&public].clone();
+            let original_keys = identity::import(&original_phrase, "").unwrap();
+            assert_eq!(original_keys.public_key().to_hex(), public);
+            h.store.pending_creation = None;
+            *h.vault.2.lock().unwrap() = None;
+            // Even a valid but unrelated stored private key must be repaired from
+            // the retained phrase, never adopted as a replacement identity.
+            h.vault.0.lock().unwrap().insert(
+                public.clone(),
+                Keys::generate().secret_key().to_secret_hex(),
+            );
+            let mut reopened = Store::init(
+                Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+                Cache::new(h.dir.path().join("images")).unwrap(),
+                Box::new(h.vault.clone()),
+                Box::new(FakeRelay(h.data.clone())),
+                Box::new(FakeUploader(h.data.clone())),
+            )
+            .unwrap();
+            assert!(reopened.pending_creation.is_none());
+            assert!(reopened.client_state().unwrap().identity.creation_pending);
+            assert_eq!(
+                reopened
+                    .create_identity()
+                    .unwrap()
+                    .identity
+                    .public_key
+                    .as_deref(),
+                Some(public.as_str())
+            );
+            assert_eq!(
+                reopened.unlocked().unwrap().secret_key(),
+                original_keys.secret_key()
+            );
+            assert_eq!(
+                reopened
+                    .reveal_identity(&public)
+                    .unwrap()
+                    .recovery_phrase
+                    .as_deref(),
+                Some(original_phrase.as_str())
+            );
+        }
+    }
+    #[test]
+    fn identity_restart_refuses_missing_invalid_or_unrelated_pending_phrase_without_rotation() {
+        for phrase in [
+            None,
+            Some("private invalid mnemonic".to_owned()),
+            Some(identity::generate().unwrap().1.to_string()),
+        ] {
+            let mut h = Harness::new();
+            *h.vault.2.lock().unwrap() = Some("put_key");
+            assert!(h.store.create_identity().is_err());
+            let public = h.store.pending_identity().unwrap().unwrap();
+            h.store.pending_creation = None;
+            *h.vault.2.lock().unwrap() = None;
+            h.vault.1.lock().unwrap().clear();
+            if let Some(phrase) = phrase {
+                h.vault.1.lock().unwrap().insert(public.clone(), phrase);
+            }
+            let keys_before = h.vault.0.lock().unwrap().clone();
+            let phrases_before = h.vault.1.lock().unwrap().clone();
+            assert!(h.store.create_identity().is_err());
+            assert_eq!(
+                h.store.pending_identity().unwrap().as_deref(),
+                Some(public.as_str())
+            );
+            assert!(h.store.active.is_none() && h.store.keys.is_none());
+            assert_eq!(*h.vault.0.lock().unwrap(), keys_before);
+            assert_eq!(*h.vault.1.lock().unwrap(), phrases_before);
+            assert!(
+                !h.store
+                    .abandon_pending_identity()
+                    .unwrap()
+                    .identity
+                    .creation_pending
+            );
+        }
+    }
+    #[test]
+    fn identity_unrecoverable_creation_after_restart_can_be_explicitly_abandoned() {
+        let mut h = Harness::new();
+        *h.vault.2.lock().unwrap() = Some("put_phrase");
+        assert!(h.store.create_identity().is_err());
+        let public = h.store.pending_identity().unwrap().unwrap();
+        assert!(h.vault.0.lock().unwrap().is_empty() && h.vault.1.lock().unwrap().is_empty());
+        drop(h.store);
+        *h.vault.2.lock().unwrap() = None;
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        assert!(reopened.client_state().unwrap().identity.creation_pending);
+        assert!(reopened.create_identity().is_err());
+        assert_eq!(
+            reopened.pending_identity().unwrap().as_deref(),
+            Some(public.as_str())
+        );
+        assert!(
+            !reopened
+                .abandon_pending_identity()
+                .unwrap()
+                .identity
+                .creation_pending
+        );
+        assert!(reopened.active.is_none());
+        assert!(h.vault.0.lock().unwrap().is_empty() && h.vault.1.lock().unwrap().is_empty());
+        assert_ne!(
+            reopened
+                .create_identity()
+                .unwrap()
+                .identity
+                .public_key
+                .as_deref(),
+            Some(public.as_str())
+        );
+    }
+    #[test]
+    fn identity_original_backup_can_complete_a_pending_creation_after_restart_and_pair_loss() {
+        for use_nsec in [false, true] {
+            let mut h = Harness::new();
+            *h.vault.2.lock().unwrap() = Some("put_key");
+            assert!(h.store.create_identity().is_err());
+            let public = h.store.pending_identity().unwrap().unwrap();
+            let phrase = h.vault.1.lock().unwrap()[&public].clone();
+            let nsec = identity::import(&phrase, "")
+                .unwrap()
+                .secret_key()
+                .to_bech32()
+                .unwrap();
+            h.vault.0.lock().unwrap().clear();
+            h.vault.1.lock().unwrap().clear();
+            drop(h.store);
+            *h.vault.2.lock().unwrap() = None;
+            let mut reopened = Store::init(
+                Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+                Cache::new(h.dir.path().join("images")).unwrap(),
+                Box::new(h.vault.clone()),
+                Box::new(FakeRelay(h.data.clone())),
+                Box::new(FakeUploader(h.data.clone())),
+            )
+            .unwrap();
+            let state = reopened
+                .login_identity(if use_nsec { &nsec } else { &phrase }, "")
+                .unwrap();
+            assert_eq!(state.identity.public_key.as_deref(), Some(public.as_str()));
+            assert!(!state.identity.creation_pending && !state.identity.key_exported);
+            assert!(reopened.pending_identity().unwrap().is_none());
+            let account = reopened.account().unwrap();
+            assert!(
+                account.generated && account.recovery_phrase_required && !account.creation_pending
+            );
+            if use_nsec {
+                assert!(h.vault.1.lock().unwrap().is_empty());
+                assert!(reopened.reveal_identity(&public).is_err());
+            } else {
+                assert_eq!(
+                    reopened
+                        .reveal_identity(&public)
+                        .unwrap()
+                        .recovery_phrase
+                        .as_deref(),
+                    Some(phrase.as_str())
+                );
+            }
+            reopened.logout().unwrap();
+            assert!(reopened.abandon_pending_identity().is_err());
+        }
+    }
+    #[test]
+    fn identity_original_mnemonic_repairs_lost_keyring_pair_and_preserves_account_flags() {
+        let mut h = Harness::new();
+        h.ready();
+        let public = h.store.public().unwrap();
+        let original = h.store.reveal_identity(&public).unwrap();
+        let account_before = serde_json::to_value(h.store.account().unwrap()).unwrap();
+        h.store.logout().unwrap();
+        h.vault.0.lock().unwrap().clear();
+        h.vault.1.lock().unwrap().clear();
+        let spaced = format!(
+            "  {}\n",
+            original
+                .recovery_phrase
+                .as_deref()
+                .unwrap()
+                .replace(' ', " \t ")
+        );
+        let state = h.store.login_identity(&spaced, "").unwrap();
+        assert_eq!(state.identity.public_key.as_deref(), Some(public.as_str()));
+        assert_eq!(
+            serde_json::to_value(h.store.account().unwrap()).unwrap(),
+            account_before
+        );
+        assert_eq!(
+            h.store.reveal_identity(&public).unwrap().recovery_phrase,
+            original.recovery_phrase
+        );
+        assert_eq!(
+            h.store.unlocked().unwrap().secret_key(),
+            identity::import(&original.nsec, "").unwrap().secret_key()
+        );
+        h.store.keys = None;
+        h.store.unlock_identity().unwrap();
+        assert_eq!(
+            h.store.reveal_identity(&public).unwrap().recovery_phrase,
+            original.recovery_phrase
+        );
+    }
+    #[test]
+    fn identity_explicit_nsec_restores_signing_without_downgrading_missing_phrase_requirement() {
+        let mut h = Harness::new();
+        h.ready();
+        let public = h.store.public().unwrap();
+        let original = h.store.reveal_identity(&public).unwrap();
+        let account_before = serde_json::to_value(h.store.account().unwrap()).unwrap();
+        h.store.logout().unwrap();
+        h.vault.0.lock().unwrap().clear();
+        h.vault.1.lock().unwrap().clear();
+        h.store.login_identity(&original.nsec, "").unwrap();
+        assert_eq!(h.store.public().unwrap(), public);
+        assert_eq!(
+            serde_json::to_value(h.store.account().unwrap()).unwrap(),
+            account_before
+        );
+        assert!(h.vault.1.lock().unwrap().is_empty());
+        assert!(h.store.reveal_identity(&public).is_err());
+        let backup = h.dir.path().join("restored.txt");
+        assert!(h.store.export_to(&backup).is_err());
+        assert!(!backup.exists());
+        h.store.keys = None;
+        h.store.unlock_identity().unwrap();
+        let signed = nostr::sign(&listing("restored"), None, h.store.unlocked().unwrap()).unwrap();
+        assert_eq!(signed.pubkey.to_hex(), public);
+        assert!(h.store.reveal_identity(&public).is_err());
+        h.store
+            .login_identity(original.recovery_phrase.as_deref().unwrap(), "")
+            .unwrap();
+        assert_eq!(
+            h.store.reveal_identity(&public).unwrap().recovery_phrase,
+            original.recovery_phrase
+        );
+    }
+    #[test]
+    fn identity_passphrase_import_never_saves_a_phrase_without_its_required_passphrase() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        let public = h.store.public().unwrap();
+        let original = h.store.reveal_identity(&public).unwrap();
+        let phrase = original.recovery_phrase.as_deref().unwrap();
+        let expected = identity::import(phrase, "TREZOR")
+            .unwrap()
+            .public_key()
+            .to_hex();
+        h.store.logout().unwrap();
+        h.vault.0.lock().unwrap().clear();
+        h.vault.1.lock().unwrap().clear();
+        h.store.login_identity(phrase, "TREZOR").unwrap();
+        assert_eq!(h.store.public().unwrap(), expected);
+        assert_ne!(expected, public);
+        assert!(h.vault.1.lock().unwrap().is_empty());
+        assert!(h
+            .store
+            .reveal_identity(&expected)
+            .unwrap()
+            .recovery_phrase
+            .is_none());
+        let original_account: String = h
+            .store
+            .db
+            .query_row(
+                "SELECT value FROM accounts WHERE pubkey=?1",
+                [&public],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            serde_json::from_str::<Account>(&original_account)
+                .unwrap()
+                .recovery_phrase_required
+        );
+    }
+    #[test]
+    fn identity_abandon_only_removes_the_never_activated_reservation_and_keeps_os_entries() {
+        let mut h = Harness::new();
+        h.ready();
+        let established = h.store.public().unwrap();
+        let account_before = serde_json::to_value(h.store.account().unwrap()).unwrap();
+        assert!(h.store.abandon_pending_identity().is_err());
+        h.store.logout().unwrap();
+        assert!(h.store.abandon_pending_identity().is_err());
+        *h.vault.2.lock().unwrap() = Some("put_key");
+        assert!(h.store.create_identity().is_err());
+        let unfinished = h.store.pending_identity().unwrap().unwrap();
+        let keys_before = h.vault.0.lock().unwrap().clone();
+        let phrases_before = h.vault.1.lock().unwrap().clone();
+        *h.vault.2.lock().unwrap() = None;
+        let state = h.store.abandon_pending_identity().unwrap();
+        assert!(state.identity.public_key.is_none() && !state.identity.creation_pending);
+        assert!(h.store.pending_creation.is_none());
+        assert!(h.store.pending_identity().unwrap().is_none());
+        assert_eq!(*h.vault.0.lock().unwrap(), keys_before);
+        assert_eq!(*h.vault.1.lock().unwrap(), phrases_before);
+        let accounts: Vec<String> = h
+            .store
+            .db
+            .prepare("SELECT pubkey FROM accounts")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        assert_eq!(accounts, [established.clone()]);
+        let state = h.store.create_identity().unwrap();
+        assert_ne!(
+            state.identity.public_key.as_deref(),
+            Some(unfinished.as_str())
+        );
+        let value: String = h
+            .store
+            .db
+            .query_row(
+                "SELECT value FROM accounts WHERE pubkey=?1",
+                [&established],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&value).unwrap(),
+            account_before
+        );
+    }
+    #[test]
+    fn identity_abandon_rejects_active_established_and_nonempty_accounts_without_deleting_anything()
+    {
+        for guard in [
+            "active",
+            "activated",
+            "exported",
+            "onboarded",
+            "terms",
+            "profile",
+            "nip05",
+            "events",
+            "outbox",
+            "drafts",
+            "active_config",
+        ] {
+            let mut h = Harness::new();
+            *h.vault.2.lock().unwrap() = Some("put_phrase");
+            assert!(h.store.create_identity().is_err());
+            *h.vault.2.lock().unwrap() = None;
+            let public = h.store.pending_identity().unwrap().unwrap();
+            let value: String = h
+                .store
+                .db
+                .query_row(
+                    "SELECT value FROM accounts WHERE pubkey=?1",
+                    [&public],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let mut account: Account = serde_json::from_str(&value).unwrap();
+            match guard {
+                "active" => {
+                    h.store.activate(Keys::generate(), false).unwrap();
+                }
+                "activated" => account.creation_pending = false,
+                "exported" => account.exported = true,
+                "onboarded" => account.onboarded = true,
+                "terms" => {
+                    account.terms = Some(Consent {
+                        version: TERMS_VERSION.into(),
+                        timestamp: crate::now(),
+                        pubkey: public.clone(),
+                        license: LICENSE_URL.into(),
+                    })
+                }
+                "profile" => account.profile = Some(profile()),
+                "nip05" => account.nip05.revision = 1,
+                "events" => {
+                    h.store
+                        .db
+                        .execute("INSERT INTO events VALUES(?1,'event','{}')", [&public])
+                        .unwrap();
+                }
+                "outbox" => {
+                    h.store
+                        .db
+                        .execute(
+                            "INSERT INTO outbox VALUES(?1,'job',NULL,'{}','{}')",
+                            [&public],
+                        )
+                        .unwrap();
+                }
+                "drafts" => {
+                    h.store
+                        .db
+                        .execute("INSERT INTO drafts VALUES(?1,'draft','{}')", [&public])
+                        .unwrap();
+                }
+                "active_config" => {
+                    h.store
+                        .db
+                        .execute("INSERT INTO config VALUES('active',?1)", [&public])
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            h.store
+                .db
+                .execute(
+                    "UPDATE accounts SET value=?1 WHERE pubkey=?2",
+                    params![serde_json::to_string(&account).unwrap(), public],
+                )
+                .unwrap();
+            let keys_before = h.vault.0.lock().unwrap().clone();
+            let phrases_before = h.vault.1.lock().unwrap().clone();
+            let active_before = h.store.active.clone();
+            assert!(h.store.abandon_pending_identity().is_err(), "{guard}");
+            assert_eq!(h.store.active, active_before);
+            assert_eq!(
+                h.store.pending_identity().unwrap().as_deref(),
+                Some(public.as_str())
+            );
+            let value_after: String = h
+                .store
+                .db
+                .query_row(
+                    "SELECT value FROM accounts WHERE pubkey=?1",
+                    [&public],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(&value_after).unwrap(),
+                serde_json::to_value(account).unwrap()
+            );
+            assert_eq!(*h.vault.0.lock().unwrap(), keys_before);
+            assert_eq!(*h.vault.1.lock().unwrap(), phrases_before);
+        }
+    }
+    #[test]
+    fn identity_database_activation_failure_keeps_the_verified_key_and_phrase_for_retry() {
+        let mut h = Harness::new();
+        h.store.db.execute_batch("CREATE TRIGGER reject_active BEFORE INSERT ON config WHEN NEW.key='active' BEGIN SELECT RAISE(ABORT,'test activation failure'); END;").unwrap();
+        assert!(h.store.create_identity().is_err());
+        assert!(h.store.active.is_none() && h.store.keys.is_none());
+        let public: String = h
+            .store
+            .db
+            .query_row(
+                "SELECT value FROM config WHERE key='pending_identity'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let keys = h.vault.0.lock().unwrap().clone();
+        let phrases = h.vault.1.lock().unwrap().clone();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(phrases.len(), 1);
+        assert!(h.store.create_identity().is_err());
+        h.store
+            .db
+            .execute_batch("DROP TRIGGER reject_active")
+            .unwrap();
+        assert_eq!(
+            h.store.create_identity().unwrap().identity.public_key,
+            Some(public.clone())
+        );
+        assert_eq!(*h.vault.0.lock().unwrap(), keys);
+        assert_eq!(*h.vault.1.lock().unwrap(), phrases);
+        assert_eq!(
+            h.store
+                .reveal_identity(&public)
+                .unwrap()
+                .recovery_phrase
+                .as_ref(),
+            phrases.get(&public)
+        );
+        let pending: bool = h
+            .store
+            .db
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM config WHERE key='pending_identity')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(!pending);
+    }
+    #[test]
+    fn identity_backup_has_genuine_phrase_and_marks_exported_only_after_successful_write() {
+        let mut h = Harness::new();
+        h.store.create_identity().unwrap();
+        let reveal = h.store.reveal_identity(&h.store.public().unwrap()).unwrap();
+        let shared = Mutex::new(h.store);
+        *h.vault.2.lock().unwrap() = Some("get_key");
+        assert!(!Store::export_key_shared(&shared, || {
+            assert!(shared.try_lock().is_ok());
+            Ok(None)
+        })
+        .unwrap());
+        *h.vault.2.lock().unwrap() = None;
+        assert!(!shared.lock().unwrap().account().unwrap().exported);
+        let target = h.dir.path().join("backup.txt");
+        std::fs::create_dir(&target).unwrap();
+        assert!(Store::export_key_shared(&shared, || Ok(Some(target.clone()))).is_err());
+        assert!(!shared.lock().unwrap().account().unwrap().exported);
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::write(&target, "previous backup").unwrap();
+        assert!(Store::export_key_shared(&shared, || Ok(Some(target.clone()))).unwrap());
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains(&reveal.nsec) && text.contains(&reveal.npub));
+        assert!(text.contains(reveal.recovery_phrase.as_deref().unwrap()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert!(shared.lock().unwrap().account().unwrap().exported);
+        h.store = shared.into_inner().unwrap();
+    }
+    #[test]
+    fn identity_export_dialog_rejects_session_changes_before_any_secret_read_or_write() {
+        for change in [
+            "logout",
+            "different_identity",
+            "same_identity",
+            "unlock",
+            "locked",
+        ] {
+            let mut h = Harness::new();
+            h.store.create_identity().unwrap();
+            let public = h.store.public().unwrap();
+            let nsec = h.store.reveal_identity(&public).unwrap().nsec.clone();
+            let shared = Mutex::new(h.store);
+            let target = h.dir.path().join("backup.txt");
+            std::fs::write(&target, "previous backup").unwrap();
+            let error = Store::export_key_shared(&shared, || {
+                let mut store = shared.try_lock().expect("dialog must not hold Store mutex");
+                match change {
+                    "locked" => store.keys = None,
+                    "logout" => {
+                        store.logout()?;
+                    }
+                    "different_identity" => {
+                        store.logout()?;
+                        store.create_identity()?;
+                    }
+                    "same_identity" => {
+                        store.logout()?;
+                        store.login_identity(&nsec, "")?;
+                    }
+                    "unlock" => {
+                        store.unlock_identity()?;
+                    }
+                    _ => unreachable!(),
+                }
+                // Session/lock checks must reject even if the vault becomes unavailable.
+                *h.vault.2.lock().unwrap() = Some("get_key");
+                Ok(Some(target.clone()))
+            })
+            .unwrap_err()
+            .to_string();
+            assert!(
+                error.contains("session changed") || error.contains("Unlock"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "previous backup");
+            let store = shared.lock().unwrap();
+            let accounts: Vec<String> = store
+                .db
+                .prepare("SELECT value FROM accounts")
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<std::result::Result<_, _>>()
+                .unwrap();
+            assert!(accounts
+                .iter()
+                .all(|value| !serde_json::from_str::<Account>(value).unwrap().exported));
+        }
     }
     #[test]
     fn profile_fetch_preserves_unknown_metadata_and_zero_repeat_writes() {
