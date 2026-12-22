@@ -1,6 +1,16 @@
 # Screen Estate
 
-Version 0.3.3: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
+Version 0.3.4: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
+
+## 0.3.4 Release
+
+- Improve shared HTML extraction across property sidebars, tables, definition lists, two-column layouts and inline labels, without domain-specific parser rules.
+- Recognize explicit property references, combined listing types, adjacent price captions and rental periods, semantic property descriptions and addresses, and button-based galleries.
+- Keep agent contacts, related properties, calculators, hidden content and gallery controls out of property facts; preserve ambiguous areas for review and reject area rates as total prices.
+- Add cross-site regression coverage and an opt-in, robots-aware live extraction check for the demo website.
+- Builds remain ad-hoc signed on macOS, without Apple Developer ID signing or notarization. OS security warnings are still expected.
+
+The release tag is `v0.3.4`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## 0.3.3 Release
 
@@ -10,8 +20,6 @@ Version 0.3.3: a minimal desktop Nostr property client and read-only website scr
 - Preserve reviewed demo listings locally across restarts and rescans, distinguish simulated results from real relay acceptance in mixed batches, and block older queued demo deliveries from sending or uploading on retry.
 - Refresh existing drafts under the new missing-detail policy while preserving signed baselines, exact approvals and pending deliveries.
 - These remain development builds without Apple Developer ID signing or notarization. Gatekeeper can still block downloaded apps; package verification does not establish trusted distribution.
-
-The release tag is `v0.3.3`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## Setup
 
@@ -72,6 +80,8 @@ Scans rooted at **`https://demo.screenestate.com`**, including paths on that exa
 This applies to listing publication only. Account setup and separately approved profile or domain-identity publication remain real. Demo-only completion does not offer a domain-publication shortcut. Demo retry jobs left by older versions are blocked from relay writes and image uploads; previously sent public content cannot be undone by this mode.
 
 The Rust scanner fetches static HTTPS HTML and JSON-LD, follows same-origin links, and reads XML sitemaps, nested sitemap indexes, and gzip sitemaps. It resolves bounded document-local structured-data references and reads multilingual tables, definition lists, explicit references and scoped property text. It respects robots and bounded network/discovery limits. JavaScript-only content still requires a source the static scanner can read: local AI does not execute page scripts or retrieve hidden information. Review extracted and assisted property facts before publishing.
+
+HTML extraction uses shared layout rules, not per-domain adapters. Explicitly identified property field groups can appear in sidebars, tables, definition lists, two-column rows or inline labels. Adjacent price captions preserve explicit rental periods, semantic address/description markers supply property text, and galleries can contain photo-opening buttons. Agent contacts, related properties, calculators, hidden content and gallery controls remain excluded. Ambiguous labels such as "Property area" stay source evidence rather than becoming an assumed living or plot area. These rules improve static-site coverage; they do not guarantee extraction from every website.
 
 A positive, explicit building floor area establishes building presence when no answer is already supplied. Plot, garden, terrace and proposed buildable areas do not. Explicit negative or conflicting answers and off-plan/construction evidence are preserved; unknown details never default to false. An unnamed JSON-LD floor size can establish presence without guessing whether it is living, usable or gross area.
 

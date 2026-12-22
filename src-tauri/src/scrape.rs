@@ -602,6 +602,16 @@ fn unrelated_heading(value: &str) -> bool {
     .any(|word| value.starts_with(word))
 }
 fn property_element(element: ElementRef<'_>) -> bool {
+    property_element_except(
+        element,
+        if sidebar_property_fields(element) {
+            "aside"
+        } else {
+            ""
+        },
+    )
+}
+fn property_element_except(element: ElementRef<'_>, allowed_container: &str) -> bool {
     !element
         .ancestors()
         .filter_map(ElementRef::wrap)
@@ -613,6 +623,7 @@ fn property_element(element: ElementRef<'_>) -> bool {
                 "button", "select", "textarea",
             ]
             .contains(&e.name())
+                && e.name() != allowed_container
                 || e.attr("hidden").is_some()
                 || e.attr("aria-hidden") == Some("true")
                 || e.attr("role")
@@ -623,6 +634,32 @@ fn property_element(element: ElementRef<'_>) -> bool {
                         .any(|kind| t.ends_with(kind))
                 })
             {
+                return true;
+            }
+            if e.classes().any(|class| {
+                class.split(['-', '_']).any(|word| {
+                    [
+                        "related",
+                        "similar",
+                        "recommended",
+                        "recommendations",
+                        "mortgage",
+                        "calculator",
+                    ]
+                    .contains(&word)
+                        || (["agent", "broker", "contact"].contains(&word)
+                            && !(allowed_container == "aside"
+                                && std::iter::once(element)
+                                    .chain(element.ancestors().filter_map(ElementRef::wrap))
+                                    .take_while(|ancestor| ancestor.id() != parent.id())
+                                    .any(|ancestor| {
+                                        ["dl", "table"].contains(&ancestor.value().name())
+                                    })))
+                })
+            }) || e.attr("aria-label").is_some_and(|label| {
+                let label = label.to_lowercase();
+                label.contains("mortgage") || label.contains("calculator")
+            }) {
                 return true;
             }
             if e.name() == "header"
@@ -667,7 +704,7 @@ fn property_element(element: ElementRef<'_>) -> bool {
                     return true;
                 }
             }
-            if ["section", "div", "article"].contains(&e.name()) {
+            if ["section", "div", "article", "aside"].contains(&e.name()) {
                 return parent
                     .children()
                     .filter_map(ElementRef::wrap)
@@ -676,6 +713,190 @@ fn property_element(element: ElementRef<'_>) -> bool {
             }
             false
         })
+}
+fn sidebar_property_fields(element: ElementRef<'_>) -> bool {
+    if !element
+        .ancestors()
+        .filter_map(ElementRef::wrap)
+        .any(|e| e.value().name() == "aside")
+    {
+        return false;
+    }
+    let visible_text = |element: ElementRef<'_>| {
+        element
+            .descendants()
+            .filter_map(|node| {
+                let value = node.value().as_text()?;
+                let parent = node.parent().and_then(ElementRef::wrap)?;
+                property_element_except(parent, "aside").then_some(value.as_ref())
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let pair = |row: ElementRef<'_>| -> Option<(String, String)> {
+        if !property_element_except(row, "aside") {
+            return None;
+        }
+        let cells = if row.value().name() == "dt" {
+            let dd = row.next_siblings().filter_map(ElementRef::wrap).next()?;
+            if dd.value().name() != "dd" {
+                return None;
+            }
+            vec![row, dd]
+        } else {
+            if row
+                .select(&select("a[href], dl, table, section, article"))
+                .next()
+                .is_some()
+            {
+                return None;
+            }
+            row.children()
+                .filter_map(ElementRef::wrap)
+                .collect::<Vec<_>>()
+        };
+        if cells.len() == 2
+            && cells
+                .iter()
+                .all(|cell| property_element_except(*cell, "aside"))
+            && (row.value().name() == "dt"
+                || (cells.iter().all(|cell| {
+                    if row.value().name() == "tr" {
+                        ["th", "td"].contains(&cell.value().name())
+                    } else {
+                        ["span", "strong", "b", "em", "small", "label", "div", "p"]
+                            .contains(&cell.value().name())
+                    }
+                }) && !row.children().any(|child| {
+                    child
+                        .value()
+                        .as_text()
+                        .is_some_and(|text| !text.trim().is_empty() && text.trim() != ":")
+                })))
+        {
+            Some((field_name(&visible_text(cells[0])), visible_text(cells[1])))
+        } else if ["p", "li", "div"].contains(&row.value().name()) {
+            let content = row
+                .children()
+                .filter_map(|child| {
+                    if let Some(text) = child.value().as_text() {
+                        return Some(text.to_string());
+                    }
+                    let child = ElementRef::wrap(child)?;
+                    (["span", "b", "strong", "em", "i", "small", "label"]
+                        .contains(&child.value().name())
+                        && property_element_except(child, "aside"))
+                    .then(|| visible_text(child))
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            content
+                .split_once(':')
+                .map(|(name, value)| (field_name(name), value.trim().to_owned()))
+        } else {
+            None
+        }
+    };
+    let ancestors: Vec<_> = std::iter::once(element)
+        .chain(element.ancestors().filter_map(ElementRef::wrap))
+        .collect();
+    let group = ancestors
+        .iter()
+        .copied()
+        .find(|e| ["dl", "table"].contains(&e.value().name()))
+        .or_else(|| {
+            ancestors.iter().copied().find(|e| {
+                if !["div", "section", "ul", "aside"].contains(&e.value().name()) {
+                    return false;
+                }
+                let rows: Vec<_> = e
+                    .children()
+                    .filter_map(ElementRef::wrap)
+                    .take(129)
+                    .collect();
+                !rows.is_empty()
+                    && rows.len() <= 128
+                    && !e.children().any(|child| {
+                        child
+                            .value()
+                            .as_text()
+                            .is_some_and(|text| !text.trim().is_empty())
+                    })
+                    && rows.iter().all(|row| {
+                        ["div", "p", "li"].contains(&row.value().name()) && pair(*row).is_some()
+                    })
+            })
+        });
+    let Some(group) = group else { return false };
+    let mut explicit_reference = false;
+    let mut reference = false;
+    let mut property_type = false;
+    // Only a bounded, explicitly identified property field group can cross a
+    // sidebar boundary. The surrounding agent card remains out of scope.
+    let rows: Vec<_> = if ["dl", "table"].contains(&group.value().name()) {
+        group.select(&select("dt, tr")).take(128).collect()
+    } else {
+        group
+            .children()
+            .filter_map(ElementRef::wrap)
+            .take(128)
+            .collect()
+    };
+    for row in rows {
+        let Some((name, value)) = pair(row) else {
+            continue;
+        };
+        if [
+            "email",
+            "e-mail",
+            "e mail",
+            "phone",
+            "telephone",
+            "agent",
+            "broker",
+            "courriel",
+        ]
+        .contains(&name.as_str())
+        {
+            return false;
+        }
+        if value.is_empty() || value.len() > 120 || value.split_whitespace().count() > 6 {
+            continue;
+        }
+        match name.as_str() {
+            "property reference" | "listing reference" | "property id" | "listing id" => {
+                explicit_reference = true
+            }
+            "reference" | "referentie" | "référence" | "referenz" | "ref" => reference = true,
+            "listing type" | "property type" | "type of property" | "vastgoedtype"
+            | "woningtype" | "type de bien" | "immobilientyp" => property_type = true,
+            _ => (),
+        }
+    }
+    explicit_reference || (reference && property_type)
+}
+fn semantic_class(element: ElementRef<'_>, names: &[&str]) -> bool {
+    element.value().classes().any(|class| {
+        class
+            .rsplit(['-', '_'])
+            .next()
+            .is_some_and(|word| names.contains(&word))
+    })
+}
+fn gallery_container(element: ElementRef<'_>) -> bool {
+    element.value().classes().any(|class| {
+        class
+            .split(['-', '_'])
+            .any(|word| ["gallery", "carousel", "slider", "photos", "photographs"].contains(&word))
+    }) || element.value().attr("aria-label").is_some_and(|label| {
+        label
+            .to_lowercase()
+            .split_whitespace()
+            .any(|word| ["gallery", "photos", "photographs"].contains(&word))
+    })
 }
 fn property_text(element: ElementRef<'_>) -> String {
     element
@@ -1358,16 +1579,27 @@ fn price(listing: &mut Listing, input: &str, currency: Option<&str>, period: Opt
             .push("Price currency needs review; not inferred from country".into());
         return;
     };
-    let p = Price {
+    let mut p = Price {
         amount,
         currency,
         frequency: period.and_then(frequency).or_else(|| frequency(input)),
     };
-    if listing.price.as_ref().is_some_and(|old| old != &p) {
+    if listing.price.as_ref().is_some_and(|old| {
+        old.amount != p.amount
+            || old.currency != p.currency
+            || old
+                .frequency
+                .as_ref()
+                .zip(p.frequency.as_ref())
+                .is_some_and(|(a, b)| a != b)
+    }) {
         listing
             .warnings
             .push("Conflicting asking prices require review".into());
     } else {
+        if p.frequency.is_none() {
+            p.frequency = listing.price.as_ref().and_then(|old| old.frequency.clone());
+        }
         listing.price = Some(p);
         fact(listing, "price_basis", "total");
     }
@@ -1404,8 +1636,7 @@ fn availability(listing: &mut Listing, input: &str) {
         listing.status = status;
     }
 }
-fn label(listing: &mut Listing, name: &str, input: &str) {
-    let units = format!("{} {input}", name.to_lowercase());
+fn field_name(name: &str) -> String {
     let name = name
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1414,12 +1645,71 @@ fn label(listing: &mut Listing, name: &str, input: &str) {
         .replace("opp.", "oppervlakte")
         .replace('-', " ");
     let name = name.trim().trim_end_matches([':', '.', ' ']);
-    let name = name.split(" (").next().unwrap_or(name).trim();
+    name.split(" (").next().unwrap_or(name).trim().to_owned()
+}
+fn price_period(name: &str) -> Option<&'static str> {
+    match name {
+        "price" | "prijs" | "prix" | "preis" | "asking price" | "huurprijs" | "loyer" | "miete" => {
+            Some("")
+        }
+        "monthly rental" | "monthly rent" | "rent per month" => Some("month"),
+        "weekly rental" | "weekly rent" | "rent per week" => Some("week"),
+        "yearly rental" | "annual rent" | "rent per year" => Some("year"),
+        _ => None,
+    }
+}
+fn standalone_price(input: &str) -> bool {
+    let lower = input
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let has_currency = input.contains(['€', '£', '$'])
+        || lower
+            .split_whitespace()
+            .any(|word| ["eur", "gbp", "usd", "zar", "chf", "cad", "aud"].contains(&word));
+    has_currency
+        && input.chars().any(|c| c.is_ascii_digit())
+        && lower
+            .split(['€', '£', '$', '/', ' '])
+            .filter(|word| !word.is_empty())
+            .all(|word| {
+                word.chars().all(|c| {
+                    c.is_ascii_digit() || ['.', ',', '\'', '\u{00a0}', '\u{202f}'].contains(&c)
+                }) || [
+                    "eur", "gbp", "usd", "zar", "chf", "cad", "aud", "per", "month", "monthly",
+                    "week", "weekly", "year", "yearly", "annually", "day", "daily",
+                ]
+                .contains(&word)
+            })
+}
+fn label(listing: &mut Listing, name: &str, input: &str) {
+    let units = format!("{} {input}", name.to_lowercase());
+    let name = field_name(name);
+    let name = name.as_str();
     let v = plain(input);
     if v.is_empty() {
         return;
     }
     let key = match name {
+        "listing type" => {
+            let lower = v.to_lowercase();
+            for (suffix, transaction) in [
+                (" for sale", "sale"),
+                (" for rent", "rent"),
+                (" to rent", "rent"),
+            ] {
+                if let Some(kind) = lower.strip_suffix(suffix) {
+                    if property_kind(kind).is_some() {
+                        label(listing, "property type", kind);
+                        fact(listing, "transaction", transaction);
+                        return;
+                    }
+                }
+            }
+            label(listing, "property type", &v);
+            return;
+        }
         "summary" | "samenvatting" | "résumé" | "zusammenfassung" => {
             listing.summary = Some(v);
             return;
@@ -1438,7 +1728,8 @@ fn label(listing: &mut Listing, name: &str, input: &str) {
             fact(listing, "transaction", transaction);
             return;
         }
-        "reference" | "referentie" | "référence" | "referenz" | "ref" | "ref." => {
+        "reference" | "referentie" | "référence" | "referenz" | "ref" | "ref."
+        | "property reference" | "listing reference" | "property id" | "listing id" => {
             if v.is_empty() || v.len() > 120 || v.split_whitespace().count() > 6 {
                 return;
             }
@@ -1565,8 +1856,9 @@ fn label(listing: &mut Listing, name: &str, input: &str) {
             }
             return;
         }
-        "price" | "prijs" | "prix" | "preis" | "asking price" | "huurprijs" | "loyer" | "miete" => {
-            price(listing, &v, None, None);
+        _ if price_period(name).is_some() => {
+            let period = format!("{} {units}", price_period(name).unwrap_or_default());
+            price(listing, &v, None, Some(&period));
             return;
         }
         "country" | "land" | "pays" => "country",
@@ -1674,7 +1966,7 @@ fn label(listing: &mut Listing, name: &str, input: &str) {
 }
 fn property_kind(input: &str) -> Option<(&'static str, &'static str)> {
     Some(match input.trim().to_lowercase().as_str() {
-        "house" | "huis" | "woning" | "maison" | "haus" => ("residential", "house"),
+        "house" | "townhouse" | "huis" | "woning" | "maison" | "haus" => ("residential", "house"),
         "apartment" | "appartement" | "wohnung" => ("residential", "apartment"),
         "villa" => ("residential", "villa"),
         "land" | "plot" | "grond" | "terrain" | "grundstück" => ("land", "other"),
@@ -1690,6 +1982,7 @@ fn property_kind(input: &str) -> Option<(&'static str, &'static str)> {
         "office" | "kantoor" | "bureau" | "büro" => ("commercial", "office"),
         "retail" | "shop" | "handelspand" | "commerce" | "laden" => ("commercial", "retail"),
         "warehouse" | "loods" | "entrepôt" | "lagerhalle" => ("industrial", "warehouse"),
+        "industrial" => ("industrial", "other"),
         _ => return None,
     })
 }
@@ -2426,6 +2719,50 @@ fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
             }
         }
     }
+    // Price captions may precede or follow a standalone amount rather than
+    // sharing a table row. Do not infer the rental period from transaction type.
+    for caption in document
+        .select(&select("p, span, label, div"))
+        .filter(|e| property_element(*e))
+        .take(MAX_GRAPH_NODES)
+    {
+        let name = inline_label_text(caption);
+        if price_period(&field_name(&name)).is_none() {
+            continue;
+        }
+        let before = caption.prev_siblings().filter_map(ElementRef::wrap).next();
+        let after = caption.next_siblings().filter_map(ElementRef::wrap).next();
+        let values: Vec<_> = [before, after]
+            .into_iter()
+            .flatten()
+            .filter(|e| {
+                ["p", "span", "strong", "b", "div"].contains(&e.value().name())
+                    && property_element(*e)
+            })
+            .map(inline_label_text)
+            .filter(|value| value.len() <= 120 && standalone_price(value))
+            .collect();
+        if values.len() == 1 {
+            labels_found += usize::from(html_label(&mut listing, &name, &values[0]));
+            evidence_block(&mut blocks, format!("{name}: {}", values[0]));
+        }
+    }
+    for element in document
+        .select(&select(
+            "main [class], article [class], [itemprop='address'], main address, article address",
+        ))
+        .filter(|e| property_element(*e))
+        .take(MAX_GRAPH_NODES)
+    {
+        if semantic_class(element, &["address"])
+            || element.value().name() == "address"
+            || element.value().attr("itemprop") == Some("address")
+        {
+            let address = property_text(element);
+            labels_found += usize::from(html_label(&mut listing, "address", &address));
+            evidence_block(&mut blocks, format!("Address: {address}"));
+        }
+    }
     if listing
         .facts
         .get("reference")
@@ -2576,12 +2913,24 @@ fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
             .warnings
             .push("HTML fallback extraction: confirm listing facts and completeness".into());
     }
-    if let Some(description) = document
+    let description = document
         .select(&select(
             "[itemprop='description'], .property-description, .listing-description, #description",
         ))
         .find(|e| property_element(*e))
-    {
+        .or_else(|| {
+            document
+                .select(&select("main [class], article [class]"))
+                .find(|e| {
+                    property_element(*e)
+                        && semantic_class(*e, &["description"])
+                        && !e
+                            .ancestors()
+                            .filter_map(ElementRef::wrap)
+                            .any(gallery_container)
+                })
+        });
+    if let Some(description) = description {
         listing.description = property_text(description);
     }
     if listing.description.is_empty() && !body.is_empty() {
@@ -2589,11 +2938,45 @@ fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
             .warnings
             .push("Description was not found; static rendering may be unsupported".into());
     }
-    let gallery_selector = select("[itemprop='image'], .gallery img, .gallery a[href], [class*='gallery'] img, [class*='carousel'] img, [class*='slider'] img, [data-fancybox][href]");
-    for e in document
-        .select(&gallery_selector)
-        .filter(|e| property_element(*e))
-    {
+    let gallery_selector = select("img, a[href], [itemprop='image'], [data-fancybox][href]");
+    for e in document.select(&gallery_selector).filter(|e| {
+        let gallery = e
+            .ancestors()
+            .filter_map(ElementRef::wrap)
+            .any(gallery_container);
+        let explicit = e.value().attr("itemprop") == Some("image")
+            || e.value().attr("data-fancybox").is_some();
+        (gallery || explicit)
+            && (property_element(*e)
+                || (e.value().name() == "img"
+                    && property_element_except(*e, "button")
+                    && e.ancestors()
+                        .filter_map(ElementRef::wrap)
+                        .find(|parent| parent.value().name() == "button")
+                        .is_some_and(|button| {
+                            let label = button
+                                .value()
+                                .attr("aria-label")
+                                .unwrap_or_default()
+                                .to_lowercase();
+                            !["next", "prev", "previous", "close", "zoom", "play", "pause"]
+                                .iter()
+                                .any(|word| label.starts_with(word))
+                                && !button.value().classes().any(|class| {
+                                    class.split(['-', '_']).any(|word| {
+                                        [
+                                            "next", "prev", "previous", "arrow", "close", "zoom",
+                                            "play", "pause",
+                                        ]
+                                        .contains(&word)
+                                    })
+                                })
+                                && button
+                                    .ancestors()
+                                    .filter_map(ElementRef::wrap)
+                                    .any(gallery_container)
+                        })))
+    }) {
         if e.value().name() == "video"
             || e.ancestors()
                 .filter_map(ElementRef::wrap)
@@ -2757,6 +3140,10 @@ fn merge(candidates: Vec<Listing>, preferred: &str, scan: &mut Scan) {
         scan.listings.push(listing);
     }
 }
+
+#[cfg(test)]
+#[path = "scrape_layout_tests.rs"]
+mod layout_tests;
 
 #[cfg(test)]
 mod tests {
