@@ -67,6 +67,7 @@ export interface Change {
   draft: Listing;
   revision: string;
   canPublish: boolean;
+  demo?: boolean;
   publicationBlocker?: "pending-delivery" | null;
   issues: string[];
 }
@@ -78,7 +79,7 @@ export interface Delivery {
   error: string | null;
   eventId: string | null;
 }
-export type PublishStatus = "accepted" | "pending-images" | "failed" | "rejected" | "held" | "not-attempted";
+export type PublishStatus = "accepted" | "demo" | "pending-images" | "failed" | "rejected" | "held" | "not-attempted";
 export interface PublishProgress {
   batchId: string;
   phase: "preparing" | "publishing" | "complete" | "failed";

@@ -1,17 +1,17 @@
 # Screen Estate
 
-Version 0.3.2: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Publishing sends real public events and images to the configured services.
+Version 0.3.3: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
 
-## 0.3.2 Release
+## 0.3.3 Release
 
-- Simplify onboarding with one profile field per screen, clearer workflow steps, and device-language suggestions.
-- Improve listing discovery and structured-data extraction, source-linked cover previews, and review of shared missing details.
-- Add optional in-app local AI interpretation with a bundled native runtime, explicit model download, and source-evidence validation. Review and approval remain required before publication.
-- Show scan and publication progress from actual backend activity, with explicit partial outcomes and targeted retries.
-- Fix macOS package verification to select the distributed app archive without rejecting Tauri's additional archive.
+- Remove the publication-completeness checklist. Unspecified property details remain unknown and do not block publication; invalid supplied values and identity or delivery holds still need correction.
+- Infer building presence from positive, explicit building floor area without overwriting existing answers or treating plot and off-plan areas as existing buildings.
+- Add backend-enforced demo publication for scans from `https://demo.screenestate.com`: scanning, review and success feedback work normally, but listings are never signed or sent and images are not uploaded.
+- Preserve reviewed demo listings locally across restarts and rescans, distinguish simulated results from real relay acceptance in mixed batches, and block older queued demo deliveries from sending or uploading on retry.
+- Refresh existing drafts under the new missing-detail policy while preserving signed baselines, exact approvals and pending deliveries.
 - These remain development builds without Apple Developer ID signing or notarization. Gatekeeper can still block downloaded apps; package verification does not establish trusted distribution.
 
-The release tag is `v0.3.2`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
+The release tag is `v0.3.3`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## Setup
 
@@ -53,7 +53,7 @@ On first use, the language is suggested from device language preferences, with a
 
 After a scan, the overview counts all pending changes, independently of search filters, and offers **Publish all** or **Publish ready listings** with an explicit count. Clicking this action approves the exact eligible revisions shown by that summary; incomplete drafts and listings with an existing pending delivery are excluded and explained. Nothing publishes automatically after a scan.
 
-For a custom batch, check **Include in upload** to visibly select listings for review, including incomplete drafts. **Select visible listings** respects the current filter and **Clear selection** clears every check. Review selected listings, correct details with **Save & next**, then approve the exact selected revisions. Missing required inputs block final publication, not private draft saving; missing optional facts stay absent. The editor uses the same pinned 230-field catalogue as Vastgoed.net, with contextual essentials and collapsed optional groups. New listings have readable previews; updates show individual field changes. Existing listings without approved changes and missing-source listings are not changed automatically.
+For a custom batch, check **Include in upload** to visibly select listings for review, including incomplete drafts. **Select visible listings** respects the current filter and **Clear selection** clears every check. Review selected listings, correct details with **Save & next**, then approve the exact selected revisions. Unspecified property details remain unknown and do not block publication; they are omitted rather than replaced with guessed answers or placeholder tags. Invalid supplied values, missing title/description/language, and identity or delivery holds still need correction. The editor uses the same pinned 230-field catalogue as Vastgoed.net for controls and options, with contextual essentials and collapsed optional groups; this client does not enforce its metadata-completeness requirements. Relay acceptance of incomplete metadata depends on the relay's policy. New listings have readable previews; updates show individual field changes. Existing listings without approved changes and missing-source listings are not changed automatically.
 
 During a scan, the animated activity view shows real sitemap, page, listing, comparison and preview updates from Rust, including the current public URL and elapsed time. Page totals may grow as links are discovered; there is no invented overall percentage. Updates are scoped to the requesting window and scan ID, exclude URL credentials/query strings, and stop on completion or failure. Reduced-motion preferences are respected.
 
@@ -67,7 +67,13 @@ Never commit key exports or local client data. The default key-export filename, 
 
 ## Scraping And Protocol
 
+Scans rooted at **`https://demo.screenestate.com`**, including paths on that exact HTTPS host, use local demo publication. Scanning, review and the success animation work normally, but demo listings are never signed, queued for relay delivery or uploaded to an image server. Results say **Demo complete** rather than claiming relay acceptance. Reviewed listings remain available locally, and the demo designation survives edits, restarts and later scans. Similar-looking domains and other websites do not activate demo mode; mixed batches publish only their real listings.
+
+This applies to listing publication only. Account setup and separately approved profile or domain-identity publication remain real. Demo-only completion does not offer a domain-publication shortcut. Demo retry jobs left by older versions are blocked from relay writes and image uploads; previously sent public content cannot be undone by this mode.
+
 The Rust scanner fetches static HTTPS HTML and JSON-LD, follows same-origin links, and reads XML sitemaps, nested sitemap indexes, and gzip sitemaps. It resolves bounded document-local structured-data references and reads multilingual tables, definition lists, explicit references and scoped property text. It respects robots and bounded network/discovery limits. JavaScript-only content still requires a source the static scanner can read: local AI does not execute page scripts or retrieve hidden information. Review extracted and assisted property facts before publishing.
+
+A positive, explicit building floor area establishes building presence when no answer is already supplied. Plot, garden, terrace and proposed buildable areas do not. Explicit negative or conflicting answers and off-plan/construction evidence are preserved; unknown details never default to false. An unnamed JSON-LD floor size can establish presence without guessing whether it is living, usable or gross area.
 
 When a better parser discovers references missing from an older scan, exact source aliases preserve private draft and accepted listing identifiers. Ambiguous assignments remain held rather than being merged by address or title. Rescans do not silently rebase a saved draft over another client's newer public revision. Missing source values never automatically delete public fields.
 

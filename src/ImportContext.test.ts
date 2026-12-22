@@ -316,6 +316,7 @@ describe("optional shared import context", () => {
     }
     expect(wrapper.text()).toContain(importContextCopy(language, "scope", { count: 1, total: 2 }));
     expect(wrapper.text()).toContain(importContextCopy(language, "confirm", { count: 1 }));
+    expect(wrapper.text()).not.toMatch(/Publication checks|Publicatiecontroles|contr\u00f4les de publication|Ver\u00f6ffentlichungspr\u00fcfungen/i);
     expect(wrapper.get('button[type="submit"]').text()).toBe(importContextCopy(language, "apply", { count: 1 }));
     expect(wrapper.text()).not.toMatch(/\{(?:count|total)\}/);
     for (const select of wrapper.findAll("select")) {

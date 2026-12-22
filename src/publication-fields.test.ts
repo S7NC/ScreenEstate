@@ -193,6 +193,22 @@ describe("publication registry", () => {
 
 describe("publication captions and details", () => {
   it.each<Language>(["en", "nl", "fr", "de"])(
+    "labels unspecified facts Unknown without adding placeholder facts in %s",
+    (language) => {
+      expect(editorText("unanswered", language)).toBe({
+        en: "Unknown",
+        nl: "Onbekend",
+        fr: "Inconnu",
+        de: "Unbekannt",
+      }[language]);
+      const source = listing({ has_building: "false", utilities: ["water"] });
+      expect(factValue(source, "garden")).toBe("");
+      expect(factValue(source, "has_building")).toBe("false");
+      expect(source.facts).toEqual({ has_building: "false", utilities: ["water"] });
+    },
+  );
+
+  it.each<Language>(["en", "nl", "fr", "de"])(
     "uses clear listing captions and consistent field aliases in %s",
     (language) => {
       const captions = {
@@ -335,14 +351,14 @@ describe("publication captions and details", () => {
 
   it("matches current field issues by key or caption rather than treating historical warnings as errors", () => {
     const issues = [
-      "Review required: has_building",
-      "Title and Markdown description are required",
+      "Review has_building: invalid boolean input",
+      "Description must be Markdown, not a JSON object",
       "Invalid currency",
       "Review status: unsupported value",
       "Unrelated warning",
     ];
     expect(fieldIssues("has_building", issues, "nl")).toEqual([issues[0]]);
-    expect(fieldIssues("title", issues, "en")).toEqual([issues[1]]);
+    expect(fieldIssues("description", issues, "en")).toEqual([issues[1]]);
     expect(fieldIssues("availability", issues, "en")).toEqual([issues[3]]);
     expect(fieldIssues("garden", issues, "en")).toEqual([]);
     expect(

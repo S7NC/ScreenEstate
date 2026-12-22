@@ -103,13 +103,13 @@ async function importedDrafts(page: Page, count: number) {
     state.listings = [...structuredClone(drafts), state.listings[2]!];
     state.changes = drafts.map((draft) => ({
       ...structuredClone(template), id: `change-${draft.id}`, listingId: draft.id, title: draft.title,
-      draft, revision: `revision-${draft.id}`, canPublish: false,
-      issues: ["Missing jurisdiction", "Missing has_building"],
+      draft, revision: `revision-${draft.id}`, canPublish: true,
+      issues: [],
     }));
     return drafts;
   }, count);
   await page.getByRole("button", { name: "Refresh from Nostr", exact: true }).click();
-  await expect(page.locator(".publication-readiness")).toContainText(`${count} need attention`);
+  await expect(page.locator(".publication-readiness")).toContainText(`${count} ready`);
   return drafts;
 }
 
@@ -130,7 +130,7 @@ test.beforeEach(async ({ page, baseURL }) => {
   );
   const listings = [
     makeListing("one", "Garden house"),
-    { ...makeListing("two", "Canal apartment"), price: null },
+    { ...makeListing("two", "Canal apartment"), price: { amount: "395000", currency: "", frequency: null } },
     {
       ...makeListing("extra", "Existing listing"),
       eventId: "original-extra-event",
@@ -166,10 +166,10 @@ test.beforeEach(async ({ page, baseURL }) => {
       ],
       draft,
       revision: `revision-${draft.id}`,
-      canPublish: !!draft.price,
-      issues: draft.price
+      canPublish: !draft.price || !!draft.price.currency,
+      issues: !draft.price || draft.price.currency
         ? []
-        : ["Review required: price or explicit on-request terms"],
+        : ["Price requires an exact nonnegative decimal and an uppercase three-letter currency"],
     })),
     scan: null,
     deliveries: [],
@@ -270,16 +270,17 @@ test.beforeEach(async ({ page, baseURL }) => {
         },
         flushQueued: () => queuedPublishEvents.splice(0).forEach((dispatch) => dispatch()),
         listeners: () => [...listeners.values()].filter((listener) => listener.event === "publish-progress").length,
-        finish: (statuses: PublishStatus[] = published.at(-1)!.map(() => "accepted")) => {
+        finish: (statuses: PublishStatus[] = published.at(-1)!.map(({ id }) =>
+          state.changes.find((change) => change.id === id)?.demo ? "demo" : "accepted")) => {
           const approvals = published.at(-1)!;
           if (statuses.length !== approvals.length) throw "One result is required per approval";
           const outcomes: PublishProgress["outcomes"] = approvals.map((approval, index) => {
             const change = state.changes.find((item) => item.id === approval.id)!;
             const status = statuses[index]!;
             return {
-              id: ["held", "not-attempted"].includes(status) ? approval.id : `delivery-${approval.id}`,
+              id: ["demo", "held", "not-attempted"].includes(status) ? approval.id : `delivery-${approval.id}`,
               title: change.title, status,
-              eventId: ["held", "not-attempted"].includes(status) ? null : `event-${approval.id}`,
+              eventId: ["demo", "held", "not-attempted"].includes(status) ? null : `event-${approval.id}`,
               error: status === "failed" ? "Relay unavailable" : status === "pending-images" ? "Image server unavailable" : status === "rejected" ? "Relay refused listing" : null,
             };
           });
@@ -294,6 +295,12 @@ test.beforeEach(async ({ page, baseURL }) => {
           for (const [index, outcome] of outcomes.entries()) {
             if (["held", "not-attempted"].includes(outcome.status)) continue;
             const approval = approvals[index]!;
+            if (outcome.status === "demo") {
+              const draft = state.changes.find((change) => change.id === approval.id)!.draft;
+              state.listings = state.listings.map((listing) => listing.id === draft.id ? structuredClone(draft) : listing);
+              state.changes = state.changes.filter((change) => change.id !== approval.id);
+              continue;
+            }
             state.deliveries.unshift({ ...outcome, kind: "listing", status: outcome.status as "accepted" | "pending-images" | "failed" | "rejected" });
             if (outcome.status === "accepted") {
               state.changes = state.changes.filter((change) => change.id !== approval.id);
@@ -525,7 +532,7 @@ test.beforeEach(async ({ page, baseURL }) => {
             );
             Object.assign(change, {
               draft: structuredClone(listing),
-              canPublish: !!listing.price?.amount && !!listing.price?.currency,
+              canPublish: !listing.price || (!!listing.price.amount && !!listing.price.currency),
               issues: [],
               revision: `reviewed-${listing.id}`,
             });
@@ -1223,7 +1230,7 @@ test("checkboxes visibly select, clear and publish exactly the filtered selectio
   ).toBe(true);
 });
 
-test("selected missing details can be corrected in place without losing the selection", async ({
+test("selected invalid details can be corrected in place without losing the selection", async ({
   page,
 }, testInfo) => {
   await page.goto("/");
@@ -1299,6 +1306,116 @@ test("selected missing details can be corrected in place without losing the sele
   await expect(page.locator('[data-listing-id="extra"]')).toContainText(
     "Existing listing",
   );
+});
+
+test("unknown property details can be saved and published without a completion checklist", async ({ page }) => {
+  await page.goto("/");
+  await page.evaluate(() => {
+    const state = (window as any).__fixtureControl.state as AppState;
+    const change = state.changes[1]!;
+    change.draft.facts = {};
+    change.draft.price = null;
+    change.draft.location = "";
+    change.canPublish = true;
+    change.issues = [];
+    state.listings[1] = structuredClone(change.draft);
+  });
+  await page.getByRole("button", { name: "Refresh from Nostr", exact: true }).click();
+  await expect(page.locator('[data-listing-id="two"]')).toContainText("Unknown");
+  await page.getByRole("checkbox", { name: "Include Canal apartment in upload" }).check();
+  await page.getByRole("button", { name: "Review selected (1)", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByRole("button", { name: "Approve & publish", exact: true })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Review details", exact: true }).click();
+  await expect(dialog.locator(".editor-issues, .field-issue")).toHaveCount(0);
+  await expect(dialog.getByText("Missing for publication", { exact: false })).toHaveCount(0);
+  await expect(dialog.getByText("Publication checks", { exact: true })).toHaveCount(0);
+  await expect(dialog.locator('select[name="has_building"]')).toHaveValue("");
+  await expect(dialog.locator('select[name="has_building"] option[value=""]')).toHaveText("Unknown");
+  await expectNoHorizontalOverflow(dialog);
+  await dialog.getByRole("button", { name: "Save & return", exact: true }).click();
+  const saved = await page.evaluate(() => (window as any).__fixtureControl.state.changes[1].draft as Listing);
+  expect(saved.facts).toEqual({});
+  expect(saved.price).toBeNull();
+  await dialog.getByRole("button", { name: "Approve & publish", exact: true }).click();
+  expect(await page.evaluate(() => (window as any).__published)).toEqual([[{ id: "two", revision: "reviewed-two" }]]);
+  await page.evaluate(() => (window as any).__publishControl.finish());
+});
+
+test("demo scan keeps review and successful completion without inventing relay deliveries", async ({ page }) => {
+  await page.goto("/");
+  await page.getByRole("button", { name: "Sync website", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("textbox", { name: "Website URL to scan", exact: true }).fill("https://demo.screenestate.com");
+  await dialog.getByRole("checkbox").check();
+  await dialog.getByRole("button", { name: "Pull listings", exact: true }).click();
+  await expect(page.locator(".scan-progress")).toBeVisible();
+  await page.evaluate(() => {
+    const state = (window as any).__fixtureControl.state as AppState;
+    const change = state.changes[0]!;
+    change.demo = true;
+    change.draft.sourceUrl = "https://demo.screenestate.com/nl/property/one";
+    state.changes = [change];
+    state.listings = [structuredClone(change.draft)];
+    state.nip05.setup = "not-started";
+    (window as any).__scanControl.finish();
+  });
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator(".publication-demo-note")).toContainText("Nothing is signed or sent");
+  await page.getByRole("checkbox", { name: "Include Garden house in upload", exact: true }).check();
+  await page.getByRole("button", { name: "Review selected (1)", exact: true }).click();
+  await expect(dialog.locator(".batch-demo-note")).toBeVisible();
+  await dialog.getByRole("button", { name: "Review details", exact: true }).click();
+  await dialog.locator('input[name="title"]').fill("Reviewed demo house");
+  await dialog.getByRole("button", { name: "Save & return", exact: true }).click();
+  await dialog.getByRole("button", { name: "Approve & publish", exact: true }).click();
+  await expect(dialog.locator(".publish-activity.is-running")).toBeVisible();
+  await expect(dialog.locator(".publish-description")).toContainText("Demo listings are simulated");
+  await page.evaluate(() => (window as any).__publishControl.finish());
+  await expect(dialog.getByRole("heading", { name: "Demo complete", exact: true })).toBeVisible();
+  await expect(dialog.locator(".publish-demo-count")).toHaveText("1 listing simulated.");
+  await expect(dialog.locator(".publish-success-count:not(.publish-demo-count)")).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Connect your domain (optional)", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: /Retry eligible/ })).toHaveCount(0);
+  await expectNoHorizontalOverflow(dialog);
+  await dialog.locator(".publish-results > summary").click();
+  await expect(dialog.locator(".status-demo")).toHaveText("Demo");
+  const state = await page.evaluate(() => (window as any).__fixtureControl.state as AppState);
+  expect(state.deliveries).toEqual([]);
+  expect(state.changes).toEqual([]);
+  expect(state.listings[0]!.eventId).toBeNull();
+  expect(state.listings[0]!.title).toBe("Reviewed demo house");
+  await dialog.getByRole("button", { name: "View listings", exact: true }).click();
+  await expect(page.locator('[data-listing-id="one"]')).toContainText("Reviewed demo house");
+});
+
+test("mixed real and demo publication reports separate successful outcomes", async ({ page }) => {
+  await page.goto("/");
+  await page.evaluate(() => {
+    const state = (window as any).__fixtureControl.state as AppState;
+    const demo = state.changes[1]!;
+    demo.demo = true;
+    demo.draft.sourceUrl = "https://demo.screenestate.com/property/two";
+    demo.draft.price = null;
+    demo.canPublish = true;
+    demo.issues = [];
+    state.listings[1] = structuredClone(demo.draft);
+  });
+  await page.getByRole("button", { name: "Refresh from Nostr", exact: true }).click();
+  await page.getByRole("button", { name: "Publish all 2 listings", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.locator(".publish-activity.is-running")).toBeVisible();
+  await page.evaluate(() => (window as any).__publishControl.finish());
+  await expect(dialog.getByRole("heading", { name: "Publication complete", exact: true })).toBeVisible();
+  await expect(dialog.locator(".publish-success-count:not(.publish-demo-count)")).toHaveText("1 listing accepted by your relay.");
+  await expect(dialog.locator(".publish-demo-count")).toHaveText("1 listing simulated.");
+  await expect(dialog.locator(".publish-demo-note")).toContainText("Nothing is signed or sent");
+  await expectNoHorizontalOverflow(dialog);
+  const state = await page.evaluate(() => (window as any).__fixtureControl.state as AppState);
+  expect(state.deliveries).toHaveLength(1);
+  expect(state.deliveries[0]!.id).toBe("delivery-one");
+  expect(state.listings.find((listing) => listing.id === "two")!.eventId).toBeNull();
+  expect(state.changes).toEqual([]);
 });
 
 test("postscan overview Publish button is not obscured by the selection bar", async ({ page }) => {

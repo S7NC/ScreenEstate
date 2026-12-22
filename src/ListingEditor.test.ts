@@ -92,14 +92,9 @@ describe("missing values and local drafts", () => {
     },
   );
 
-  it("allows an incomplete private draft with publication issues and no HTML required controls", async () => {
+  it("allows an incomplete private draft without missing-publication hints or HTML required controls", async () => {
     const source = listing({ title: "", description: "", facts: {} });
-    const wrapper = editor(source, {
-      issues: [
-        "Title and Markdown description are required",
-        "Review required: category",
-      ],
-    });
+    const wrapper = editor(source);
     expect(wrapper.findAll("[required]")).toHaveLength(0);
     expect(wrapper.get("form").attributes()).toHaveProperty("novalidate");
     expect(
@@ -107,9 +102,44 @@ describe("missing values and local drafts", () => {
     ).toBeUndefined();
     expect(wrapper.get('[name="title"]').attributes("maxlength")).toBe("160");
     expect(wrapper.get('[name="currency"]').attributes("maxlength")).toBe("3");
-    expect(wrapper.text()).toContain("Missing for publication");
+    expect(wrapper.find(".editor-issues").exists()).toBe(false);
+    expect(wrapper.findAll(".field-issue")).toHaveLength(0);
+    expect(wrapper.text()).not.toContain("Missing for publication");
+    expect(wrapper.text()).toContain("leave the type unknown");
     expect(await save(wrapper)).toEqual(source);
   });
+
+  it.each<Language>(["en", "nl", "fr", "de"])(
+    "shows Unknown options without a checklist or missing-required hints in %s",
+    async (language) => {
+      const source = listing();
+      const wrapper = editor(source, { language });
+      const unknown = {
+        en: "Unknown",
+        nl: "Onbekend",
+        fr: "Inconnu",
+        de: "Unbekannt",
+      }[language];
+      for (const name of [
+        "country",
+        "jurisdiction",
+        "has_building",
+        "garden",
+        "condition",
+        "availability",
+      ]) {
+        const control = wrapper.get(`[name="${name}"]`);
+        expect((control.element as HTMLSelectElement).value).toBe("");
+        expect(control.get('option[value=""]').text()).toBe(unknown);
+      }
+      expect(wrapper.find(".editor-issues").exists()).toBe(false);
+      expect(wrapper.findAll(".field-issue")).toHaveLength(0);
+      expect(wrapper.text()).not.toMatch(
+        /Publication checks|Publicatiecontroles|Contrôles de publication|Veröffentlichungsprüfung|Missing for publication|Ontbreekt voor publicatie|Manquant pour la publication|Fehlt zur Veröffentlichung/,
+      );
+      expect(await save(wrapper)).toEqual(source);
+    },
+  );
 
   it("does not mutate the source object or emitted snapshots", async () => {
     const source = listing({
@@ -153,6 +183,9 @@ describe("missing values and local drafts", () => {
         future_fact: ["keep", "these"],
         heating: "future-heater",
         has_building: "undecided",
+        garden: "false",
+        lift: ["false"],
+        foreign_fact: "",
         temperature_min: "-12.1234567890123456789",
         living_area: ["000123.400"],
       },
@@ -161,8 +194,10 @@ describe("missing values and local drafts", () => {
         currency: "OLD",
         frequency: "fortnight",
       },
+      warnings: ["Source details unavailable"],
     });
     const wrapper = editor(source);
+    expect(await save(wrapper)).toEqual(source);
     await wrapper.get('[name="title"]').setValue("Only the title changed");
     expect(await save(wrapper)).toEqual({
       ...source,
@@ -569,16 +604,25 @@ describe("publication details and component API", () => {
     expect((await save(wrapper)).language).toBe("de");
   });
 
-  it("renders current issues near matching fields and overall, without changing historical warnings", async () => {
-    const source = listing({ warnings: ["Imported source note"] });
+  it("keeps invalid provided values' errors at their fields and unmapped errors visible without a checklist", async () => {
+    const source = listing({
+      facts: { category: "residential", has_building: "undecided" },
+      price: { amount: "-1", currency: "eur", frequency: null },
+      description: '{"text":"Not Markdown"}',
+      status: "future-status",
+      warnings: ["Imported source note"],
+    });
     const issues = [
-      "Review required: has_building",
+      "Review has_building: invalid boolean input",
       "Price requires an exact nonnegative decimal and an uppercase three-letter currency",
-      "Title and Markdown description are required",
+      "Description must be Markdown, not a JSON object",
       "Review status: unsupported value",
+      "Conflicting exact source identity matches; manual review needed",
     ];
     const wrapper = editor(source, { issues });
-    expect(wrapper.get(".editor-issues").findAll("li")).toHaveLength(4);
+    expect(wrapper.find(".editor-issues").exists()).toBe(false);
+    expect(wrapper.findAll("ul")).toHaveLength(0);
+    expect(wrapper.get(".editor-unmapped-issues").text()).toBe(issues[4]);
     expect(
       wrapper
         .get('[data-publication-field="has_building"] .field-issue')
@@ -588,20 +632,58 @@ describe("publication details and component API", () => {
       wrapper.get('[data-publication-field="currency"] .field-issue').text(),
     ).toBe(issues[1]);
     expect(
-      wrapper.get('[data-publication-field="title"] .field-issue').text(),
+      wrapper.get('[data-publication-field="description"] .field-issue').text(),
     ).toBe(issues[2]);
     expect(
       wrapper
         .get('[data-publication-field="availability"] .field-issue')
         .text(),
     ).toBe(issues[3]);
-    expect((await save(wrapper)).warnings).toEqual(source.warnings);
+    expect(wrapper.get('[name="has_building"]').attributes("aria-invalid")).toBe(
+      "true",
+    );
+    expect(await save(wrapper)).toEqual(source);
     await wrapper.setProps({ issues: [] });
-    expect(wrapper.find(".editor-issues").exists()).toBe(false);
+    expect(wrapper.find(".editor-unmapped-issues").exists()).toBe(false);
     expect(wrapper.findAll(".field-issue")).toHaveLength(0);
     expect(wrapper.get(".editor-source-warnings").text()).toBe(
       "Imported source note",
     );
+  });
+
+  it("keeps errors for hidden fields and on-request pricing visible", () => {
+    const wrapper = editor(
+      listing({ facts: { category: "land", price_mode: "on-request" } }),
+      {
+        issues: ["Review temperature_min: invalid decimal input", "Invalid currency"],
+      },
+    );
+    expect(wrapper.find('[name="temperature_min"]').exists()).toBe(false);
+    expect(wrapper.find('[name="currency"]').exists()).toBe(false);
+    expect(
+      wrapper
+        .get(".editor-unmapped-issues")
+        .findAll("p")
+        .map((p) => p.text()),
+    ).toEqual(["Review temperature_min: invalid decimal input", "Invalid currency"]);
+  });
+
+  it("opens optional groups with errors so invalid provided facts are not hidden", () => {
+    const wrapper = editor(
+      listing({
+        facts: { category: "residential", garden: "undecided", foreign_fact: "bad" },
+      }),
+      { issues: ["Review garden: invalid boolean input", "Invalid foreign_fact"] },
+    );
+    expect(
+      wrapper.get(".publication-optional-sections").attributes("open"),
+    ).toBeDefined();
+    for (const key of ["garden", "foreign_fact"]) {
+      const field = wrapper.get(`[data-publication-field="${key}"]`);
+      expect(field.get(".field-issue").text()).toContain(key);
+      expect(field.element.closest("details")?.open).toBe(true);
+    }
+    expect(wrapper.find(".editor-unmapped-issues").exists()).toBe(false);
   });
 
   it("respects saveLabel, busy, discard, close and source events", async () => {

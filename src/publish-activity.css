@@ -128,6 +128,7 @@
 .publish-outcome-heading > strong { min-width: 0; font-size: 13px; font-weight: 500; }
 .publish-outcome-status { flex-shrink: 0; max-width: 50%; padding: 3px 7px; border-radius: 4px; background: #efede6; color: #635640; font-size: 11px; }
 .publish-outcome-status.status-accepted { background: #eaf0e4; color: #3e6047; }
+.publish-outcome-status.status-demo { background: #edf0e8; color: var(--publish-muted); }
 .publish-outcome-status.status-failed,
 .publish-outcome-status.status-rejected { background: #f4e9e1; color: #80442e; }
 .publish-activity .publish-outcome-error { margin-top: 7px; color: #80442e; font-size: 12px; white-space: pre-wrap; }

@@ -1192,14 +1192,6 @@ details > input {
 .editor-form fieldset {
   margin-bottom: 22px;
 }
-.editor-form .editor-issues h3 {
-  font-size: 12px;
-  color: var(--ink);
-}
-.editor-form .editor-issues ul {
-  padding-left: 17px;
-  margin-bottom: 0;
-}
 .editor-form .optional-group {
   margin: 12px 0;
 }

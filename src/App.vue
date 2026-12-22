@@ -60,6 +60,7 @@ const busy = ref("");
 const activeScanId = ref<string | null>(null);
 const publishProgress = ref<PublishProgress | null>(null);
 const publishing = ref(false);
+const publicationHasDemo = ref(false);
 let stopPublishEvents: (() => void) | undefined;
 const scanProgress = ref<ScanProgress | null>(null);
 const scanHistory = ref<ScanProgress[]>([]);
@@ -88,6 +89,7 @@ const p = (key: PublishCopyKey, values?: Record<string, string | number>) =>
 const publishable = (change: Change) => change.canPublish && change.fields.length > 0 && !change.publicationBlocker;
 const readyChanges = computed(() => state.value?.changes.filter(publishable) ?? []);
 const blockedChanges = computed(() => state.value?.changes.filter((change) => !publishable(change)) ?? []);
+const hasDemoChanges = computed(() => state.value?.changes.some((change) => change.demo) ?? false);
 const aiEvidence = (listing: Listing) => listing.warnings.filter((warning) => warning.startsWith("Local AI suggestion:"));
 const aiAssistedCount = computed(() => state.value?.changes.filter((change) => aiEvidence(change.draft).length).length ?? 0);
 const clock = ref(Date.now() / 1000);
@@ -140,6 +142,7 @@ const batchReady = computed(
       ),
     ),
 );
+const batchHasDemo = computed(() => batch.value.some((change) => change.demo));
 const reviewIndex = computed(() =>
   reviewQueue.value.indexOf(editing.value?.id ?? ""),
 );
@@ -487,6 +490,7 @@ async function publish() {
   if (!batchReady.value || busy.value || publishing.value || state.value?.identity.locked || !state.value?.termsAccepted) return;
   const approved = approvals.value.map((a) => ({ ...a }));
   const batchId = crypto.randomUUID();
+  publicationHasDemo.value = batchHasDemo.value;
   publishProgress.value = {
     batchId, phase: "preparing", total: approved.length, processed: 0,
     accepted: 0, pendingImages: 0, failed: 0, rejected: 0, held: 0,
@@ -556,7 +560,7 @@ async function retryBatch(ids: string[]) {
     ...summary, outcomes, accepted: count("accepted"), pendingImages: count("pending-images"),
     failed: count("failed"), rejected: count("rejected"), held: count("held"), notAttempted: count("not-attempted"),
     processed: outcomes.filter((outcome) => !["held", "not-attempted"].includes(outcome.status)).length,
-    phase: succeeded && outcomes.every((outcome) => outcome.status === "accepted") ? "complete" : "failed",
+    phase: succeeded && outcomes.every((outcome) => ["accepted", "demo"].includes(outcome.status)) ? "complete" : "failed",
     message: succeeded ? "" : error.value,
   };
 }
@@ -1194,13 +1198,14 @@ onUnmounted(() => {
           <div class="publication-overview-copy">
             <p class="eyebrow">{{ p('eyebrow') }}</p>
             <h2 id="publication-ready-title">{{ p('readyTitle') }}</h2>
-            <p>{{ p('readyBody') }}</p>
+            <p>{{ p(hasDemoChanges ? 'demoReadyBody' : 'readyBody') }}</p>
             <div class="publication-readiness" role="status">
               <span><Icon name="check" :size="15" />{{ p('readyCount', { count: readyChanges.length }) }}</span>
               <span v-if="blockedChanges.length" class="publication-attention">{{ p('attentionCount', { count: blockedChanges.length }) }}</span>
             </div>
             <p v-if="state.scan && !state.scan.complete" class="publication-scan-warning">{{ p('scanIncomplete') }}</p>
             <p class="publication-scope">{{ p('scopeNote') }}</p>
+            <p v-if="hasDemoChanges" class="publication-scope publication-demo-note">{{ p('demoNote') }}</p>
             <p v-if="aiAssistedCount" class="publication-scan-warning">{{ t('aiReviewNote', { n: aiAssistedCount }) }}</p>
             <p class="publication-target">{{ t('listingRelay') }}: <code>{{ state.settings.relayUrl }}</code></p>
             <ImportContext :language="language" :changes="state.changes" :busy="!!busy || state.identity.locked" @apply="applyImportContext" />
@@ -1480,7 +1485,7 @@ onUnmounted(() => {
     </main>
     <footer :inert="modalOpen">
       <span>{{ t("appTag") }}</span
-      ><span>SCREEN ESTATE <b>0.3.2</b></span>
+      ><span>SCREEN ESTATE <b>0.3.3</b></span>
     </footer>
 
     <div v-if="modalOpen" class="modal-backdrop" @click.self="closeModal">
@@ -1506,7 +1511,7 @@ onUnmounted(() => {
           :verification-skipped="verificationSkipped"
         />
         <PublishActivity v-if="publishProgress" :language="language" :progress="publishProgress"
-          :running="publishing" :busy="!!busy"
+          :running="publishing" :busy="!!busy" :includes-demo="publicationHasDemo"
           :offer-verification="state?.nip05.setup === 'not-started'"
           @close="closePublication" @retry="retryBatch" @verify="openVerification" />
         <ScanActivity
@@ -1608,7 +1613,7 @@ onUnmounted(() => {
                 &times;
               </button>
             </div>
-            <p class="section-description">{{ t("batchBody") }}</p>
+            <p class="section-description">{{ batchHasDemo ? p('demoBatchBody') : t("batchBody") }}</p>
             <div class="target-line">
               <span>{{ t("listingRelay") }}</span
               ><code>{{ state?.settings.relayUrl }}</code>
@@ -1627,6 +1632,7 @@ onUnmounted(() => {
                 }}<span :class="['badge', change.kind]">{{
                   t(change.kind === "new" ? "new" : "changed")
                 }}</span>
+                <span v-if="change.demo" class="badge">{{ p('demo') }}</span>
               </h3>
               <section v-if="change.kind === 'new'" class="new-listing-preview">
                 <CoverPhoto
@@ -1705,7 +1711,7 @@ onUnmounted(() => {
                 {{ t("reviewDetails") }}<Icon name="arrow" :size="14" />
               </button>
             </article>
-            <p class="form-help">{{ t("deliveryNote") }}</p>
+            <p class="form-help" :class="{ 'batch-demo-note': batchHasDemo }">{{ batchHasDemo ? p('demoNote') : t("deliveryNote") }}</p>
             <div class="modal-actions">
               <button
                 class="button secondary"

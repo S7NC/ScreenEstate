@@ -10,6 +10,7 @@ const props = defineProps<{
   running: boolean;
   busy?: boolean;
   offerVerification?: boolean;
+  includesDemo?: boolean;
 }>();
 const emit = defineEmits<{
   close: [];
@@ -26,32 +27,44 @@ const terminal = computed(() =>
   !props.running || props.progress.phase === "complete" || props.progress.phase === "failed",
 );
 const locked = computed(() => props.running || !!props.busy);
+const demoCount = computed(() => props.progress.outcomes.filter((outcome) => outcome.status === "demo").length);
+const hasDemo = computed(() => !!props.includesDemo || demoCount.value > 0);
 const attention = computed(() => Math.max(
-  props.progress.total - props.progress.accepted,
+  props.progress.total - props.progress.accepted - demoCount.value,
   props.progress.pendingImages + props.progress.failed + props.progress.rejected
     + props.progress.held + props.progress.notAttempted,
-  props.progress.outcomes.filter((outcome) => outcome.status !== "accepted").length,
+  props.progress.outcomes.filter((outcome) => !["accepted", "demo"].includes(outcome.status)).length,
 ));
 const success = computed(() =>
   props.progress.phase === "complete"
   && props.progress.total > 0
-  && props.progress.accepted === props.progress.total
+  && props.progress.accepted + demoCount.value === props.progress.total
   && attention.value === 0,
 );
 const title = computed(() => {
   if (!terminal.value) return copy("runningTitle");
-  if (success.value) return copy("successTitle");
+  if (success.value) {
+    if (!demoCount.value) return copy("successTitle");
+    return copy(props.progress.accepted ? "mixedSuccessTitle" : "demoTitle");
+  }
   if (!props.progress.total && !props.progress.accepted) return copy("emptyTitle");
   return copy("partialTitle", { published: props.progress.accepted, attention: attention.value });
+});
+const description = computed(() => {
+  if (!terminal.value) return copy(hasDemo.value ? "demoRunningBody" : "runningBody");
+  if (!success.value) return copy("partialBody");
+  return copy(props.progress.accepted ? "relayNote" : "demoNote");
 });
 const stage = computed(() => {
   if (!props.running && !["complete", "failed"].includes(props.progress.phase)) {
     return copy("interrupted");
   }
+  if (hasDemo.value && props.progress.phase === "publishing") return copy("demoPublishing");
   return copy(props.progress.phase);
 });
 const counters = computed(() => [
   { key: "accepted", value: props.progress.accepted },
+  { key: "demo", value: demoCount.value },
   { key: "pendingImages", value: props.progress.pendingImages },
   { key: "failedStatus", value: props.progress.failed },
   { key: "rejected", value: props.progress.rejected },
@@ -60,6 +73,7 @@ const counters = computed(() => [
 ] as const);
 const statusKeys = {
   accepted: "accepted",
+  demo: "demo",
   "pending-images": "pendingImages",
   failed: "failedStatus",
   rejected: "rejected",
@@ -81,7 +95,7 @@ function close() {
 }
 
 function verify() {
-  if (!locked.value && success.value && props.offerVerification) emit("verify");
+  if (!locked.value && success.value && props.progress.accepted > 0 && props.offerVerification) emit("verify");
 }
 
 onMounted(() => heading.value?.focus());
@@ -134,8 +148,11 @@ watch([terminal, success, () => retryIds.value.length, () => props.progress.batc
 
     <header class="publish-heading" role="status" aria-live="polite" aria-atomic="true">
       <h2 id="dialog-title" ref="heading" tabindex="-1">{{ title }}</h2>
-      <p v-if="success" class="publish-success-count">
+      <p v-if="success && progress.accepted > 0" class="publish-success-count">
         {{ copy('successCount', { count: progress.accepted }) }}
+      </p>
+      <p v-if="success && demoCount" class="publish-success-count publish-demo-count">
+        {{ copy('demoCount', { count: demoCount }) }}
       </p>
       <p class="publish-stage">{{ stage }}</p>
       <p class="publish-attempt-count">
@@ -143,9 +160,8 @@ watch([terminal, success, () => retryIds.value.length, () => props.progress.batc
       </p>
     </header>
 
-    <p class="publish-description">
-      {{ copy(terminal ? success ? 'relayNote' : 'partialBody' : 'runningBody') }}
-    </p>
+    <p class="publish-description">{{ description }}</p>
+    <p v-if="hasDemo && !(success && !progress.accepted)" class="publish-note publish-demo-note">{{ copy('demoNote') }}</p>
     <progress
       v-if="!terminal && progress.total > 0"
       class="publish-progress-bar"
@@ -205,7 +221,7 @@ watch([terminal, success, () => retryIds.value.length, () => props.progress.batc
           @click="close"
         >{{ copy(success ? 'viewListings' : 'close') }}</button>
         <button
-          v-if="success && offerVerification"
+          v-if="success && progress.accepted > 0 && offerVerification"
           type="button"
           :disabled="locked"
           @click="verify"

@@ -144,6 +144,29 @@ const unknownFields = computed(() =>
     (key) => !publicationFields.some((f) => f.key === key),
   ),
 );
+const unmappedIssues = computed(() => {
+  const keys = [
+    ...coreKeys,
+    "title",
+    "summary",
+    "location",
+    "publicationLanguage",
+    "description",
+    "images",
+    ...essentials.value.map((f) => f.key),
+    ...optionalGroups.value.flatMap((group) => group.fields.map((f) => f.key)),
+    ...unknownFields.value,
+  ];
+  if (fact("price_mode") !== "on-request" || retainedPricing.value) {
+    keys.push("amount", "currency");
+    if (fact("transaction") === "rent" || frequency.value)
+      keys.push("frequency");
+  }
+  const mapped = new Set(
+    keys.flatMap((key) => fieldIssues(key, issues.value, props.language)),
+  );
+  return issues.value.filter((issue) => !mapped.has(issue));
+});
 const photoCount = computed(
   () => imageUrls.value.split("\n").filter((url) => url.trim()).length,
 );
@@ -305,9 +328,6 @@ const FieldControl = defineComponent({
                 .join(", "),
             )
           : null,
-        !value && f.requiredByProfile
-          ? h("small", { class: "field-hint" }, editorText("missing", language))
-          : null,
         errors.length
           ? h(
               "small",
@@ -338,17 +358,13 @@ const FieldControl = defineComponent({
       </button>
     </div>
     <p class="muted">{{ text("draftHelp") }}</p>
-    <section
-      v-if="issues.length"
-      class="inline-warning editor-issues"
-      aria-labelledby="editor-issues-title"
+    <div
+      v-if="unmappedIssues.length"
+      class="inline-warning editor-unmapped-issues"
       role="status"
     >
-      <h3 id="editor-issues-title">{{ text("issues") }}</h3>
-      <ul>
-        <li v-for="(issue, index) in issues" :key="index">{{ issue }}</li>
-      </ul>
-    </section>
+      <p v-for="(issue, index) in unmappedIssues" :key="index">{{ issue }}</p>
+    </div>
 
     <fieldset class="publication-context">
       <legend>{{ text("context") }}</legend>
@@ -385,6 +401,9 @@ const FieldControl = defineComponent({
             </option>
             <option value="__custom__">{{ text("customSubtype") }}</option>
           </select>
+          <small v-if="!subtypes.length" class="field-hint">{{
+            text("subtypeHelp")
+          }}</small>
           <small v-if="subtypeReview" class="field-hint">{{
             text("subtypeReview")
           }}</small>
@@ -413,9 +432,6 @@ const FieldControl = defineComponent({
         maxlength="160"
         :aria-invalid="issueText('title') ? 'true' : undefined"
       />
-      <small v-if="!draft.title" class="field-hint">{{
-        text("missing")
-      }}</small>
       <small v-if="issueText('title')" class="field-issue">{{
         issueText("title")
       }}</small>
@@ -654,9 +670,6 @@ const FieldControl = defineComponent({
         rows="6"
         :aria-invalid="issueText('description') ? 'true' : undefined"
       />
-      <small v-if="!draft.description" class="field-hint">{{
-        text("missing")
-      }}</small>
       <small v-if="issueText('description')" class="field-issue">{{
         issueText("description")
       }}</small>
@@ -681,7 +694,13 @@ const FieldControl = defineComponent({
       }}</small>
     </label>
 
-    <details class="extra-details publication-optional-sections">
+    <details
+      class="extra-details publication-optional-sections"
+      :open="
+        optionalGroups.some((group) => group.fields.some((f) => issueText(f.key))) ||
+        unknownFields.some((key) => issueText(key))
+      "
+    >
       <summary>{{ t("moreDetails") }}</summary>
       <p class="muted">{{ text("optionalHelp") }}</p>
       <details
@@ -689,6 +708,7 @@ const FieldControl = defineComponent({
         :key="group.group"
         class="publication-fact-group"
         :data-publication-group="group.group"
+        :open="group.fields.some((f) => issueText(f.key))"
       >
         <summary>{{ text(group.group) }} ({{ group.fields.length }})</summary>
         <div class="form-grid">
@@ -703,7 +723,11 @@ const FieldControl = defineComponent({
           />
         </div>
       </details>
-      <details v-if="unknownFields.length" class="publication-fact-group">
+      <details
+        v-if="unknownFields.length"
+        class="publication-fact-group"
+        :open="unknownFields.some((key) => issueText(key))"
+      >
         <summary>{{ t("otherFacts") }} ({{ unknownFields.length }})</summary>
         <div class="form-grid">
           <FieldControl

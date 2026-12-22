@@ -38,6 +38,8 @@ struct Draft {
     source: Option<Listing>,
     translations: Vec<Vec<String>>,
     manual: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    demo_aliases: Vec<String>,
 }
 impl<'de> Deserialize<'de> for Draft {
     fn deserialize<D: serde::Deserializer<'de>>(
@@ -50,6 +52,8 @@ impl<'de> Deserialize<'de> for Draft {
             source: Option<Listing>,
             translations: Vec<Vec<String>>,
             manual: bool,
+            #[serde(default)]
+            demo_aliases: Vec<String>,
         }
         let mut stored = Stored::deserialize(deserializer)?;
         if let Some(baseline) = &stored.baseline {
@@ -72,6 +76,7 @@ impl<'de> Deserialize<'de> for Draft {
             source: stored.source,
             translations: stored.translations,
             manual: stored.manual,
+            demo_aliases: stored.demo_aliases,
         })
     }
 }
@@ -175,6 +180,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS accounts(pubkey TEXT PRIMARY KEY, value TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS events(pubkey TEXT NOT NULL, id TEXT NOT NULL, raw TEXT NOT NULL, PRIMARY KEY(pubkey,id));
             CREATE TABLE IF NOT EXISTS drafts(pubkey TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY(pubkey,id));
+            CREATE TABLE IF NOT EXISTS demo_listings(pubkey TEXT NOT NULL, id TEXT NOT NULL, value TEXT, PRIMARY KEY(pubkey,id));
             CREATE TABLE IF NOT EXISTS mappings(pubkey TEXT NOT NULL, source_id TEXT NOT NULL, listing_id TEXT NOT NULL, snapshot TEXT NOT NULL, PRIMARY KEY(pubkey,source_id));
             CREATE TABLE IF NOT EXISTS scans(pubkey TEXT PRIMARY KEY, report TEXT NOT NULL, inventory TEXT NOT NULL, complete_inventory TEXT);
             CREATE TABLE IF NOT EXISTS outbox(pubkey TEXT NOT NULL, id TEXT PRIMARY KEY, listing_id TEXT, raw TEXT NOT NULL, value TEXT NOT NULL);
@@ -316,6 +322,45 @@ impl Store {
         self.db.execute("INSERT INTO drafts VALUES(?1,?2,?3) ON CONFLICT(pubkey,id) DO UPDATE SET value=excluded.value", params![self.public()?, draft.change.id, serde_json::to_string(draft)?])?;
         Ok(())
     }
+    fn is_demo(&self, id: &str) -> Result<bool> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM demo_listings WHERE pubkey=?1 AND id=?2)",
+            params![self.public()?, id],
+            |row| row.get(0),
+        )?)
+    }
+    fn mark_demo(&self, id: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO demo_listings(pubkey,id) VALUES(?1,?2) ON CONFLICT(pubkey,id) DO NOTHING",
+            params![self.public()?, id],
+        )?;
+        Ok(())
+    }
+    fn demo_snapshot(&self, id: &str) -> Result<Option<Draft>> {
+        let value: Option<String> = self
+            .db
+            .query_row(
+                "SELECT value FROM demo_listings WHERE pubkey=?1 AND id=?2 AND value IS NOT NULL",
+                params![self.public()?, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        value
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+    fn demo_snapshots(&self) -> Result<Vec<Draft>> {
+        let mut stmt = self.db.prepare(
+            "SELECT value FROM demo_listings WHERE pubkey=?1 AND value IS NOT NULL ORDER BY id",
+        )?;
+        let values = stmt
+            .query_map([self.public()?], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        values
+            .into_iter()
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .collect()
+    }
     pub fn client_state(&self) -> Result<AppState> {
         let account = if self.active.is_some() {
             Some(self.account()?)
@@ -391,7 +436,36 @@ impl Store {
                 listings.entry(listing.id.clone()).or_insert(listing);
             }
         }
-        for mut draft in self.rows::<Draft>("drafts")? {
+        for snapshot in self.demo_snapshots()? {
+            let mut listing = snapshot.change.draft;
+            if let Some(current) = listings.get(&listing.id) {
+                listing.event_id = current.event_id.clone();
+                listing.updated_at = current.updated_at;
+            }
+            listings.insert(listing.id.clone(), listing);
+        }
+        for saved in self.rows::<Draft>("drafts")? {
+            let mut draft = self.build_draft(
+                saved.change.draft.clone(),
+                saved.baseline.clone(),
+                saved.source.clone(),
+                saved.translations.clone(),
+                saved.manual,
+            )?;
+            // These holds come from publishing, not local field validation. A state
+            // read must not silently acknowledge a remote change or retry an image.
+            for issue in &saved.change.issues {
+                if (issue.starts_with("Remote revision changed or disappeared;")
+                    || issue.starts_with("Gallery image was not uploaded:"))
+                    && !draft.change.issues.contains(issue)
+                {
+                    draft.change.issues.push(issue.clone());
+                }
+            }
+            draft.change.can_publish = draft.change.issues.is_empty();
+            if serde_json::to_value(&draft)? != serde_json::to_value(&saved)? {
+                self.save_draft(&draft)?;
+            }
             draft.change.publication_blocker = self
                 .has_pending(&draft.change.listing_id)?
                 .then(|| "pending-delivery".into());
@@ -973,22 +1047,75 @@ impl Store {
     }
     fn build_draft(
         &self,
-        listing: Listing,
+        mut listing: Listing,
         baseline: Option<Event>,
         source: Option<Listing>,
         translations: Vec<Vec<String>>,
         manual: bool,
     ) -> Result<Draft> {
+        // Only trusted extraction snapshots can seed this flag; the editable DTO cannot.
+        if source
+            .as_ref()
+            .and_then(|source| source.source_url.as_deref())
+            .is_some_and(crate::scrape::is_demo_url)
+        {
+            self.mark_demo(&listing.id)?;
+            self.mark_demo(&source.as_ref().unwrap().id)?;
+        }
+        let demo = self.is_demo(&listing.id)?;
+        let snapshot = if demo {
+            self.demo_snapshot(&listing.id)?
+        } else {
+            None
+        };
         let old = baseline.as_ref().map(nostr::parse).transpose()?;
-        let mut fields = nostr::fields(old.as_ref(), &listing);
-        if !translations.is_empty() {
-            let before: Vec<_> = baseline
+        if source.is_some()
+            && !old
                 .as_ref()
-                .map(nostr::tags)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.first().is_some_and(|s| s == "vastgoed-i18n"))
-                .collect();
+                .is_some_and(|listing| listing.facts.contains_key("has_building"))
+        {
+            let mut evidence = source.as_ref().unwrap().clone();
+            evidence.infer_building_presence(false, "");
+            if listing.facts.get("has_building").and_then(Fact::scalar) == Some("true")
+                && listing
+                    .warnings
+                    .iter()
+                    .any(|warning| warning == BUILDING_AREA_INFERENCE)
+            {
+                listing.facts.remove("has_building");
+                listing
+                    .warnings
+                    .retain(|warning| warning != BUILDING_AREA_INFERENCE);
+            }
+            if evidence
+                .warnings
+                .iter()
+                .any(|warning| warning == BUILDING_AREA_INFERENCE)
+                && evidence.facts.get("has_building").and_then(Fact::scalar) == Some("true")
+            {
+                listing.infer_building_presence(true, "");
+            }
+        }
+        let mut fields = nostr::fields(
+            snapshot
+                .as_ref()
+                .map(|saved| &saved.change.draft)
+                .or(old.as_ref()),
+            &listing,
+        );
+        if !translations.is_empty() {
+            let before: Vec<_> = snapshot
+                .as_ref()
+                .map(|saved| saved.translations.clone())
+                .unwrap_or_else(|| {
+                    baseline
+                        .as_ref()
+                        .map(nostr::tags)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| t.first().is_some_and(|s| s == "vastgoed-i18n"))
+                        .collect()
+                });
             let mut after = before.clone();
             nostr::patch_translations(&mut after, &translations);
             if before != after {
@@ -1024,45 +1151,43 @@ impl Store {
             listing
                 .warnings
                 .iter()
-                .filter(|s| {
-                    [
-                        "Conflicting",
-                        "conflict",
-                        "ambiguous",
-                        "duplicate",
-                        "disagrees",
-                        "Malformed",
-                        "Unsafe/unsupported",
-                        "Unresolved ",
-                        "Price currency needs review",
-                        "Inferred transaction",
-                        "not currently offered",
-                        "inventory unavailable",
-                    ]
-                    .iter()
-                    .any(|needle| s.contains(needle))
-                })
+                .filter(|warning| nostr::warning_blocks_publication(&listing, warning))
                 .cloned(),
         );
-        let revision = crate::media::hash(
-            format!(
-                "{}:{}:{}:{}:{}",
-                self.public()?,
-                self.settings.relay_url,
-                self.settings.blossom_url,
-                nostr::revision(baseline.as_ref(), &listing),
-                json!(translations)
-            )
-            .as_bytes(),
+        let mut revision_input = format!(
+            "{}:{}:{}:{}:{}",
+            self.public()?,
+            self.settings.relay_url,
+            self.settings.blossom_url,
+            nostr::revision(baseline.as_ref(), &listing),
+            json!(translations)
         );
+        if demo {
+            revision_input.push_str(":demo");
+        }
+        let revision = crate::media::hash(revision_input.as_bytes());
+        let demo_aliases = if demo {
+            self.draft(&listing.id)?
+                .or_else(|| snapshot.clone())
+                .map(|saved| saved.demo_aliases)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let change = Change {
             id: listing.id.clone(),
             listing_id: listing.id.clone(),
             title: listing.title.clone(),
-            kind: if baseline.is_some() { "update" } else { "new" }.into(),
+            kind: if baseline.is_some() || snapshot.is_some() {
+                "update"
+            } else {
+                "new"
+            }
+            .into(),
             fields,
             revision,
             can_publish: issues.is_empty(),
+            demo,
             publication_blocker: None,
             issues,
             draft: listing,
@@ -1073,16 +1198,18 @@ impl Store {
             source,
             translations,
             manual,
+            demo_aliases,
         })
     }
     pub fn edit_listing(&mut self, mut listing: Listing) -> Result<AppState> {
         self.unlocked()?;
         self.scan_generation = self.scan_generation.wrapping_add(1);
-        let existing = self.draft(&listing.id)?;
-        let baseline = match &existing {
+        let saved = self.draft(&listing.id)?;
+        let baseline = match &saved {
             Some(d) => d.baseline.clone(),
             None => self.baseline(&listing.id)?,
         };
+        let existing = saved.or(self.demo_snapshot(&listing.id)?);
         if listing.event_id != baseline.as_ref().map(|e| e.id.to_hex()) {
             return Err(fail(
                 "The raw signed baseline changed; reload and review before editing",
@@ -1115,6 +1242,11 @@ impl Store {
                 }
             }
             nostr::revalidate_warnings(previous, &mut listing);
+            if previous.facts.get("has_building") != listing.facts.get("has_building") {
+                listing
+                    .warnings
+                    .retain(|warning| warning != BUILDING_AREA_INFERENCE);
+            }
             if let Some(source) = existing.as_ref().and_then(|draft| draft.source.as_ref()) {
                 // Post-edit values distinguish an explicit recurrence removal from
                 // a missing-source recurrence that ingestion must preserve.
@@ -1175,7 +1307,7 @@ impl Store {
             existing.map(|d| d.translations).unwrap_or_default(),
             true,
         )?;
-        if draft.baseline.is_some()
+        if (draft.baseline.is_some() || self.demo_snapshot(&draft.change.listing_id)?.is_some())
             && draft.change.fields.is_empty()
             && draft.change.issues.is_empty()
         {
@@ -1191,6 +1323,15 @@ impl Store {
     pub fn discard_changes(&mut self, ids: Vec<String>) -> Result<AppState> {
         self.scan_generation = self.scan_generation.wrapping_add(1);
         for id in ids {
+            if let Some(draft) = self.draft(&id)? {
+                self.build_draft(
+                    draft.change.draft,
+                    draft.baseline,
+                    draft.source,
+                    draft.translations,
+                    draft.manual,
+                )?;
+            }
             self.db.execute(
                 "DELETE FROM drafts WHERE pubkey=?1 AND id=?2",
                 params![self.public()?, id],
@@ -1377,6 +1518,7 @@ impl Store {
             ("events", "raw"),
             ("scans", "report || inventory"),
             ("outbox", "raw || value"),
+            ("demo_listings", "id || ':' || COALESCE(value,'')"),
         ] {
             let mut statement = self.db.prepare(&format!(
                 "SELECT {column} FROM {table} WHERE pubkey=?1 ORDER BY rowid"
@@ -1675,6 +1817,18 @@ impl Store {
     fn ingest_scan(&self, scan: crate::scrape::Scan) -> Result<()> {
         let events = self.events()?;
         let drafts = self.rows::<Draft>("drafts")?;
+        let completed = self.demo_snapshots()?;
+        for draft in &drafts {
+            if let Some(source) = draft.source.as_ref().filter(|source| {
+                source
+                    .source_url
+                    .as_deref()
+                    .is_some_and(crate::scrape::is_demo_url)
+            }) {
+                self.mark_demo(&source.id)?;
+                self.mark_demo(&draft.change.listing_id)?;
+            }
+        }
         let mut stmt = self
             .db
             .prepare("SELECT source_id,listing_id,snapshot FROM mappings WHERE pubkey=?1")?;
@@ -1687,11 +1841,16 @@ impl Store {
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        // Resolve only exact IDs/aliases and exact references, before writing anything.
+        // Resolve only exact IDs/aliases and exact references, before changing drafts.
         // Preflight the whole scan so two sources cannot silently claim one stable d.
         let mut plans = Vec::new();
         let mut assignments = BTreeMap::<String, usize>::new();
         for source in &scan.listings {
+            let mut demo = scan.demo
+                || source
+                    .source_url
+                    .as_deref()
+                    .is_some_and(crate::scrape::is_demo_url);
             let mut ids = HashSet::from([source.id.as_str()]);
             ids.extend(
                 scan.source_aliases
@@ -1700,18 +1859,35 @@ impl Store {
                     .flatten()
                     .map(String::as_str),
             );
+            for id in &ids {
+                demo |= self.is_demo(id)?;
+            }
             let mut candidates = BTreeMap::<String, Option<Listing>>::new();
             for (source_id, listing_id, snapshot) in &mappings {
                 if ids.contains(source_id.as_str()) {
-                    candidates.insert(listing_id.clone(), Some(serde_json::from_str(snapshot)?));
+                    let previous: Listing = serde_json::from_str(snapshot)?;
+                    if previous
+                        .source_url
+                        .as_deref()
+                        .is_some_and(crate::scrape::is_demo_url)
+                    {
+                        self.mark_demo(source_id)?;
+                        self.mark_demo(listing_id)?;
+                        demo = true;
+                    }
+                    candidates.insert(listing_id.clone(), Some(previous));
                 }
             }
-            for draft in &drafts {
+            for draft in drafts.iter().chain(&completed) {
                 if ids.contains(draft.change.listing_id.as_str())
                     || draft
                         .source
                         .as_ref()
                         .is_some_and(|old| ids.contains(old.id.as_str()))
+                    || draft
+                        .demo_aliases
+                        .iter()
+                        .any(|alias| ids.contains(alias.as_str()))
                 {
                     candidates
                         .entry(draft.change.listing_id.clone())
@@ -1721,13 +1897,14 @@ impl Store {
             for event in &events {
                 let live = nostr::parse(event)?;
                 if ids.contains(live.id.as_str())
-                    || source.reference.as_deref().is_some_and(|reference| {
-                        live.reference.as_deref() == Some(reference)
-                            || live
-                                .facts
-                                .get("reference")
-                                .is_some_and(|fact| fact.values().contains(&reference))
-                    })
+                    || (!demo
+                        && source.reference.as_deref().is_some_and(|reference| {
+                            live.reference.as_deref() == Some(reference)
+                                || live
+                                    .facts
+                                    .get("reference")
+                                    .is_some_and(|fact| fact.values().contains(&reference))
+                        }))
                 {
                     candidates.entry(live.id).or_insert(None);
                 }
@@ -1737,6 +1914,7 @@ impl Store {
             } else {
                 source.id.clone()
             };
+            demo |= self.is_demo(&target)?;
             if candidates.is_empty() {
                 *assignments.entry(target.clone()).or_default() += 1;
             } else {
@@ -1744,10 +1922,11 @@ impl Store {
                     *assignments.entry(id.clone()).or_default() += 1;
                 }
             }
-            plans.push((target, candidates));
+            plans.push((target, candidates, demo));
         }
         let mut inventory = Vec::new();
-        for (source, (target, candidates)) in scan.listings.into_iter().zip(plans) {
+        for (mut source, (target, candidates, demo)) in scan.listings.into_iter().zip(plans) {
+            source.infer_building_presence(false, "");
             if let Some(cover) = source
                 .images
                 .first()
@@ -1769,15 +1948,23 @@ impl Store {
             let ambiguous = candidates.len() > 1
                 || assignments.get(&target).is_some_and(|count| *count > 1)
                 || candidates.keys().any(|id| assignments[id] > 1);
+            if demo {
+                self.mark_demo(&source.id)?;
+                if !ambiguous {
+                    self.mark_demo(&target)?;
+                }
+            }
             let mut listing = source.clone();
-            let existing = self.draft(if ambiguous { &source.id } else { &target })?;
+            let existing_id = if ambiguous { &source.id } else { &target };
+            let saved = self.draft(existing_id)?;
             // Reusing draft contents is not a rebase onto a newly observed event.
             // build_draft holds the old revision until the user reconciles it.
-            let baseline = match &existing {
+            let baseline = match &saved {
                 Some(draft) => draft.baseline.clone(),
                 None if !ambiguous => self.baseline(&target)?,
                 None => None,
             };
+            let existing = saved.or(self.demo_snapshot(existing_id)?);
             let previous = candidates.get(&target).and_then(Option::as_ref);
             if !ambiguous {
                 listing.id = target.clone();
@@ -1786,7 +1973,9 @@ impl Store {
                         listing = draft.change.draft.clone();
                         if let Some(previous) = &draft.source {
                             let mut updates = source.clone();
-                            updates.warnings.clear();
+                            updates
+                                .warnings
+                                .retain(|warning| warning == BUILDING_AREA_INFERENCE);
                             listing = merge_source(listing, previous, &updates, true);
                         }
                         // Keep user corrections, but refresh source safety holds.
@@ -1805,6 +1994,9 @@ impl Store {
                                 || source.warnings.contains(warning)
                         });
                         for warning in &source.warnings {
+                            if warning == BUILDING_AREA_INFERENCE {
+                                continue;
+                            }
                             if !listing.warnings.contains(warning)
                                 && !draft
                                     .source
@@ -1851,14 +2043,16 @@ impl Store {
                 // Carry accepted URL-derived mappings forward without advancing their
                 // accepted source snapshot until a newly approved event is accepted.
                 if let Some(previous) = previous.filter(|_| {
-                    mappings.iter().any(|(id, listing_id, _)| {
-                        listing_id == &target
-                            && (id == &source.id
-                                || scan
-                                    .source_aliases
-                                    .get(&source.id)
-                                    .is_some_and(|aliases| aliases.contains(id)))
-                    })
+                    !demo && {
+                        mappings.iter().any(|(id, listing_id, _)| {
+                            listing_id == &target
+                                && (id == &source.id
+                                    || scan
+                                        .source_aliases
+                                        .get(&source.id)
+                                        .is_some_and(|aliases| aliases.contains(id)))
+                        })
+                    }
                 }) {
                     self.db.execute("INSERT INTO mappings VALUES(?1,?2,?3,?4) ON CONFLICT(pubkey,source_id) DO NOTHING", params![self.public()?, source.id, target, serde_json::to_string(previous)?])?;
                 }
@@ -1887,6 +2081,23 @@ impl Store {
             if let Some(event) = &baseline {
                 listing.event_id = Some(event.id.to_hex());
                 listing.updated_at = Some(event.created_at.as_secs());
+            }
+            if baseline.is_none()
+                && existing.as_ref().is_some_and(|draft| {
+                    draft
+                        .change
+                        .draft
+                        .warnings
+                        .iter()
+                        .any(|warning| warning == BUILDING_AREA_INFERENCE)
+                })
+                && listing.facts.get("has_building").and_then(Fact::scalar) == Some("true")
+                && source.facts.get("has_building").and_then(Fact::scalar) != Some("true")
+            {
+                listing.facts.remove("has_building");
+                listing
+                    .warnings
+                    .retain(|warning| warning != BUILDING_AREA_INFERENCE);
             }
             let manual = existing.as_ref().is_some_and(|draft| draft.manual);
             if !ambiguous {
@@ -1920,10 +2131,39 @@ impl Store {
                 nostr::patch_translations(&mut retained, &translations);
                 translations = retained;
             }
-            let draft = self.build_draft(listing, baseline, Some(source), translations, manual)?;
+            let mut draft = self.build_draft(
+                listing,
+                baseline,
+                Some(source.clone()),
+                translations,
+                manual,
+            )?;
+            if draft.change.demo && !ambiguous {
+                for alias in std::iter::once(&source.id)
+                    .chain(scan.source_aliases.get(&source.id).into_iter().flatten())
+                {
+                    if !draft.demo_aliases.contains(alias) {
+                        draft.demo_aliases.push(alias.clone());
+                    }
+                    self.mark_demo(alias)?;
+                }
+            }
             if !draft.change.fields.is_empty() || !draft.change.issues.is_empty() {
                 self.save_draft(&draft)?;
             } else {
+                if draft.change.demo {
+                    if let Some(mut snapshot) = self.demo_snapshot(&draft.change.listing_id)? {
+                        snapshot.demo_aliases = draft.demo_aliases;
+                        self.db.execute(
+                            "UPDATE demo_listings SET value=?3 WHERE pubkey=?1 AND id=?2",
+                            params![
+                                self.public()?,
+                                snapshot.change.listing_id,
+                                serde_json::to_string(&snapshot)?
+                            ],
+                        )?;
+                    }
+                }
                 self.db.execute(
                     "DELETE FROM drafts WHERE pubkey=?1 AND id=?2",
                     params![self.public()?, draft.change.id],
@@ -2032,9 +2272,19 @@ impl Store {
                     progress.outcomes[index].status = PublishStatus::Held;
                     fail("The change no longer exists; review again")
                 })?;
+                let reviewed = self.build_draft(
+                    draft.change.draft.clone(),
+                    draft.baseline.clone(),
+                    draft.source.clone(),
+                    draft.translations.clone(),
+                    draft.manual,
+                )?;
                 progress.outcomes[index].title = draft.change.title.clone();
                 if draft.change.revision != approval.revision
+                    || reviewed.change.revision != approval.revision
+                    || !reviewed.change.can_publish
                     || !draft.change.can_publish
+                    || reviewed.change.fields.is_empty()
                     || draft.change.fields.is_empty()
                 {
                     progress.outcomes[index].status = PublishStatus::Held;
@@ -2044,13 +2294,21 @@ impl Store {
                     progress.outcomes[index].status = PublishStatus::Held;
                     return Err(fail("An immutable approved delivery for this listing is pending; retry that event first"));
                 }
-                selected.push(draft);
+                selected.push(reviewed);
             }
             active = None;
             // Validate the entire selection before preparing or sending any selected event.
             let public = self.public()?;
             for (index, draft) in selected.iter_mut().enumerate() {
                 active = Some(index);
+                // A later legacy source may have designated an earlier selected identity.
+                if self.is_demo(&draft.change.listing_id)? != draft.change.demo {
+                    progress.outcomes[index].status = PublishStatus::Held;
+                    return Err(fail("Demo designation changed; review the refreshed revision before approving; nothing was sent"));
+                }
+                if draft.change.demo {
+                    continue;
+                }
                 progress.current_title = Some(draft.change.title.clone());
                 progress.emit(
                     PublishPhase::Preparing,
@@ -2079,6 +2337,29 @@ impl Store {
             for (index, mut draft) in selected.into_iter().enumerate() {
                 active = Some(index);
                 progress.current_title = Some(draft.change.title.clone());
+                if draft.change.demo {
+                    let transaction = self.db.unchecked_transaction()?;
+                    self.db.execute(
+                        "INSERT INTO demo_listings VALUES(?1,?2,?3) ON CONFLICT(pubkey,id) DO UPDATE SET value=excluded.value",
+                        params![self.public()?, draft.change.listing_id, serde_json::to_string(&draft)?],
+                    )?;
+                    let deleted = self.db.execute(
+                        "DELETE FROM drafts WHERE pubkey=?1 AND id=?2 AND json_extract(value,'$.change.revision')=?3",
+                        params![self.public()?, draft.change.id, draft.change.revision],
+                    )?;
+                    if deleted != 1 {
+                        return Err(fail("The demo draft changed; review again"));
+                    }
+                    transaction.commit()?;
+                    progress.outcomes[index].status = PublishStatus::Demo;
+                    progress.processed += 1;
+                    progress.emit(
+                        PublishPhase::Publishing,
+                        "Demo completed locally; nothing was signed, sent or uploaded",
+                        callback,
+                    );
+                    continue;
+                }
                 progress.emit(
                     PublishPhase::Preparing,
                     "Preparing listing and images",
@@ -2142,17 +2423,17 @@ impl Store {
                     status: "failed".into(),
                     error: Some("Approved event is queued; not yet confirmed".into()),
                 };
-                staged.push((event, listing.id, pending));
+                staged.push((index, event, listing.id, pending));
             }
             let mut queued = Vec::new();
-            for (index, (event, listing_id, pending)) in staged.into_iter().enumerate() {
+            for (index, event, listing_id, pending) in staged {
                 active = Some(index);
                 self.queue(&event, &listing_id, &pending)?;
                 progress.outcomes[index].id = event.id.to_hex();
                 progress.outcomes[index].event_id = Some(event.id.to_hex());
-                queued.push(event.id.to_hex());
+                queued.push((index, event.id.to_hex()));
             }
-            for (index, id) in queued.into_iter().enumerate() {
+            for (index, id) in queued {
                 active = Some(index);
                 progress.current_title = Some(progress.outcomes[index].title.clone());
                 progress.emit(
@@ -2194,7 +2475,7 @@ impl Store {
             && progress
                 .outcomes
                 .iter()
-                .all(|o| o.status == PublishStatus::Accepted);
+                .all(|o| matches!(o.status, PublishStatus::Accepted | PublishStatus::Demo));
         if result.is_ok() && !complete {
             message =
                 "Publishing finished with unresolved outcomes; review the batch summary".into();
@@ -2316,10 +2597,10 @@ impl Store {
     }
     fn deliver_with_outcome(&mut self, id: &str) -> Result<Pending> {
         self.terms()?;
-        let (raw, value): (String, String) = self.db.query_row(
-            "SELECT raw,value FROM outbox WHERE pubkey=?1 AND id=?2",
+        let (raw, value, listing_id): (String, String, Option<String>) = self.db.query_row(
+            "SELECT raw,value,listing_id FROM outbox WHERE pubkey=?1 AND id=?2",
             params![self.public()?, id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         let event = Event::from_json(&raw).map_err(|_| fail("Invalid immutable outbox event"))?;
         event
@@ -2329,6 +2610,53 @@ impl Store {
             return Err(fail("Outbox event does not match this identity"));
         }
         let mut job: Pending = serde_json::from_str(&value)?;
+        if (job.listing.is_some() || event.kind == Kind::from(30402))
+            && (listing_id
+                .as_deref()
+                .map(|id| self.is_demo(id))
+                .transpose()?
+                .unwrap_or(false)
+                || job
+                    .listing
+                    .as_ref()
+                    .map(|listing| self.is_demo(&listing.id))
+                    .transpose()?
+                    .unwrap_or(false)
+                || job
+                    .source
+                    .as_ref()
+                    .map(|source| self.is_demo(&source.id))
+                    .transpose()?
+                    .unwrap_or(false)
+                || job
+                    .source
+                    .as_ref()
+                    .and_then(|source| source.source_url.as_deref())
+                    .is_some_and(crate::scrape::is_demo_url)
+                || job
+                    .listing
+                    .as_ref()
+                    .and_then(|listing| listing.source_url.as_deref())
+                    .is_some_and(crate::scrape::is_demo_url))
+        {
+            let transaction = self.db.unchecked_transaction()?;
+            if let Some(id) = &listing_id {
+                self.mark_demo(id)?;
+            }
+            if let Some(listing) = &job.listing {
+                self.mark_demo(&listing.id)?;
+            }
+            if let Some(source) = &job.source {
+                self.mark_demo(&source.id)?;
+            }
+            job.status = "rejected".into();
+            job.error = Some(
+                "Demo listing delivery blocked: no relay write or image upload is permitted".into(),
+            );
+            self.update_job(id, &job)?;
+            transaction.commit()?;
+            return Ok(job);
+        }
         if ["accepted", "cancelled-images"].contains(&job.status.as_str()) {
             return Ok(job);
         }
@@ -2579,6 +2907,16 @@ fn merge_source(
     source: &Listing,
     preserve_edits: bool,
 ) -> Listing {
+    let building_was_missing = !live.facts.contains_key("has_building");
+    let building_was_inferred = live
+        .warnings
+        .iter()
+        .any(|warning| warning == BUILDING_AREA_INFERENCE)
+        || (previous
+            .warnings
+            .iter()
+            .any(|warning| warning == BUILDING_AREA_INFERENCE)
+            && live.facts.get("has_building") == previous.facts.get("has_building"));
     if previous.title != source.title
         && !source.title.is_empty()
         && (!preserve_edits || live.title == previous.title)
@@ -2634,6 +2972,15 @@ fn merge_source(
         live.reference = source.reference.clone();
     }
     for (key, value) in &source.facts {
+        if key == "has_building"
+            && live.facts.contains_key(key)
+            && source
+                .warnings
+                .iter()
+                .any(|warning| warning == BUILDING_AREA_INFERENCE)
+        {
+            continue;
+        }
         if previous.facts.get(key) != source.facts.get(key)
             && (!preserve_edits || live.facts.get(key) == previous.facts.get(key))
         {
@@ -2644,6 +2991,12 @@ fn merge_source(
         live.source_url = source.source_url.clone();
     }
     for warning in &source.warnings {
+        if warning == BUILDING_AREA_INFERENCE
+            && (!(building_was_missing || building_was_inferred)
+                || live.facts.get("has_building") != source.facts.get("has_building"))
+        {
+            continue;
+        }
         if !live.warnings.contains(warning) {
             live.warnings.push(warning.clone());
         }
@@ -3474,6 +3827,644 @@ mod tests {
         cached_cover(h, "https://agency.be/cover.jpg?secret=nsec1IMAGE", 0);
     }
     #[test]
+    fn demo_scan_root_restriction_survives_edits_discard_completion_and_reopen() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut fetch = ScanFetch(BTreeMap::from([
+            ("/robots.txt", b"Sitemap: /sitemap.xml".to_vec()),
+            ("/sitemap.xml", b"<urlset/>".to_vec()),
+            ("/fr/start", br#"<html lang="fr"><script type="application/ld+json">{"@type":"RealEstateListing","name":"Demo house","sku":"DEMO-17","description":"A complete property description","itemOffered":{"@type":"House"}}</script></html>"#.to_vec()),
+        ]));
+        let mut scan = crate::scrape::scan(
+            &mut fetch,
+            &url::Url::parse("https://demo.screenestate.com/fr/start").unwrap(),
+            "fr",
+        )
+        .unwrap();
+        assert!(scan.demo);
+        assert_eq!(scan.listings.len(), 1);
+        // Even a changed extraction URL cannot override the validated scan-root restriction.
+        scan.listings[0].source_url = Some("https://agency.be/not-the-root".into());
+        scan.listings[0].images = vec!["https://demo.screenestate.com/never-fetch-demo.jpg".into()];
+        let source = scan.listings[0].clone();
+        h.store.ingest_scan(scan).unwrap();
+        let mut edit = h.store.client_state().unwrap().changes.remove(0).draft;
+        edit.source_url = None;
+        edit.title = "Reviewed demo title".into();
+        let change = h.store.edit_listing(edit).unwrap().changes.remove(0);
+        assert!(change.demo);
+        assert!(change.can_publish, "{:?}", change.issues);
+        let edited = change.draft;
+        h.store.discard_changes(vec![edited.id.clone()]).unwrap();
+        let change = h
+            .store
+            .edit_listing(edited.clone())
+            .unwrap()
+            .changes
+            .remove(0);
+        assert!(change.demo);
+        let outbox = h.store.rows::<Pending>("outbox").unwrap().len();
+        let events = h.store.events().unwrap();
+        let cached = std::fs::read_dir(h.dir.path().join("images"))
+            .unwrap()
+            .count();
+        h.data.lock().unwrap().queries.clear();
+        h.data.lock().unwrap().read_failure = true;
+        let response = h.store.publish_changes_with_progress(
+            vec![Approval {
+                id: change.id.clone(),
+                revision: change.revision,
+            }],
+            |_| {},
+        );
+        assert_eq!(response.summary.phase, PublishPhase::Complete);
+        assert_eq!(response.summary.processed, 1);
+        assert_eq!(response.summary.accepted, 0);
+        assert_eq!(
+            response.summary.outcomes[0],
+            PublishOutcome {
+                id: change.id,
+                title: edited.title.clone(),
+                status: PublishStatus::Demo,
+                event_id: None,
+                error: None
+            }
+        );
+        let state = response.state.unwrap();
+        assert!(state.changes.is_empty());
+        assert_eq!(state.listings[0], edited);
+        assert!(state.listings[0].event_id.is_none());
+        assert_eq!(h.store.events().unwrap().len(), events.len());
+        assert_eq!(h.store.rows::<Pending>("outbox").unwrap().len(), outbox);
+        assert_eq!(
+            std::fs::read_dir(h.dir.path().join("images"))
+                .unwrap()
+                .count(),
+            cached
+        );
+        assert!(h.data.lock().unwrap().queries.is_empty());
+        assert!(h.data.lock().unwrap().trace.is_empty());
+        let mappings: usize = h
+            .store
+            .db
+            .query_row("SELECT count(*) FROM mappings", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mappings, 0);
+        let keys = h.store.unlocked().unwrap().clone();
+        let mut reopened = Store::init(
+            Connection::open(h.dir.path().join("client.sqlite3")).unwrap(),
+            Cache::new(h.dir.path().join("images")).unwrap(),
+            Box::new(h.vault.clone()),
+            Box::new(FakeRelay(h.data.clone())),
+            Box::new(FakeUploader(h.data.clone())),
+        )
+        .unwrap();
+        assert_eq!(reopened.client_state().unwrap().listings[0], edited);
+        reopened.unlock_identity().unwrap();
+        reopened
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source],
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(reopened.client_state().unwrap().changes.is_empty());
+        let mut next = edited.clone();
+        next.title = "Second reviewed title".into();
+        let change = reopened.edit_listing(next).unwrap().changes.remove(0);
+        assert!(change.demo);
+        assert_eq!(change.kind, "update");
+        assert_eq!(
+            change
+                .fields
+                .iter()
+                .map(|field| field.field.as_str())
+                .collect::<Vec<_>>(),
+            vec!["title"]
+        );
+        reopened.activate(Keys::generate(), false).unwrap();
+        let change = reopened.edit_listing(edited).unwrap().changes.remove(0);
+        assert!(!change.demo, "designation must be account scoped");
+        reopened.activate(keys, true).unwrap();
+        assert!(reopened.client_state().unwrap().changes[0].demo);
+    }
+    #[test]
+    fn demo_legacy_source_seeds_durable_mode_and_invalidates_old_approval() {
+        let mut h = Harness::new();
+        h.ready();
+        let item = listing("legacy-demo");
+        let mut saved = h
+            .store
+            .build_draft(item.clone(), None, Some(item), vec![], false)
+            .unwrap();
+        let old_revision = saved.change.revision.clone();
+        saved.source.as_mut().unwrap().source_url =
+            Some("https://demo.screenestate.com/en/home".into());
+        h.store.save_draft(&saved).unwrap();
+        let response = h.store.publish_changes_with_progress(
+            vec![Approval {
+                id: saved.change.id.clone(),
+                revision: old_revision.clone(),
+            }],
+            |_| {},
+        );
+        assert_eq!(response.summary.held, 1);
+        assert_eq!(response.summary.processed, 0);
+        assert!(h.store.demo_snapshot(&saved.change.id).unwrap().is_none());
+        let change = h.store.client_state().unwrap().changes.remove(0);
+        assert!(change.demo);
+        assert_ne!(change.revision, old_revision);
+        h.approve(&change.id);
+        assert!(h.data.lock().unwrap().sent.is_empty());
+        assert!(h.store.baseline(&change.id).unwrap().is_none());
+        // A demo URL supplied only in an editable listing does not seed designation.
+        let mut editable = listing("editable-only");
+        editable.source_url = Some("https://demo.screenestate.com/".into());
+        assert!(!h.store.edit_listing(editable).unwrap().changes[0].demo);
+    }
+    #[test]
+    fn demo_and_real_interleaved_outcomes_keep_approval_indexes() {
+        for fail_last in [false, true] {
+            let mut h = Harness::new();
+            h.ready();
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    demo: true,
+                    listings: vec![listing("demo-a"), listing("demo-b")],
+                    ..Default::default()
+                })
+                .unwrap();
+            for id in ["real-a", "real-b"] {
+                let mut item = listing(id);
+                item.title = id.into();
+                h.store.edit_listing(item).unwrap();
+            }
+            let approvals = ["demo-a", "real-a", "demo-b", "real-b"]
+                .into_iter()
+                .map(|id| {
+                    let change = h.store.draft(id).unwrap().unwrap().change;
+                    Approval {
+                        id: change.id,
+                        revision: change.revision,
+                    }
+                })
+                .collect();
+            h.data.lock().unwrap().queries.clear();
+            let data = h.data.clone();
+            let response = h
+                .store
+                .publish_changes_with_progress(approvals, |progress| {
+                    if fail_last
+                        && progress.message == "Publishing listing and images"
+                        && progress.current_title.as_deref() == Some("real-b")
+                    {
+                        data.lock().unwrap().uncertain = true;
+                    }
+                });
+            let summary = response.summary;
+            assert_eq!(
+                summary.phase,
+                if fail_last {
+                    PublishPhase::Failed
+                } else {
+                    PublishPhase::Complete
+                }
+            );
+            assert_eq!(summary.processed, 4);
+            assert_eq!(summary.accepted, if fail_last { 1 } else { 2 });
+            assert_eq!(
+                summary
+                    .outcomes
+                    .iter()
+                    .map(|outcome| outcome.status)
+                    .collect::<Vec<_>>(),
+                vec![
+                    PublishStatus::Demo,
+                    PublishStatus::Accepted,
+                    PublishStatus::Demo,
+                    if fail_last {
+                        PublishStatus::Failed
+                    } else {
+                        PublishStatus::Accepted
+                    }
+                ]
+            );
+            for index in [0, 2] {
+                assert_eq!(
+                    summary.outcomes[index].id,
+                    if index == 0 { "demo-a" } else { "demo-b" }
+                );
+                assert!(summary.outcomes[index].event_id.is_none());
+                assert!(summary.outcomes[index].error.is_none());
+            }
+            for index in [1, 3] {
+                assert_eq!(
+                    summary.outcomes[index].event_id.as_ref(),
+                    Some(&summary.outcomes[index].id)
+                );
+            }
+            let data = h.data.lock().unwrap();
+            assert_eq!(
+                data.sent
+                    .iter()
+                    .map(|event| nostr::parse(event).unwrap().id)
+                    .collect::<Vec<_>>(),
+                vec!["real-a", "real-b"]
+            );
+            assert!(data.sent.iter().all(|event| event.verify().is_ok()));
+            assert!(data.queries.iter().all(
+                |filter| filter["#d"] != json!(["demo-a"]) && filter["#d"] != json!(["demo-b"])
+            ));
+        }
+    }
+    #[test]
+    fn demo_whole_batch_validation_precedes_every_simulation() {
+        for stale_index in [0, 1] {
+            let mut h = Harness::new();
+            h.ready();
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    demo: true,
+                    listings: vec![listing("demo")],
+                    ..Default::default()
+                })
+                .unwrap();
+            h.store.edit_listing(listing("real")).unwrap();
+            let mut approvals: Vec<_> = ["demo", "real"]
+                .into_iter()
+                .map(|id| {
+                    let change = h.store.draft(id).unwrap().unwrap().change;
+                    Approval {
+                        id: change.id,
+                        revision: change.revision,
+                    }
+                })
+                .collect();
+            approvals[stale_index].revision = "obsolete".into();
+            let response = h.store.publish_changes_with_progress(approvals, |_| {});
+            assert_eq!(response.summary.phase, PublishPhase::Failed);
+            assert_eq!(response.summary.processed, 0);
+            assert_eq!(response.summary.held, 1);
+            assert!(h.store.demo_snapshot("demo").unwrap().is_none());
+            assert!(h.store.draft("demo").unwrap().is_some());
+            assert!(h.data.lock().unwrap().trace.is_empty());
+        }
+        let mut h = Harness::new();
+        h.ready();
+        h.store.edit_listing(listing("source-alias")).unwrap();
+        let mut source = listing("source-alias");
+        source.source_url = Some("https://demo.screenestate.com/en/home".into());
+        let target = h
+            .store
+            .build_draft(listing("demo-target"), None, Some(source), vec![], false)
+            .unwrap();
+        h.store.save_draft(&target).unwrap();
+        // Reproduce a legacy target-only designation before its source alias was seeded.
+        h.store
+            .db
+            .execute(
+                "DELETE FROM demo_listings WHERE pubkey=?1 AND id='source-alias'",
+                [h.store.public().unwrap()],
+            )
+            .unwrap();
+        let outbox = h.store.rows::<Pending>("outbox").unwrap().len();
+        let approvals = ["source-alias", "demo-target"]
+            .into_iter()
+            .map(|id| {
+                let change = h.store.draft(id).unwrap().unwrap().change;
+                Approval {
+                    id: change.id,
+                    revision: change.revision,
+                }
+            })
+            .collect();
+        let response = h.store.publish_changes_with_progress(approvals, |_| {});
+        assert_eq!(response.summary.phase, PublishPhase::Failed);
+        assert_eq!(response.summary.processed, 0);
+        assert_eq!(response.summary.outcomes[0].status, PublishStatus::Held);
+        assert!(h.store.demo_snapshot("demo-target").unwrap().is_none());
+        assert_eq!(h.store.rows::<Pending>("outbox").unwrap().len(), outbox);
+        assert!(h.data.lock().unwrap().trace.is_empty());
+    }
+    #[test]
+    fn demo_legacy_and_newly_restricted_jobs_never_send_or_upload_on_retry() {
+        for legacy_source in [false, true] {
+            for accepted in [false, true] {
+                let mut h = Harness::new();
+                h.ready();
+                let item = listing("queued-demo");
+                let event = nostr::sign(&item, None, h.store.unlocked().unwrap()).unwrap();
+                let image = h.store.cache.test_image(vec![1, 2, 3]);
+                let mut source = item.clone();
+                let source_id = format!("{}-source", item.id);
+                source.id = source_id.clone();
+                if legacy_source {
+                    source.source_url = Some("https://demo.screenestate.com/nl/home".into());
+                }
+                let job = Pending {
+                    title: item.title.clone(),
+                    target: h.store.settings.relay_url.clone(),
+                    blossom: h.store.settings.blossom_url.clone(),
+                    listing: Some(item.clone()),
+                    profile: None,
+                    source: Some(source),
+                    images: vec![image],
+                    done: HashSet::new(),
+                    attempted: true,
+                    accepted,
+                    baseline_id: None,
+                    revision: "legacy".into(),
+                    status: if accepted { "pending-images" } else { "failed" }.into(),
+                    error: None,
+                };
+                h.store.queue(&event, &item.id, &job).unwrap();
+                if !legacy_source {
+                    h.store
+                        .ingest_scan(crate::scrape::Scan {
+                            demo: true,
+                            listings: vec![item.clone()],
+                            ..Default::default()
+                        })
+                        .unwrap();
+                }
+                h.data.lock().unwrap().queries.clear();
+                for _ in 0..2 {
+                    let state = h.store.retry_deliveries(vec![event.id.to_hex()]).unwrap();
+                    let delivery = state
+                        .deliveries
+                        .iter()
+                        .find(|delivery| delivery.id == event.id.to_hex())
+                        .unwrap();
+                    assert_eq!(delivery.status, "rejected");
+                    assert!(delivery
+                        .error
+                        .as_ref()
+                        .unwrap()
+                        .contains("Demo listing delivery blocked"));
+                }
+                let (raw, value): (String, String) = h
+                    .store
+                    .db
+                    .query_row(
+                        "SELECT raw,value FROM outbox WHERE id=?1",
+                        [event.id.to_hex()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .unwrap();
+                assert_eq!(raw, event.as_json());
+                let rejected: Pending = serde_json::from_str(&value).unwrap();
+                assert!(rejected.done.is_empty());
+                assert_eq!(
+                    rejected.accepted, accepted,
+                    "historical acceptance is not rewritten"
+                );
+                assert!(h.data.lock().unwrap().queries.is_empty());
+                assert!(h.data.lock().unwrap().trace.is_empty());
+                assert!(h.store.baseline(&item.id).unwrap().is_none());
+                assert!(h.store.is_demo(&source_id).unwrap());
+            }
+        }
+    }
+    #[test]
+    fn demo_reference_collision_stays_separate_and_completed_alias_rescan_is_a_noop() {
+        let mut h = Harness::new();
+        h.ready();
+        let real = h.seed("real-d");
+        let mut source = listing("demo-d");
+        source.reference = Some("real-d".into());
+        let translations = vec![vec![
+            "vastgoed-i18n".into(),
+            "fr".into(),
+            "Maison".into(),
+            "".into(),
+            "Description complete".into(),
+        ]];
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                demo: true,
+                listings: vec![source.clone()],
+                translations: BTreeMap::from([(source.id.clone(), translations.clone())]),
+                source_aliases: BTreeMap::from([(source.id.clone(), vec!["demo-route".into()])]),
+                ..Default::default()
+            })
+            .unwrap();
+        let change = h.store.client_state().unwrap().changes.remove(0);
+        assert_eq!(change.id, "demo-d");
+        assert!(change.demo);
+        assert!(!h.store.is_demo("real-d").unwrap());
+        h.approve(&change.id);
+        source.id = "demo-new-reference-id".into();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                demo: true,
+                listings: vec![source.clone()],
+                translations: BTreeMap::from([(source.id.clone(), translations)]),
+                source_aliases: BTreeMap::from([(
+                    source.id.clone(),
+                    vec!["demo-route".into(), "demo-new-route".into()],
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(h.store.client_state().unwrap().changes.is_empty());
+        source.id = "demo-third-reference-id".into();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                demo: true,
+                listings: vec![source.clone()],
+                source_aliases: BTreeMap::from([(
+                    source.id.clone(),
+                    vec!["demo-new-route".into()],
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(h.store.client_state().unwrap().changes.is_empty());
+        assert_eq!(
+            h.store.baseline("real-d").unwrap().unwrap().as_json(),
+            real.as_json()
+        );
+        assert!(h.store.baseline("demo-d").unwrap().is_none());
+        // An exact existing ID can be restricted without replacing its genuine baseline.
+        let mut exact = nostr::parse(&real).unwrap();
+        exact.title = "Simulated update of a genuine listing".into();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                demo: true,
+                listings: vec![exact],
+                ..Default::default()
+            })
+            .unwrap();
+        h.approve("real-d");
+        assert_eq!(
+            h.store.baseline("real-d").unwrap().unwrap().as_json(),
+            real.as_json()
+        );
+        assert_eq!(
+            h.store
+                .client_state()
+                .unwrap()
+                .listings
+                .iter()
+                .find(|listing| listing.id == "real-d")
+                .unwrap()
+                .title,
+            "Simulated update of a genuine listing"
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn demo_completed_snapshots_do_not_freeze_future_signed_baselines() {
+        for rescan in [false, true] {
+            let mut h = Harness::new();
+            h.ready();
+            let original = h.seed("demo-with-baseline");
+            let mut source = nostr::parse(&original).unwrap();
+            source.title = "First simulation".into();
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    demo: true,
+                    listings: vec![source],
+                    ..Default::default()
+                })
+                .unwrap();
+            h.approve("demo-with-baseline");
+            let mut remote = nostr::parse(&original).unwrap();
+            remote.title = "New genuine relay revision".into();
+            let remote =
+                nostr::sign(&remote, Some(&original), h.store.unlocked().unwrap()).unwrap();
+            h.store.save_event(&remote).unwrap();
+            h.data.lock().unwrap().events.push(remote.clone());
+            let mut edit = h.store.client_state().unwrap().listings.remove(0);
+            assert_eq!(edit.title, "First simulation");
+            assert_eq!(edit.event_id, Some(remote.id.to_hex()));
+            edit.title = "Next simulation".into();
+            if rescan {
+                h.store
+                    .ingest_scan(crate::scrape::Scan {
+                        demo: true,
+                        listings: vec![edit],
+                        ..Default::default()
+                    })
+                    .unwrap();
+            } else {
+                h.store.edit_listing(edit).unwrap();
+            }
+            let draft = h.store.draft("demo-with-baseline").unwrap().unwrap();
+            assert!(draft.change.demo);
+            assert!(draft.change.can_publish, "{:?}", draft.change.issues);
+            assert_eq!(draft.baseline.unwrap().as_json(), remote.as_json());
+            h.approve("demo-with-baseline");
+            assert_eq!(
+                h.store
+                    .baseline("demo-with-baseline")
+                    .unwrap()
+                    .unwrap()
+                    .as_json(),
+                remote.as_json()
+            );
+            assert_eq!(
+                h.store.client_state().unwrap().listings[0].title,
+                "Next simulation"
+            );
+            assert!(h.data.lock().unwrap().sent.is_empty());
+        }
+    }
+    #[test]
+    fn demo_ambiguous_aliases_do_not_restrict_unrelated_real_candidates() {
+        let mut h = Harness::new();
+        h.ready();
+        for id in ["real-a", "real-b"] {
+            h.store.edit_listing(listing(id)).unwrap();
+        }
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                demo: true,
+                listings: vec![listing("ambiguous-demo")],
+                source_aliases: BTreeMap::from([(
+                    "ambiguous-demo".into(),
+                    vec!["real-a".into(), "real-b".into()],
+                )]),
+                ..Default::default()
+            })
+            .unwrap();
+        let state = h.store.client_state().unwrap();
+        let demo = state
+            .changes
+            .iter()
+            .find(|change| change.id == "ambiguous-demo")
+            .unwrap();
+        assert!(demo.demo);
+        assert!(!demo.can_publish);
+        for id in ["real-a", "real-b"] {
+            assert!(!h.store.is_demo(id).unwrap());
+            assert!(
+                !state
+                    .changes
+                    .iter()
+                    .find(|change| change.id == id)
+                    .unwrap()
+                    .demo
+            );
+        }
+    }
+    #[test]
+    fn demo_completion_requires_commit_and_mixed_queue_failure_keeps_completed_outcomes() {
+        let mut h = Harness::new();
+        h.ready();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                demo: true,
+                listings: vec![listing("demo-a"), listing("demo-b")],
+                ..Default::default()
+            })
+            .unwrap();
+        h.store.db.execute_batch("CREATE TRIGGER fail_demo_delete BEFORE DELETE ON drafts BEGIN SELECT RAISE(ABORT,'test local failure'); END;").unwrap();
+        let change = h.store.draft("demo-a").unwrap().unwrap().change;
+        let response = h.store.publish_changes_with_progress(
+            vec![Approval {
+                id: change.id,
+                revision: change.revision,
+            }],
+            |_| {},
+        );
+        assert_eq!(response.summary.phase, PublishPhase::Failed);
+        assert_eq!(response.summary.processed, 0);
+        assert_ne!(response.summary.outcomes[0].status, PublishStatus::Demo);
+        assert!(h.store.demo_snapshot("demo-a").unwrap().is_none());
+        assert!(h.store.draft("demo-a").unwrap().is_some());
+        h.store.db.execute_batch("DROP TRIGGER fail_demo_delete; CREATE TRIGGER fail_real_queue BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT,'test queue failure'); END;").unwrap();
+        h.store.edit_listing(listing("real")).unwrap();
+        let approvals = ["demo-a", "real", "demo-b"]
+            .into_iter()
+            .map(|id| {
+                let change = h.store.draft(id).unwrap().unwrap().change;
+                Approval {
+                    id: change.id,
+                    revision: change.revision,
+                }
+            })
+            .collect();
+        let response = h.store.publish_changes_with_progress(approvals, |_| {});
+        assert_eq!(response.summary.phase, PublishPhase::Failed);
+        assert_eq!(response.summary.processed, 2);
+        assert_eq!(
+            response
+                .summary
+                .outcomes
+                .iter()
+                .map(|outcome| outcome.status)
+                .collect::<Vec<_>>(),
+            vec![
+                PublishStatus::Demo,
+                PublishStatus::Failed,
+                PublishStatus::Demo
+            ]
+        );
+        assert!(h.store.demo_snapshot("demo-a").unwrap().is_some());
+        assert!(h.store.demo_snapshot("demo-b").unwrap().is_some());
+        assert!(h.data.lock().unwrap().trace.is_empty());
+    }
+    #[test]
     fn rescans_hold_saved_drafts_on_their_original_baseline_after_a_remote_edit() {
         for manual in [false, true] {
             for alias in [false, true] {
@@ -4030,7 +5021,7 @@ mod tests {
                     }
                     .as_str()
                 );
-                assert!(!state.changes[0].can_publish);
+                assert_eq!(state.changes[0].can_publish, !manual);
                 assert!(h.store.draft(&source.id).unwrap().is_none());
                 assert_eq!(
                     h.store
@@ -4563,7 +5554,7 @@ mod tests {
         }
     }
     #[test]
-    fn shared_scan_assist_failure_is_a_sanitized_hold_not_a_public_write() {
+    fn shared_scan_assist_failure_is_a_sanitized_note_not_a_public_write() {
         let mut h = Harness::new();
         h.ready();
         cached_progress_cover(&h);
@@ -4577,9 +5568,10 @@ mod tests {
             |_| -> Result<ScanFetch> { panic!("Cached cover must not download") },
         )
         .unwrap();
-        assert!(state.changes.iter().all(|change| !change.can_publish));
+        assert!(state.changes.iter().all(|change| change.can_publish));
         assert!(state.changes[0]
-            .issues
+            .draft
+            .warnings
             .iter()
             .any(|issue| issue.contains("local interpretation")));
         assert!(!serde_json::to_string(&state.scan)
@@ -5214,12 +6206,14 @@ mod tests {
             })
             .unwrap();
         let change = h.store.client_state().unwrap().changes.remove(0);
-        assert!(!change.can_publish);
+        assert!(change.can_publish);
         let mut edit = change.draft;
         edit.title = "An unrelated correction".into();
         let change = h.store.edit_listing(edit).unwrap().changes.remove(0);
+        assert!(change.can_publish);
         assert!(change
-            .issues
+            .draft
+            .warnings
             .iter()
             .any(|s| s.contains("Unresolved asking")));
         let mut edit = change.draft;
@@ -5246,6 +6240,404 @@ mod tests {
         assert!(h.data.lock().unwrap().sent.is_empty());
         h.approve("price-review");
         assert_eq!(h.data.lock().unwrap().sent.len(), 1);
+    }
+    #[test]
+    fn missing_source_details_are_notes_but_assertions_and_source_safety_stay_held() {
+        let mut h = Harness::new();
+        h.ready();
+        for (warning, held) in [
+            ("Unresolved bedrooms: source gives no count", false),
+            ("Unresolved living_area: source area unit is not square metres", false),
+            ("Unresolved transaction: confirm the explicit source value", false),
+            ("Unresolved asking price: a price range is not one asking total", false),
+            ("Price currency needs review; not inferred from country", false),
+            ("Unresolved local interpretation: local AI could not finish; review the extracted source before publishing", false),
+            ("Unresolved source evidence: confirm property facts", false),
+            ("Inferred transaction sale from title/URL; confirm transaction explicitly", false),
+            ("Unresolved reference: cannot establish source identity", true),
+            ("Unresolved availability: confirm the explicit source status", true),
+            ("Unresolved source_availability: source status needs review", true),
+            ("Unresolved same-document JSON-LD reference; no external lookup attempted", true),
+            ("Conflicting source values: bedrooms", false),
+            ("Conflicting public listing references require review", true),
+            ("Conflicting exact source identity matches; ambiguous one-to-one assignment requires manual review", true),
+            ("Unsafe/unsupported gallery URL omitted: javascript:bad", true),
+            ("Malformed JSON-LD needs review", true),
+            ("Own relay inventory unavailable; matching needs review: offline", true),
+            ("Source is not currently offered: sold", true),
+        ] {
+            let mut source = listing("source-notes");
+            source.facts.clear();
+            source.price = None;
+            source.warnings = vec![warning.into()];
+            let draft = h.store.build_draft(source.clone(), None, Some(source.clone()), vec![], false).unwrap();
+            assert_eq!(draft.change.can_publish, !held, "{warning}: {:?}", draft.change.issues);
+            assert_eq!(draft.change.draft.warnings, source.warnings);
+            assert!(draft.change.draft.facts.is_empty());
+        }
+        let mut asserted = listing("asserted");
+        asserted
+            .facts
+            .insert("bedrooms".into(), Fact::One("3".into()));
+        asserted.warnings.push("Unresolved bedrooms: retained local AI suggestion is not supported by the current scan".into());
+        assert!(
+            !h.store
+                .build_draft(asserted, None, None, vec![], true)
+                .unwrap()
+                .change
+                .can_publish
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn client_state_persists_refreshed_eligibility_and_preserves_exact_draft_context() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut minimal = listing("persisted-minimal");
+        minimal.reference = None;
+        minimal.facts.clear();
+        minimal.price = None;
+        let baseline = nostr::sign(&minimal, None, h.store.unlocked().unwrap()).unwrap();
+        h.store.save_event(&baseline).unwrap();
+        h.data.lock().unwrap().events.push(baseline.clone());
+        let mut edit = nostr::parse(&baseline).unwrap();
+        edit.title = "Private title".into();
+        edit.warnings = vec!["Unresolved bedrooms: source gives no count".into()];
+        let translations = vec![vec![
+            "vastgoed-i18n".into(),
+            "fr".into(),
+            "Maison".into(),
+            "".into(),
+            "Description complete".into(),
+        ]];
+        let mut saved = h
+            .store
+            .build_draft(
+                edit,
+                Some(baseline.clone()),
+                Some(minimal.clone()),
+                translations.clone(),
+                true,
+            )
+            .unwrap();
+        let revision = saved.change.revision.clone();
+        saved.change.can_publish = false;
+        saved.change.issues = vec![
+            "Review required: category".into(),
+            "Review required: has_building".into(),
+            "Review required: price or explicit on-request terms".into(),
+            "Unresolved bedrooms: source gives no count".into(),
+        ];
+        h.store.save_draft(&saved).unwrap();
+
+        let state = h.store.client_state().unwrap();
+        assert!(state.changes[0].can_publish);
+        assert!(state.changes[0].issues.is_empty());
+        let refreshed = h.store.draft(&minimal.id).unwrap().unwrap();
+        assert!(refreshed.change.can_publish);
+        assert_eq!(refreshed.change.revision, revision);
+        assert_eq!(refreshed.change.draft, saved.change.draft);
+        assert_eq!(refreshed.baseline.unwrap().as_json(), baseline.as_json());
+        assert_eq!(refreshed.source, Some(minimal.clone()));
+        assert_eq!(refreshed.translations, translations);
+        assert!(refreshed.manual);
+        assert_eq!(
+            h.store.client_state().unwrap().changes[0].revision,
+            revision
+        );
+        h.store
+            .publish_changes(vec![Approval {
+                id: minimal.id.clone(),
+                revision,
+            }])
+            .unwrap();
+        let signed = h.data.lock().unwrap().sent.last().unwrap().clone();
+        let published = nostr::parse(&signed).unwrap();
+        assert!(published.facts.is_empty());
+        assert!(published.price.is_none());
+        assert_eq!(published.title, "Private title");
+        assert!(nostr::tags(&signed).contains(&translations[0]));
+    }
+    #[test]
+    fn eligibility_refresh_preserves_pending_deliveries_and_publish_time_holds() {
+        let mut h = Harness::new();
+        h.ready();
+        h.store.edit_listing(listing("pending-refresh")).unwrap();
+        h.data.lock().unwrap().uncertain = true;
+        h.approve("pending-refresh");
+        let mut saved = h.store.draft("pending-refresh").unwrap().unwrap();
+        saved.change.can_publish = false;
+        saved.change.issues.push("Review required: country".into());
+        h.store.save_draft(&saved).unwrap();
+        let pending = || {
+            h.store
+                .db
+                .prepare("SELECT id,raw,value FROM outbox ORDER BY rowid")
+                .unwrap()
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap()
+        };
+        let before = pending();
+        let state = h.store.client_state().unwrap();
+        assert!(state.changes[0].can_publish);
+        assert_eq!(
+            state.changes[0].publication_blocker.as_deref(),
+            Some("pending-delivery")
+        );
+        assert_eq!(
+            h.store
+                .draft("pending-refresh")
+                .unwrap()
+                .unwrap()
+                .change
+                .revision,
+            saved.change.revision
+        );
+        assert_eq!(pending(), before);
+
+        for issue in [
+            "Remote revision changed or disappeared; reload and reconcile this draft before approving",
+            "Gallery image was not uploaded: unsupported image. Remove or replace unsupported images, then review again",
+        ] {
+            let mut draft = h.store.build_draft(listing("runtime-hold"), None, None, vec![], true).unwrap();
+            draft.change.can_publish = false;
+            draft.change.issues.push(issue.into());
+            h.store.save_draft(&draft).unwrap();
+            for _ in 0..2 {
+                let state = h.store.client_state().unwrap();
+                let held = state.changes.iter().find(|c| c.id == "runtime-hold").unwrap();
+                assert!(!held.can_publish);
+                assert!(held.issues.contains(&issue.into()));
+                assert_eq!(held.revision, draft.change.revision);
+            }
+        }
+        assert_eq!(pending(), before);
+    }
+    #[test]
+    fn building_inference_is_source_scoped_and_never_restores_removed_baseline_facts() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut listing = listing("building-inference");
+        listing.facts.remove("has_building");
+        listing
+            .facts
+            .insert("living_area".into(), Fact::One("100".into()));
+        let source = listing.clone();
+        let draft = h
+            .store
+            .build_draft(listing.clone(), None, None, vec![], true)
+            .unwrap();
+        assert!(!draft.change.draft.facts.contains_key("has_building"));
+        let inferred = h
+            .store
+            .build_draft(listing.clone(), None, Some(source.clone()), vec![], false)
+            .unwrap();
+        assert_eq!(
+            inferred
+                .change
+                .draft
+                .facts
+                .get("has_building")
+                .and_then(Fact::scalar),
+            Some("true")
+        );
+        assert_ne!(inferred.change.revision, draft.change.revision);
+        h.store.save_draft(&inferred).unwrap();
+        assert_eq!(
+            h.store.client_state().unwrap().changes[0].revision,
+            inferred.change.revision
+        );
+
+        let unbuilt = nostr::sign(&source, None, h.store.unlocked().unwrap()).unwrap();
+        h.store.save_event(&unbuilt).unwrap();
+        let unedited = h
+            .store
+            .build_draft(
+                nostr::parse(&unbuilt).unwrap(),
+                Some(unbuilt.clone()),
+                None,
+                vec![],
+                true,
+            )
+            .unwrap();
+        assert!(unedited.change.fields.is_empty());
+        assert!(!unedited.change.draft.facts.contains_key("has_building"));
+
+        listing
+            .facts
+            .insert("has_building".into(), Fact::One("true".into()));
+        let baseline = nostr::sign(&listing, Some(&unbuilt), h.store.unlocked().unwrap()).unwrap();
+        h.store.save_event(&baseline).unwrap();
+        let mut removed = nostr::parse(&baseline).unwrap();
+        removed.facts.remove("has_building");
+        let draft = h
+            .store
+            .build_draft(removed, Some(baseline), Some(source), vec![], true)
+            .unwrap();
+        assert!(!draft.change.draft.facts.contains_key("has_building"));
+        assert!(draft.change.can_publish);
+    }
+    #[test]
+    fn inferred_building_source_never_overwrites_an_explicit_answer_on_rescan() {
+        let mut source = listing("building-area");
+        source.facts.remove("has_building");
+        source
+            .facts
+            .insert("living_area".into(), Fact::One("100".into()));
+        source.infer_building_presence(false, "");
+        for answer in [
+            Fact::One("false".into()),
+            Fact::Many(vec!["true".into(), "false".into()]),
+        ] {
+            let mut live = listing("building-area");
+            live.facts.insert("has_building".into(), answer.clone());
+            let merged = merge_source(live, &Listing::default(), &source, false);
+            assert_eq!(merged.facts["has_building"], answer);
+            assert!(!merged
+                .warnings
+                .iter()
+                .any(|warning| warning == BUILDING_AREA_INFERENCE));
+        }
+        let mut h = Harness::new();
+        h.ready();
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source],
+                ..Default::default()
+            })
+            .unwrap();
+        let state = h.store.client_state().unwrap();
+        assert_eq!(
+            state.changes[0].draft.facts["has_building"].scalar(),
+            Some("true")
+        );
+        assert!(h.data.lock().unwrap().sent.is_empty());
+    }
+    #[test]
+    fn manual_draft_rescan_preserves_a_source_building_answer_over_new_inference() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("explicit-building");
+        source
+            .facts
+            .insert("has_building".into(), Fact::One("false".into()));
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source.clone()],
+                ..Default::default()
+            })
+            .unwrap();
+        let mut edit = h.store.client_state().unwrap().changes.remove(0).draft;
+        edit.title = "Private title".into();
+        h.store.edit_listing(edit).unwrap();
+        source.facts.remove("has_building");
+        source
+            .facts
+            .insert("living_area".into(), Fact::One("100".into()));
+        h.store
+            .ingest_scan(crate::scrape::Scan {
+                listings: vec![source],
+                ..Default::default()
+            })
+            .unwrap();
+        let draft = h.store.client_state().unwrap().changes.remove(0).draft;
+        assert_eq!(draft.title, "Private title");
+        assert_eq!(draft.facts["has_building"].scalar(), Some("false"));
+        assert!(!draft
+            .warnings
+            .iter()
+            .any(|warning| warning == BUILDING_AREA_INFERENCE));
+    }
+    #[test]
+    fn explicit_positive_building_answer_does_not_acquire_inference_provenance() {
+        let mut h = Harness::new();
+        h.ready();
+        let mut source = listing("explicit-positive");
+        for area in [None, Some("100"), None] {
+            if let Some(area) = area {
+                source.facts.remove("has_building");
+                source
+                    .facts
+                    .insert("living_area".into(), Fact::One(area.into()));
+            } else {
+                source.facts.remove("living_area");
+            }
+            h.store
+                .ingest_scan(crate::scrape::Scan {
+                    listings: vec![source.clone()],
+                    ..Default::default()
+                })
+                .unwrap();
+            let change = h.store.client_state().unwrap().changes.remove(0);
+            assert_eq!(change.draft.facts["has_building"].scalar(), Some("true"));
+            assert!(!change
+                .draft
+                .warnings
+                .iter()
+                .any(|warning| warning == BUILDING_AREA_INFERENCE));
+        }
+    }
+    #[test]
+    fn private_inferred_building_is_revalidated_when_source_support_disappears() {
+        for manual in [false, true] {
+            for off_plan in [false, true] {
+                let mut h = Harness::new();
+                h.ready();
+                let mut source = listing("derived-building");
+                source.facts.remove("has_building");
+                source
+                    .facts
+                    .insert("living_area".into(), Fact::One("100".into()));
+                h.store
+                    .ingest_scan(crate::scrape::Scan {
+                        listings: vec![source.clone()],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let mut edit = h.store.client_state().unwrap().changes.remove(0).draft;
+                assert_eq!(edit.facts["has_building"].scalar(), Some("true"));
+                if manual {
+                    edit.title = "Private title".into();
+                    h.store.edit_listing(edit).unwrap();
+                }
+                if off_plan {
+                    source.description = "Off-plan apartment".into();
+                } else {
+                    source.facts.remove("living_area");
+                }
+                h.store
+                    .ingest_scan(crate::scrape::Scan {
+                        listings: vec![source],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                for _ in 0..2 {
+                    let change = h.store.client_state().unwrap().changes.remove(0);
+                    assert!(
+                        !change.draft.facts.contains_key("has_building"),
+                        "manual={manual}, off_plan={off_plan}"
+                    );
+                    assert!(!change
+                        .draft
+                        .warnings
+                        .iter()
+                        .any(|warning| warning == BUILDING_AREA_INFERENCE));
+                    assert!(change.can_publish, "{:?}", change.issues);
+                    if manual {
+                        assert_eq!(change.draft.title, "Private title");
+                    }
+                }
+                assert!(h.data.lock().unwrap().sent.is_empty());
+            }
+        }
     }
     #[test]
     fn field_correction_does_not_clear_duplicate_unsafe_ambiguous_or_malformed_source_holds() {
@@ -5341,7 +6733,7 @@ mod tests {
         assert_eq!(state.changes.len(), 1);
         assert_eq!(state.changes[0].draft, edit);
         assert!(!state.changes[0].can_publish);
-        assert!(state.changes[0]
+        assert!(!state.changes[0]
             .issues
             .iter()
             .any(|s| s.contains("category")));
@@ -5358,7 +6750,7 @@ mod tests {
         assert!(h.data.lock().unwrap().sent.is_empty());
     }
     #[test]
-    fn new_and_current_profile_require_real_profile_inputs_but_legacy_edits_do_not_upgrade() {
+    fn current_and_legacy_edits_allow_missing_metadata_and_validate_changed_inputs() {
         let mut h = Harness::new();
         h.ready();
         for current in [false, true] {
@@ -5381,27 +6773,23 @@ mod tests {
             let id = edit.id.clone();
             h.store.edit_listing(edit).unwrap();
             let change = h.store.draft(&id).unwrap().unwrap().change;
-            assert_eq!(change.can_publish, !current, "{:?}", change.issues);
-            if current {
-                assert!(change.issues.iter().any(|s| s.contains("has_building")));
-            } else {
-                let mut edit = change.draft;
-                edit.facts
-                    .insert("bedrooms".into(), Fact::One("not-a-number".into()));
-                h.store.edit_listing(edit).unwrap();
-                let change = h.store.draft(&id).unwrap().unwrap().change;
-                assert!(!change.can_publish);
-                assert!(change.issues.iter().all(|s| s.contains("bedrooms")));
-                let mut edit = change.draft;
-                edit.facts.insert("bedrooms".into(), Fact::One("3".into()));
-                h.store.edit_listing(edit).unwrap();
-                assert!(h.store.draft(&id).unwrap().unwrap().change.can_publish);
-            }
+            assert!(change.can_publish, "{:?}", change.issues);
+            let mut edit = change.draft;
+            edit.facts
+                .insert("bedrooms".into(), Fact::One("not-a-number".into()));
+            h.store.edit_listing(edit).unwrap();
+            let change = h.store.draft(&id).unwrap().unwrap().change;
+            assert!(!change.can_publish);
+            assert!(change.issues.iter().all(|s| s.contains("bedrooms")));
+            let mut edit = change.draft;
+            edit.facts.insert("bedrooms".into(), Fact::One("3".into()));
+            h.store.edit_listing(edit).unwrap();
+            assert!(h.store.draft(&id).unwrap().unwrap().change.can_publish);
         }
         let mut new = listing("new");
         new.facts.remove("has_building");
         h.store.edit_listing(new).unwrap();
-        assert!(!h.store.draft("new").unwrap().unwrap().change.can_publish);
+        assert!(h.store.draft("new").unwrap().unwrap().change.can_publish);
         let optional = listing("optional-absent");
         h.store.edit_listing(optional).unwrap();
         let change = h.store.draft("optional-absent").unwrap().unwrap().change;
@@ -5556,6 +6944,7 @@ mod tests {
         h.data.lock().unwrap().events.push(event.clone());
         let mut edit = nostr::parse(&event).unwrap();
         edit.price.as_mut().unwrap().amount = "14".into();
+        edit.price.as_mut().unwrap().frequency = None;
         let change = h.store.edit_listing(edit).unwrap().changes.remove(0);
         assert!(!change.issues.iter().any(|s| s.contains("repeated price")));
         assert!(change
@@ -6710,6 +8099,11 @@ mod tests {
                 "missing" => approvals[1].id = "missing".into(),
                 "issues" => {
                     let mut draft = h.store.draft("two").unwrap().unwrap();
+                    draft
+                        .change
+                        .draft
+                        .warnings
+                        .push("Conflicting source values: reference".into());
                     draft.change.can_publish = false;
                     h.store.save_draft(&draft).unwrap();
                 }

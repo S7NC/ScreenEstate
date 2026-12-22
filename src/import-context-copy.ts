@@ -34,7 +34,7 @@ const en = {
   nothingMissing: "Requested fields already exist, even if empty or multi-valued; nothing changed.",
   confirm: "I confirm these answers are correct for all listed missing fields across these {count} drafts.",
   apply: "Complete {count} private drafts",
-  privateOnly: "Private drafts only. Publication checks run again after saving. This does not publish or approve any listing.",
+  privateOnly: "Optional enrichment of private drafts only. Unspecified property details remain unknown and need not be completed to publish. This does not publish or approve any listing.",
 };
 
 export type ImportContextKey = keyof typeof en;
@@ -74,7 +74,7 @@ const messages: Record<Language, Record<ImportContextKey, string>> = {
     nothingMissing: "Gevraagde velden bestaan al, ook als ze leeg zijn of meerdere waarden bevatten; niets gewijzigd.",
     confirm: "Ik bevestig dat deze antwoorden kloppen voor alle vermelde ontbrekende velden in deze {count} concepten.",
     apply: "{count} priv\u00e9concepten aanvullen",
-    privateOnly: "Alleen priv\u00e9concepten. Publicatiecontroles worden na het opslaan opnieuw uitgevoerd. Dit publiceert of keurt geen zoekertje goed.",
+    privateOnly: "Alleen optionele aanvulling van priv\u00e9concepten. Niet-ingevulde vastgoedgegevens blijven onbekend en hoeven niet te worden aangevuld om te publiceren. Dit publiceert of keurt geen zoekertje goed.",
   },
   fr: {
     title: "Compl\u00e9ter les informations communes manquantes",
@@ -110,7 +110,7 @@ const messages: Record<Language, Record<ImportContextKey, string>> = {
     nothingMissing: "Les champs demand\u00e9s existent d\u00e9j\u00e0, m\u00eame vides ou avec plusieurs valeurs ; aucune modification.",
     confirm: "Je confirme que ces r\u00e9ponses sont correctes pour tous les champs manquants indiqu\u00e9s dans ces {count} brouillons.",
     apply: "Compl\u00e9ter {count} brouillons priv\u00e9s",
-    privateOnly: "Brouillons priv\u00e9s uniquement. Les contr\u00f4les de publication sont relanc\u00e9s apr\u00e8s l'enregistrement. Aucune annonce n'est publi\u00e9e ni approuv\u00e9e ici.",
+    privateOnly: "Enrichissement facultatif des brouillons priv\u00e9s uniquement. Les caract\u00e9ristiques non renseign\u00e9es restent inconnues et ne doivent pas \u00eatre compl\u00e9t\u00e9es pour publier. Aucune annonce n'est publi\u00e9e ni approuv\u00e9e ici.",
   },
   de: {
     title: "Gemeinsame fehlende Angaben erg\u00e4nzen",
@@ -146,7 +146,7 @@ const messages: Record<Language, Record<ImportContextKey, string>> = {
     nothingMissing: "Angeforderte Felder sind bereits vorhanden, auch leer oder mehrwertig; nichts ge\u00e4ndert.",
     confirm: "Ich best\u00e4tige, dass diese Antworten f\u00fcr alle aufgef\u00fchrten fehlenden Felder dieser {count} Entw\u00fcrfe korrekt sind.",
     apply: "{count} private Entw\u00fcrfe erg\u00e4nzen",
-    privateOnly: "Nur private Entw\u00fcrfe. Ver\u00f6ffentlichungspr\u00fcfungen laufen nach dem Speichern erneut. Kein Angebot wird hier ver\u00f6ffentlicht oder freigegeben.",
+    privateOnly: "Nur optionale Erg\u00e4nzung privater Entw\u00fcrfe. Nicht angegebene Immobiliendaten bleiben unbekannt und m\u00fcssen zur Ver\u00f6ffentlichung nicht erg\u00e4nzt werden. Kein Angebot wird hier ver\u00f6ffentlicht oder freigegeben.",
   },
 };
 

@@ -130,7 +130,7 @@ export const en = {
     "Complete the required details below before publishing. Optional missing values may remain empty.",
   heldNotice:
     "Some selected listings are still pending or need review. Their selection is preserved. Check delivery results before retrying.",
-  missingValue: "Missing",
+  missingValue: "Unknown",
   reviewComplete: "Back to selected listings",
   extraSafe:
     "Listings not found on your website are left untouched. Nothing is deleted automatically.",
@@ -408,7 +408,7 @@ export const messages: Record<Language, Record<Message, string>> = {
       "Vul de onderstaande verplichte gegevens aan voordat je publiceert. Ontbrekende optionele waarden mogen leeg blijven.",
     heldNotice:
       "Sommige geselecteerde advertenties zijn nog in behandeling of moeten worden gecontroleerd. De selectie blijft behouden. Controleer de afleverresultaten voordat je opnieuw probeert.",
-    missingValue: "Ontbreekt",
+    missingValue: "Onbekend",
     reviewComplete: "Terug naar geselecteerde advertenties",
     extraSafe:
       "Advertenties die niet op je website zijn gevonden, blijven ongewijzigd. Er wordt niets automatisch verwijderd.",
@@ -686,7 +686,7 @@ export const messages: Record<Language, Record<Message, string>> = {
       "Complétez les informations obligatoires ci-dessous avant de publier. Les valeurs facultatives manquantes peuvent rester vides.",
     heldNotice:
       "Certaines annonces sélectionnées sont encore en attente ou à vérifier. La sélection est conservée. Consultez les résultats de livraison avant de réessayer.",
-    missingValue: "Manquant",
+    missingValue: "Inconnu",
     reviewComplete: "Retour aux annonces sélectionnées",
     extraSafe:
       "Les annonces introuvables sur votre site web restent inchangées. Rien n’est supprimé automatiquement.",
@@ -964,7 +964,7 @@ export const messages: Record<Language, Record<Message, string>> = {
       "Vervollständige die erforderlichen Angaben unten, bevor du veröffentlichst. Fehlende optionale Werte dürfen leer bleiben.",
     heldNotice:
       "Einige ausgewählte Angebote sind noch ausstehend oder müssen geprüft werden. Die Auswahl bleibt erhalten. Prüfe vor einem erneuten Versuch die Zustellergebnisse.",
-    missingValue: "Fehlt",
+    missingValue: "Unbekannt",
     reviewComplete: "Zurück zu den ausgewählten Angeboten",
     extraSafe:
       "Angebote, die auf deiner Website nicht gefunden wurden, bleiben unverändert. Nichts wird automatisch gelöscht.",

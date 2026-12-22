@@ -21,6 +21,7 @@ const MAX_GRAPH_CANDIDATES: usize = 128;
 const MAX_EVIDENCE: usize = 12_000;
 #[derive(Default)]
 pub(crate) struct Scan {
+    pub demo: bool,
     pub listings: Vec<Listing>,
     pub report: ScanReport,
     pub translations: BTreeMap<String, Vec<Vec<String>>>,
@@ -215,6 +216,7 @@ pub(crate) fn scan_with_progress(
     callback: &mut dyn FnMut(ScanProgress),
 ) -> Result<Scan> {
     let mut scan = Scan {
+        demo: is_demo_url(source.as_str()),
         report: ScanReport {
             complete: true,
             pages_discovered: 1,
@@ -516,6 +518,21 @@ pub(crate) fn scan_with_progress(
         callback,
     );
     Ok(scan)
+}
+pub(crate) fn is_demo_url(value: &str) -> bool {
+    Url::parse(value).is_ok_and(|url| {
+        url.scheme() == "https"
+            && url.host_str() == Some("demo.screenestate.com")
+            && url.port_or_known_default() == Some(443)
+            && url.username().is_empty()
+            && url.password().is_none()
+            && !value.split_once("://").is_some_and(|(_, rest)| {
+                rest.split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or("")
+                    .contains('@')
+            })
+    })
 }
 fn match_cover_previews(scan: &mut Scan, previews: &[(String, String, String)]) {
     for listing in &scan.listings {
@@ -1464,9 +1481,40 @@ fn label(listing: &mut Listing, name: &str, input: &str) {
             let answer = match v.to_lowercase().as_str() {
                 "true" | "yes" | "ja" | "oui" => "true",
                 "false" | "no" | "nee" | "non" | "nein" => "false",
-                _ => return,
+                _ => {
+                    listing
+                        .warnings
+                        .push(format!("Unresolved has_building: {v}"));
+                    return;
+                }
             };
             fact(listing, "has_building", answer);
+            return;
+        }
+        "construction_stage"
+        | "construction stage"
+        | "construction status"
+        | "bouwfase"
+        | "bouwstatus"
+        | "phase de construction"
+        | "bauphase"
+        | "baustatus" => {
+            let stage = match v.to_lowercase().as_str() {
+                "existing" | "bestaand" | "existant" | "bestand" => "existing",
+                "new-build" | "new build" | "nieuwbouw" | "construction neuve" | "neubau" => {
+                    "new-build"
+                }
+                "off-plan" | "off plan" | "op plan" | "sur plan" | "geplant" => "off-plan",
+                "under-construction" | "under construction" | "in aanbouw" | "en construction"
+                | "im bau" => "under-construction",
+                _ => {
+                    listing
+                        .warnings
+                        .push(format!("Unresolved construction_stage: {v}"));
+                    return;
+                }
+            };
+            fact(listing, "construction_stage", stage);
             return;
         }
         "bedrooms" | "bedroom" | "number of bedrooms" | "slaapkamers" | "slaapkamer"
@@ -1766,7 +1814,7 @@ fn subject_chain(mut node: &Value) -> Vec<&Value> {
 fn property_node(node: &Value) -> &Value {
     subject_chain(node).last().copied().unwrap_or(node)
 }
-fn structured(listing: &mut Listing, node: &Value) {
+fn structured(listing: &mut Listing, node: &Value) -> Option<String> {
     let chain = subject_chain(node);
     let property = property_node(node);
     let t = types(property);
@@ -1947,6 +1995,8 @@ fn structured(listing: &mut Listing, node: &Value) {
         ("livingArea", "living area"),
         ("plotArea", "plot area"),
         ("landSize", "plot area"),
+        ("constructionStage", "construction stage"),
+        ("constructionStatus", "construction stage"),
     ] {
         if let Some(v) = property.get(source) {
             structured_label(listing, name, v);
@@ -2022,6 +2072,22 @@ fn structured(listing: &mut Listing, node: &Value) {
             }
         }
     }
+    let floor_size = property.get("floorSize")?;
+    let raw = value(floor_size)?;
+    if !raw
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ' '))
+    {
+        return None;
+    }
+    amount(
+        &raw,
+        if floor_size.is_number() || floor_size["value"].is_number() {
+            "en"
+        } else {
+            &listing.language
+        },
+    )
 }
 fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
     let html = std::str::from_utf8(bytes)
@@ -2253,6 +2319,7 @@ fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
             ..Default::default()
         });
     }
+    let mut floor_size = None;
     if let Some(node) = candidates.first() {
         if subject_chain(node).iter().any(|n| {
             ["mainEntity", "itemOffered", "about"]
@@ -2266,7 +2333,7 @@ fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
                 ..Default::default()
             });
         }
-        structured(&mut listing, node);
+        floor_size = structured(&mut listing, node);
     }
     let mut labels_found = 0;
     let mut blocks = Vec::new();
@@ -2604,6 +2671,12 @@ fn page(bytes: &[u8], url: &Url, _preferred: &str) -> Result<ParsedPage> {
             }
         }
     }
+    listing.infer_building_presence(
+        floor_size.as_deref().is_some_and(|area| {
+            crate::nostr::decimal(area) && !area.starts_with('-') && area != "0"
+        }),
+        &blocks.join("\n"),
+    );
     let evidence = bounded(
         &format!(
             "Title: {}\nFacts: {}\nPrice: {}\nDescription: {}\n{}\n",
@@ -2691,6 +2764,34 @@ mod tests {
     use crate::net::Reply;
     use std::io::Write;
     #[test]
+    fn demo_origin_is_exact_and_applies_to_every_route() {
+        for value in [
+            "https://demo.screenestate.com",
+            "https://demo.screenestate.com/",
+            "https://demo.screenestate.com/nl/woningen/17?view=full",
+            "https://demo.screenestate.com:443/fr/maison",
+            "https://DEMO.SCREENESTATE.COM/en/",
+        ] {
+            assert!(is_demo_url(value), "{value}");
+        }
+        for value in [
+            "http://demo.screenestate.com/",
+            "https://demo.screenestate.com:444/",
+            "https://sub.demo.screenestate.com/",
+            "https://demo.screenestate.com.example.org/",
+            "https://demo-screenestate.com/",
+            "https://screenestate.com/demo.screenestate.com",
+            "https://user@demo.screenestate.com/",
+            "https://:password@demo.screenestate.com/",
+            "https://@demo.screenestate.com/",
+            "https://demo.screenestate.com@agency.example/",
+            "https://demo.screenestate.com./",
+            "demo.screenestate.com",
+        ] {
+            assert!(!is_demo_url(value), "{value}");
+        }
+    }
+    #[test]
     fn public_reference_direct_text_ignores_nested_badges_and_area_abbreviations_are_scoped() {
         for (reference_markup, reference) in [
             ("<div>Ref: PUBLIC-17<div>New</div></div>", "PUBLIC-17"),
@@ -2724,7 +2825,7 @@ mod tests {
             assert_eq!(listing.facts["energy_label"].scalar(), Some("A"));
             assert_eq!(listing.facts["energy_score"].scalar(), Some("-12.5"));
             assert!(!listing.facts.contains_key("jurisdiction"));
-            assert!(!listing.facts.contains_key("has_building"));
+            assert_eq!(listing.facts["has_building"].scalar(), Some("true"));
             assert!(!parsed.evidence.contains("Featured"));
         }
     }
@@ -3029,7 +3130,7 @@ mod tests {
         );
         assert_eq!(listing.facts["transaction"].scalar(), Some("rent"));
         assert!(!listing.facts.contains_key("jurisdiction"));
-        assert!(!listing.facts.contains_key("has_building"));
+        assert_eq!(listing.facts["has_building"].scalar(), Some("true"));
         assert!(listing.warnings.iter().any(|w| w.contains("Cyclic")));
         assert!(parsed.evidence.contains("Property notes only"));
         for unrelated in [
@@ -3175,6 +3276,112 @@ mod tests {
         assert!(listing.warnings.iter().any(|w| w.contains("Room area")));
         assert!(listing.facts.contains_key("source_living_area"));
         assert!(listing.facts.contains_key("source_plot_area"));
+        assert_eq!(listing.facts["has_building"].scalar(), Some("true"));
+    }
+    #[test]
+    fn floor_size_establishes_presence_only_for_this_existing_property() {
+        for (property, description, body, expected) in [
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "A home",
+                "",
+                Some("true"),
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"FTK"}"#,
+                "A home",
+                "",
+                Some("true"),
+            ),
+            (
+                r#""plotArea":{"value":400,"unitCode":"MTK"}"#,
+                "A plot",
+                "",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":0,"unitCode":"MTK"}"#,
+                "A home",
+                "",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":"100-200","unitCode":"MTK"}"#,
+                "A home",
+                "",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "An off-plan home",
+                "",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"},"hasBuilding":false"#,
+                "A home",
+                "",
+                Some("false"),
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "A home",
+                "<dl><dt>Existing building</dt><dd>No</dd></dl>",
+                Some("false"),
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "A home",
+                "<dl><dt>Existing building</dt><dd>Unknown</dd></dl>",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "A home",
+                "<dl><dt>Construction stage</dt><dd>Off-plan</dd></dl>",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "There is no existing building.",
+                "",
+                None,
+            ),
+            (
+                r#""floorSize":{"value":120,"unitCode":"MTK"}"#,
+                "A home",
+                "<p>This is an off-plan apartment.</p>",
+                None,
+            ),
+        ] {
+            let html = format!(
+                r#"<html lang="en"><script type="application/ld+json">{{"@type":"RealEstateListing","name":"Property","description":"{description}","itemOffered":{{"@type":"House",{property}}}}}</script><main>{body}</main></html>"#
+            );
+            let listing = page(
+                html.as_bytes(),
+                &Url::parse("https://agency.example/home").unwrap(),
+                "en",
+            )
+            .unwrap()
+            .listing
+            .unwrap();
+            assert_eq!(
+                listing.facts.get("has_building").and_then(Fact::scalar),
+                expected,
+                "{property}: {description}: {body}"
+            );
+            assert!(!listing.facts.contains_key("living_area"));
+        }
+        let html = br#"<html lang="en"><script type="application/ld+json">{"@type":"RealEstateListing","name":"Property","itemOffered":{"@type":"House"},"publisher":{"@type":"RealEstateAgent","floorSize":{"value":120,"unitCode":"MTK"}}}</script><main><aside class="related"><table><tr><th>Living area</th><td>200 m2</td></tr></table></aside></main></html>"#;
+        let listing = page(
+            html,
+            &Url::parse("https://agency.example/home").unwrap(),
+            "en",
+        )
+        .unwrap()
+        .listing
+        .unwrap();
+        assert!(!listing.facts.contains_key("has_building"));
     }
     #[test]
     fn duplicate_graph_ids_cycles_missing_definitions_and_ambiguous_subjects_are_not_guessed() {

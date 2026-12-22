@@ -43,6 +43,7 @@ function render(progress = snapshot(), options: {
   running?: boolean;
   busy?: boolean;
   offerVerification?: boolean;
+  includesDemo?: boolean;
 } = {}) {
   return mount(PublishActivity, {
     props: { progress, language: "en", running: true, ...options },
@@ -108,6 +109,65 @@ describe("publishing activity", () => {
   it("does not offer verification unless requested, even after success", () => {
     const wrapper = render(completed(), { running: false });
     expect(wrapper.findAll("button").map((button) => button.text())).toEqual(["View listings"]);
+  });
+
+  it.each(["en", "nl", "fr", "de"] as const)("celebrates demo-only completion truthfully without retry or profile publication in %s", async (language) => {
+    const outcomes = [outcome("a", "demo", null), outcome("b", "demo", null)];
+    const wrapper = render(completed({ accepted: 0, outcomes }), { language, running: false, offerVerification: true });
+    expect(wrapper.get("h2").text()).toBe(publishCopy(language, "demoTitle"));
+    expect(wrapper.classes()).toContain("is-success");
+    expect(wrapper.find(".publish-check").exists()).toBe(true);
+    expect(wrapper.get(".publish-demo-count").text()).toBe(publishCopy(language, "demoCount", { count: 2 }));
+    expect(wrapper.get(".publish-description").text()).toBe(publishCopy(language, "demoNote"));
+    expect(wrapper.text()).not.toContain(publishCopy(language, "relayNote"));
+    expect(wrapper.text()).not.toContain(publishCopy(language, "successCount", { count: 2 }));
+    expect(wrapper.findAll(".publish-outcome-status").map((status) => status.text())).toEqual(["Demo", "Demo"]);
+    expect(wrapper.findAll("button").map((button) => button.text())).toEqual([publishCopy(language, "viewListings")]);
+    expect(wrapper.props("progress").outcomes.every((item) => item.eventId === null)).toBe(true);
+    await wrapper.get("button").trigger("click");
+    expect(wrapper.emitted("close")).toEqual([[]]);
+    expect(wrapper.emitted("retry")).toBeUndefined();
+    expect(wrapper.emitted("verify")).toBeUndefined();
+  });
+
+  it.each(["en", "nl", "fr", "de"] as const)("separates real acceptance from simulated success in %s", (language) => {
+    const wrapper = render(completed({ accepted: 1, outcomes: [outcome("a", "accepted"), outcome("b", "demo", null)] }), { language, running: false, offerVerification: true });
+    expect(wrapper.classes()).toContain("is-success");
+    expect(wrapper.get("h2").text()).toBe(publishCopy(language, "mixedSuccessTitle"));
+    expect(wrapper.findAll(".publish-success-count").map((count) => count.text())).toEqual([
+      publishCopy(language, "successCount", { count: 1 }), publishCopy(language, "demoCount", { count: 1 }),
+    ]);
+    expect(wrapper.get(".publish-description").text()).toBe(publishCopy(language, "relayNote"));
+    expect(wrapper.get(".publish-demo-note").text()).toBe(publishCopy(language, "demoNote"));
+    expect(wrapper.findAll(".publish-results li")[1]!.text()).not.toContain(publishCopy(language, "accepted"));
+    expect(wrapper.findAll("button").map((button) => button.text())).toEqual([
+      publishCopy(language, "viewListings"), publishCopy(language, "verify"),
+    ]);
+  });
+
+  it("keeps demos separate from attention in a mixed partial batch and never retries them", async () => {
+    const wrapper = render(snapshot({ phase: "complete", total: 4, processed: 4, accepted: 1, failed: 1, outcomes: [
+      outcome("a", "accepted"), outcome("b", "demo", null), outcome("c", "demo"), outcome("d", "failed"),
+    ] }), { running: false });
+    expect(wrapper.get("h2").text()).toBe("1 published, 1 needs attention");
+    expect(wrapper.classes()).not.toContain("is-success");
+    expect(wrapper.get(".publish-count-accepted dd").text()).toBe("1");
+    expect(wrapper.get(".publish-count-demo dd").text()).toBe("2");
+    expect(wrapper.get(".publish-count-failedStatus dd").text()).toBe("1");
+    expect(wrapper.get(".publish-demo-note").text()).toBe(publishCopy("en", "demoNote"));
+    await wrapper.get("button.publish-primary").trigger("click");
+    expect(wrapper.emitted("retry")).toEqual([[["d"]]]);
+  });
+
+  it.each(["en", "nl", "fr", "de"] as const)("does not promise to send demo listings while running in %s", async (language) => {
+    const wrapper = render(snapshot(), { language, includesDemo: true });
+    expect(wrapper.get(".publish-description").text()).toBe(publishCopy(language, "demoRunningBody"));
+    expect(wrapper.get(".publish-stage").text()).toBe(publishCopy(language, "demoPublishing"));
+    expect(wrapper.classes()).not.toContain("is-success");
+    expect(wrapper.find(".publish-count-demo").exists()).toBe(false);
+    await wrapper.setProps({ includesDemo: false, progress: snapshot({ processed: 1, outcomes: [outcome("a", "demo", null)] }) });
+    expect(wrapper.get(".publish-description").text()).toBe(publishCopy(language, "demoRunningBody"));
+    expect(wrapper.get(".publish-count-demo dd").text()).toBe("1");
   });
 
   it("uses singular success and attempt copy for a one-listing batch", () => {
@@ -257,24 +317,28 @@ describe("publishing copy", () => {
     ["en", "publishReady", "Publish 1 ready listing", "Publish {count} ready listings"],
     ["en", "attentionCount", "1 needs attention", "{count} need attention"],
     ["en", "successCount", "1 listing accepted by your relay.", "{count} listings accepted by your relay."],
+    ["en", "demoCount", "1 listing simulated.", "{count} listings simulated."],
     ["en", "readyCount", "1 ready to publish", "{count} ready to publish"],
     ["en", "retry", "Retry eligible delivery (1)", "Retry eligible deliveries ({count})"],
     ["nl", "publishAll", "1 zoekertje publiceren", "Alle {count} zoekertjes publiceren"],
     ["nl", "publishReady", "1 publiceerklaar zoekertje publiceren", "{count} publiceerklare zoekertjes publiceren"],
     ["nl", "attentionCount", "1 vraagt aandacht", "{count} vragen aandacht"],
     ["nl", "successCount", "1 zoekertje aanvaard door je relay.", "{count} zoekertjes aanvaard door je relay."],
+    ["nl", "demoCount", "1 zoekertje gesimuleerd.", "{count} zoekertjes gesimuleerd."],
     ["nl", "readyCount", "1 klaar om te publiceren", "{count} klaar om te publiceren"],
     ["nl", "retry", "Geschikte levering opnieuw proberen (1)", "Geschikte leveringen opnieuw proberen ({count})"],
     ["fr", "publishAll", "Publier 1 annonce", "Publier les {count} annonces"],
     ["fr", "publishReady", "Publier 1 annonce pr\u00eate", "Publier {count} annonces pr\u00eates"],
     ["fr", "attentionCount", "1 \u00e0 v\u00e9rifier", "{count} \u00e0 v\u00e9rifier"],
     ["fr", "successCount", "1 annonce accept\u00e9e par votre relais.", "{count} annonces accept\u00e9es par votre relais."],
+    ["fr", "demoCount", "1 annonce simul\u00e9e.", "{count} annonces simul\u00e9es."],
     ["fr", "readyCount", "1 pr\u00eate \u00e0 publier", "{count} pr\u00eates \u00e0 publier"],
     ["fr", "retry", "R\u00e9essayer l'envoi admissible (1)", "R\u00e9essayer les envois admissibles ({count})"],
     ["de", "publishAll", "1 Angebot ver\u00f6ffentlichen", "Alle {count} Angebote ver\u00f6ffentlichen"],
     ["de", "publishReady", "1 bereites Angebot ver\u00f6ffentlichen", "{count} bereite Angebote ver\u00f6ffentlichen"],
     ["de", "attentionCount", "1 ben\u00f6tigt Aufmerksamkeit", "{count} ben\u00f6tigen Aufmerksamkeit"],
     ["de", "successCount", "1 Angebot von deinem Relay angenommen.", "{count} Angebote von deinem Relay angenommen."],
+    ["de", "demoCount", "1 Angebot simuliert.", "{count} Angebote simuliert."],
     ["de", "readyCount", "1 bereit zur Ver\u00f6ffentlichung", "{count} bereit zur Ver\u00f6ffentlichung"],
     ["de", "retry", "Geeignete Zustellung erneut versuchen (1)", "Geeignete Zustellungen erneut versuchen ({count})"],
   ])("uses singular and preserves zero/multiple copy for %s %s", (language, key, one, many) => {
@@ -313,6 +377,7 @@ describe("publishing copy", () => {
   const reviewKeys: PublishCopyKey[] = [
     "readyTitle", "readyBody", "readyCount", "attentionCount", "scopeNote", "publishAll",
     "publishReady", "reviewInstead", "relayNote", "emptyReady", "scanIncomplete", "preparing", "publicationBlocker",
+    "demoTitle", "mixedSuccessTitle", "demoCount", "demoNote", "demoReadyBody", "demoBatchBody", "demoRunningBody", "demoPublishing",
   ];
 
   it.each(["en", "nl", "fr", "de"] as const)("localizes running, success, partial results and review copy in %s", async (language) => {
@@ -323,6 +388,8 @@ describe("publishing copy", () => {
     expect(wrapper.get(".publish-attempt-count").text()).toBe(publishCopy(language, "attempts", { processed: 0, total: 3 }));
     await wrapper.setProps({ progress: completed(), running: false, offerVerification: true });
     expect(wrapper.get("h2").text()).toBe(publishCopy(language, "successTitle"));
+    expect(wrapper.get(".publish-success-count").text()).toBe(publishCopy(language, "successCount", { count: 2 }));
+    expect(wrapper.get(".publish-description").text()).toBe(publishCopy(language, "relayNote"));
     expect(wrapper.findAll("button").map((button) => button.text())).toEqual([
       publishCopy(language, "viewListings"), publishCopy(language, "verify"),
     ]);

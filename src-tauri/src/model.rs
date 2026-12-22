@@ -105,6 +105,120 @@ pub struct Listing {
     pub warnings: Vec<String>,
 }
 
+pub(crate) const BUILDING_AREA_INFERENCE: &str =
+    "Building presence inferred from positive property floor area";
+const BUILDING_AREA_UNCERTAIN: &str =
+    "Building presence remains unknown: source describes proposed or absent construction";
+
+impl Listing {
+    pub(crate) fn infer_building_presence(&mut self, has_floor_size: bool, evidence: &str) {
+        if self.facts.contains_key("has_building")
+            || self.facts.contains_key("source_has_building")
+            || self
+                .facts
+                .get("category")
+                .is_some_and(|fact| fact.scalar().is_none() || fact.values().contains(&"land"))
+            || self
+                .facts
+                .get("construction_stage")
+                .is_some_and(|fact| fact.scalar() != Some("existing"))
+            || self.warnings.iter().any(|warning| {
+                warning.contains("has_building")
+                    || warning.starts_with("Unresolved construction_stage:")
+                    || warning == BUILDING_AREA_UNCERTAIN
+            })
+        {
+            return;
+        }
+        // Proposed floor plans do not establish that a building already exists.
+        let context = format!(
+            "{} {} {} {}",
+            self.title,
+            self.summary.as_deref().unwrap_or(""),
+            self.description,
+            evidence
+        )
+        .to_lowercase();
+        if [
+            "off-plan",
+            "off plan",
+            "to be built",
+            "not yet built",
+            "proposed building",
+            "planned building",
+            "no building",
+            "no existing building",
+            "bare plot",
+            "unbuilt plot",
+            "without a building",
+            "under construction",
+            "op plan",
+            "nog te bouwen",
+            "geen gebouw",
+            "zonder gebouw",
+            "onbebouwd perceel",
+            "in aanbouw",
+            "sur plan",
+            "à construire",
+            "sans bâtiment",
+            "terrain nu",
+            "en construction",
+            "noch zu bauen",
+            "ohne gebäude",
+            "im bau",
+        ]
+        .iter()
+        .any(|phrase| context.contains(phrase))
+        {
+            self.warnings.push(BUILDING_AREA_UNCERTAIN.into());
+            return;
+        }
+        let positive = |value: &str| {
+            crate::nostr::decimal(value)
+                && !value.starts_with('-')
+                && value.bytes().any(|byte| matches!(byte, b'1'..=b'9'))
+        };
+        let has_floor_area = has_floor_size
+            || [
+                "living_area",
+                "usable_area",
+                "gross_area",
+                "habitable_area",
+                "lettable_area",
+                "office_area",
+                "retail_area",
+                "storage_area",
+                "production_area",
+                "warehouse_area",
+            ]
+            .iter()
+            .any(|key| {
+                self.facts
+                    .get(*key)
+                    .and_then(Fact::scalar)
+                    .is_some_and(positive)
+                    && !self.facts.contains_key(&format!("source_{key}"))
+                    && !self.warnings.iter().any(|warning| {
+                        warning.contains(key)
+                            && ["Unresolved", "Conflicting", "Local AI suggestion:"]
+                                .iter()
+                                .any(|prefix| warning.contains(prefix))
+                    })
+            });
+        if has_floor_area {
+            self.facts
+                .insert("has_building".into(), Fact::One("true".into()));
+            if !self
+                .warnings
+                .iter()
+                .any(|warning| warning == BUILDING_AREA_INFERENCE)
+            {
+                self.warnings.push(BUILDING_AREA_INFERENCE.into());
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FieldChange {
@@ -124,6 +238,8 @@ pub struct Change {
     pub draft: Listing,
     pub revision: String,
     pub can_publish: bool,
+    #[serde(default)]
+    pub demo: bool,
     // Computed from the outbox when reading state, not part of revision approval.
     #[serde(default)]
     pub publication_blocker: Option<String>,
@@ -162,6 +278,7 @@ pub enum PublishPhase {
 #[serde(rename_all = "kebab-case")]
 pub enum PublishStatus {
     Accepted,
+    Demo,
     PendingImages,
     Failed,
     Rejected,
@@ -188,7 +305,7 @@ pub struct PublishProgress {
     pub batch_id: String,
     pub phase: PublishPhase,
     pub total: usize,
-    // Finished delivery attempts, not validation/preparation steps.
+    // Finished delivery attempts or local demo completions, not preparation steps.
     pub processed: usize,
     pub accepted: usize,
     pub pending_images: usize,
@@ -236,6 +353,7 @@ impl PublishProgress {
         for outcome in &self.outcomes {
             match outcome.status {
                 PublishStatus::Accepted => self.accepted += 1,
+                PublishStatus::Demo => {}
                 PublishStatus::PendingImages => self.pending_images += 1,
                 PublishStatus::Failed => self.failed += 1,
                 PublishStatus::Rejected => self.rejected += 1,
@@ -396,6 +514,116 @@ pub struct AppState {
 mod tests {
     use super::*;
     #[test]
+    fn building_floor_area_implies_presence_without_guessing_other_details() {
+        for key in ["living_area", "usable_area", "gross_area", "warehouse_area"] {
+            let mut listing = Listing::default();
+            listing.facts.insert(key.into(), Fact::One("125.5".into()));
+            listing
+                .facts
+                .insert("plot_area".into(), Fact::One("400".into()));
+            listing.infer_building_presence(false, "");
+            assert_eq!(
+                listing.facts["has_building"].scalar(),
+                Some("true"),
+                "{key}"
+            );
+            assert_eq!(listing.facts.len(), 3);
+            let inferred = listing.clone();
+            listing.infer_building_presence(false, "");
+            assert_eq!(listing, inferred);
+        }
+        let mut listing = Listing::default();
+        listing.infer_building_presence(true, "");
+        assert_eq!(listing.facts["has_building"].scalar(), Some("true"));
+        assert_eq!(
+            listing.facts.len(),
+            1,
+            "Unscoped floor size must not become living area"
+        );
+    }
+    #[test]
+    fn building_inference_preserves_answers_and_declines_uncertain_or_planned_areas() {
+        for answer in [
+            Fact::One("false".into()),
+            Fact::One("".into()),
+            Fact::Many(vec!["true".into(), "false".into()]),
+        ] {
+            let mut listing = Listing::default();
+            listing.facts.insert("has_building".into(), answer.clone());
+            listing
+                .facts
+                .insert("living_area".into(), Fact::One("100".into()));
+            listing.infer_building_presence(true, "");
+            assert_eq!(listing.facts["has_building"], answer);
+        }
+        for (key, value) in [
+            ("plot_area", "100"),
+            ("buildable_area", "100"),
+            ("terrace_area", "100"),
+            ("living_area", "0"),
+            ("living_area", "-10"),
+            ("living_area", "100-200"),
+            ("living_area", "NaN"),
+            ("living_area", "100 m2"),
+        ] {
+            let mut listing = Listing::default();
+            listing.facts.insert(key.into(), Fact::One(value.into()));
+            listing.infer_building_presence(false, "");
+            assert!(
+                !listing.facts.contains_key("has_building"),
+                "{key}: {value}"
+            );
+        }
+        for (key, value) in [
+            ("category", "land"),
+            ("construction_stage", "off-plan"),
+            ("construction_stage", "under-construction"),
+            ("source_has_building", "no"),
+        ] {
+            let mut listing = Listing::default();
+            listing
+                .facts
+                .insert("living_area".into(), Fact::One("100".into()));
+            listing.facts.insert(key.into(), Fact::One(value.into()));
+            listing.infer_building_presence(true, "");
+            assert!(
+                !listing.facts.contains_key("has_building"),
+                "{key}: {value}"
+            );
+        }
+        for context in [
+            "Off-plan apartment",
+            "Nog te bouwen woning",
+            "Maison sur plan",
+            "Haus im Bau",
+        ] {
+            let mut listing = Listing {
+                description: context.into(),
+                ..Default::default()
+            };
+            listing
+                .facts
+                .insert("living_area".into(), Fact::One("100".into()));
+            listing.infer_building_presence(true, "");
+            assert!(!listing.facts.contains_key("has_building"), "{context}");
+        }
+        for warning in [
+            "Unresolved living_area: confirm units",
+            "Conflicting source values: living_area",
+            "Local AI suggestion: living_area=100; source: Living area 100 m2",
+        ] {
+            let mut listing = Listing {
+                warnings: vec![warning.into()],
+                ..Default::default()
+            };
+            listing
+                .facts
+                .insert("living_area".into(), Fact::One("100".into()));
+            listing.infer_building_presence(false, "");
+            assert!(!listing.facts.contains_key("has_building"), "{warning}");
+        }
+    }
+    #[test]
     fn publish_contract_has_exact_fields_statuses_and_nullable_state() {
         let mut summary = PublishProgress::new(&[Approval {
             id: "change".into(),
@@ -431,6 +659,7 @@ mod tests {
         }
         for (status, expected) in [
             (PublishStatus::Accepted, "accepted"),
+            (PublishStatus::Demo, "demo"),
             (PublishStatus::PendingImages, "pending-images"),
             (PublishStatus::Failed, "failed"),
             (PublishStatus::Rejected, "rejected"),
@@ -439,6 +668,26 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(status).unwrap(), expected);
         }
+    }
+    #[test]
+    fn demo_completion_is_not_relay_acceptance_or_a_retryable_delivery() {
+        let mut summary = PublishProgress::new(&[Approval {
+            id: "demo-listing".into(),
+            revision: "approved-demo-revision".into(),
+        }]);
+        summary.outcomes[0].status = PublishStatus::Demo;
+        summary.processed = 1;
+        summary.emit(
+            PublishPhase::Complete,
+            "Demo completed locally",
+            &mut |_| {},
+        );
+        assert_eq!(summary.accepted, 0);
+        assert_eq!(summary.not_attempted, 0);
+        assert_eq!(summary.processed, summary.total);
+        let json = serde_json::to_value(summary).unwrap();
+        assert_eq!(json["outcomes"][0]["status"], "demo");
+        assert!(json["outcomes"][0]["eventId"].is_null());
     }
     #[test]
     fn progress_contract_has_exact_fields_phases_and_nullable_values() {

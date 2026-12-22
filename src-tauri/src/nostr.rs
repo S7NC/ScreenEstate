@@ -281,7 +281,7 @@ pub(crate) fn availability_status(availability: &str) -> Option<&'static str> {
     }
 }
 
-fn price_issues(listing: &Listing, profile: bool) -> Vec<String> {
+fn price_issues(listing: &Listing) -> Vec<String> {
     let mut issues = Vec::new();
     let fact = |key| listing.facts.get(key).and_then(Fact::scalar);
     if let Some(price) = &listing.price {
@@ -292,31 +292,24 @@ fn price_issues(listing: &Listing, profile: bool) -> Vec<String> {
         {
             issues.push("Price requires an exact nonnegative decimal and an uppercase three-letter currency".into());
         }
-        if profile {
-            if fact("price_basis") != Some("total") {
-                issues.push("Price basis must explicitly be total".into());
-            }
-            if fact("price_mode") == Some("on-request") {
-                issues.push("On-request mode must omit price and price basis".into());
-            }
-            if fact("transaction") == Some("rent")
-                && !price
-                    .frequency
-                    .as_deref()
-                    .is_some_and(|s| ["hour", "day", "week", "month", "year"].contains(&s))
-            {
-                issues.push("Rental price requires an explicit recurrence".into());
-            }
-            if fact("transaction") == Some("sale")
-                && price.frequency.as_ref().is_some_and(|s| !s.is_empty())
-            {
-                issues.push("Review rental recurrence before switching to sale".into());
-            }
+        if price
+            .frequency
+            .as_deref()
+            .is_some_and(|s| !["hour", "day", "week", "month", "year"].contains(&s))
+        {
+            issues.push("Review rental recurrence: unsupported value".into());
         }
-    } else if profile {
-        if fact("price_mode") != Some("on-request") {
-            issues.push("Review required: price or explicit on-request terms".into());
-        } else if ["price_basis", "rate_amount", "rate_area"]
+        if fact("price_mode") == Some("on-request") {
+            issues.push("On-request mode must omit price and price basis".into());
+        }
+        if fact("transaction") == Some("sale")
+            && price.frequency.as_ref().is_some_and(|s| !s.is_empty())
+        {
+            issues.push("Review rental recurrence before switching to sale".into());
+        }
+    }
+    if fact("price_mode") == Some("on-request") {
+        if ["price_basis", "rate_amount", "rate_area"]
             .iter()
             .any(|key| listing.facts.contains_key(*key))
         {
@@ -328,13 +321,16 @@ fn price_issues(listing: &Listing, profile: bool) -> Vec<String> {
 
 pub(crate) fn issues(listing: &Listing, before: Option<&Listing>, profile: bool) -> Vec<String> {
     let mut issues = Vec::new();
+    let changes = before.map(|old| fields(Some(old), listing));
     let changed = |key: &str| {
-        before.is_none_or(|old| fields(Some(old), listing).iter().any(|f| f.field == key))
+        changes
+            .as_ref()
+            .is_none_or(|fields| fields.iter().any(|f| f.field == key))
     };
     let fact_changed =
         |key: &str| before.is_none_or(|old| old.facts.get(key) != listing.facts.get(key));
     let fact = |key| listing.facts.get(key).and_then(Fact::scalar);
-    if listing.id.is_empty() || listing.id.len() > 256 {
+    if listing.id.trim().is_empty() || listing.id.len() > 256 {
         issues.push("A stable identifier is required".into());
     }
     if (changed("title") && listing.title.trim().is_empty())
@@ -351,22 +347,22 @@ pub(crate) fn issues(listing: &Listing, before: Option<&Listing>, profile: bool)
         issues.push("A BCP47 default language is required".into());
     }
     if changed("price")
-        || ["transaction", "price_basis", "price_mode"]
-            .iter()
-            .any(|key| fact_changed(key))
+        || [
+            "transaction",
+            "price_basis",
+            "price_mode",
+            "rate_amount",
+            "rate_area",
+        ]
+        .iter()
+        .any(|key| fact_changed(key))
     {
-        issues.extend(price_issues(listing, profile));
+        issues.extend(price_issues(listing));
     }
     for field in registry_fields() {
         let key = field["key"].as_str().expect("registered field key");
-        let required = profile && field["requiredByProfile"] == true;
-        if required || fact_changed(key) {
-            if required && fact(key).is_none_or(|s| s.trim().is_empty()) {
-                issues.push(format!("Review required: {key}"));
-            }
-            if fact_changed(key) {
-                issues.extend(fact_issues(key, listing.facts.get(key)));
-            }
+        if fact_changed(key) {
+            issues.extend(fact_issues(key, listing.facts.get(key)));
         }
     }
     if (before.is_none() || fact_changed("country") || fact_changed("jurisdiction"))
@@ -414,6 +410,58 @@ pub(crate) fn issues(listing: &Listing, before: Option<&Listing>, profile: bool)
     issues
 }
 
+pub(crate) fn warning_blocks_publication(listing: &Listing, warning: &str) -> bool {
+    // Omitted source details are notes, not assertions. Keep identity, availability
+    // and source-integrity warnings held even when no canonical fact was extracted.
+    if (warning.starts_with("Unresolved asking price")
+        || warning.starts_with("Price currency needs review"))
+        && listing.price.is_none()
+    {
+        return false;
+    }
+    if warning.starts_with("Unresolved local interpretation:")
+        || warning == "Unresolved source evidence: confirm property facts"
+        || (warning.starts_with("Inferred transaction ")
+            && !listing.facts.contains_key("transaction"))
+    {
+        return false;
+    }
+    let field = warning
+        .strip_prefix("Unresolved ")
+        .and_then(|text| text.split_once(':'))
+        .map(|(key, _)| key)
+        .or_else(|| warning.strip_prefix("Conflicting source values: "))
+        .or_else(|| {
+            warning
+                .strip_prefix("Conflicting scalar fact ")
+                .and_then(|text| text.split_once(';').map(|(key, _)| key))
+        });
+    if let Some(key) = field {
+        if !["reference", "availability", "source_availability"].contains(&key)
+            && registry_fields().iter().any(|field| field["key"] == key)
+            && !listing.facts.contains_key(key)
+        {
+            return false;
+        }
+    }
+    [
+        "Conflicting",
+        "conflict",
+        "ambiguous",
+        "duplicate",
+        "disagrees",
+        "Malformed",
+        "Unsafe/unsupported",
+        "Unresolved ",
+        "Price currency needs review",
+        "Inferred transaction",
+        "not currently offered",
+        "inventory unavailable",
+    ]
+    .iter()
+    .any(|needle| warning.contains(needle))
+}
+
 pub(crate) fn revalidate_warnings(before: &Listing, listing: &mut Listing) {
     for warning in &before.warnings {
         if !listing.warnings.contains(warning) {
@@ -432,7 +480,7 @@ pub(crate) fn revalidate_warnings(before: &Listing, listing: &mut Listing) {
                 || (fact_changed("price_mode")
                     && listing.facts.get("price_mode").and_then(Fact::scalar)
                         == Some("on-request")))
-                && price_issues(listing, true).is_empty();
+                && price_issues(listing).is_empty();
         }
         if warning.starts_with("Source is not currently offered") {
             return (changed("status") || fact_changed("availability"))
@@ -493,7 +541,7 @@ pub(crate) fn revalidate_warnings(before: &Listing, listing: &mut Listing) {
                 }
                 "location" => changed("location"),
                 "vastgoed-language" => changed("language") && language(&listing.language),
-                "price" => changed("price") && price_issues(listing, false).is_empty(),
+                "price" => changed("price") && price_issues(listing).is_empty(),
                 _ => false,
             };
         }
@@ -1332,9 +1380,7 @@ mod tests {
             language: "nl-BE".into(),
             ..Listing::default()
         };
-        assert!(issues(&listing, None, true)
-            .iter()
-            .any(|s| s.contains("jurisdiction")));
+        assert!(issues(&listing, None, true).is_empty());
         assert!(issues(&listing, Some(&listing), false).is_empty());
         let event = sign(&listing, None, &Keys::generate()).unwrap();
         assert!(tags(&event).contains(&vec!["vastgoed-schema".into(), SCHEMA.into()]));
@@ -1343,7 +1389,7 @@ mod tests {
             .any(|t| ["transaction", "living_area"].contains(&t[0].as_str())));
     }
     #[test]
-    fn country_jurisdiction_conflicts_require_both_values_and_keep_missing_requirements() {
+    fn country_jurisdiction_conflicts_require_both_values_not_missing_details() {
         for (country, jurisdiction, conflict) in [
             (None, None, false),
             (Some("BE"), None, false),
@@ -1371,12 +1417,134 @@ mod tests {
                     .any(|issue| issue == "Country and jurisdiction disagree"),
                 conflict
             );
-            if country.is_none() {
-                assert!(issues.contains(&"Review required: country".into()));
+            assert!(!issues
+                .iter()
+                .any(|issue| issue.starts_with("Review required:")));
+        }
+    }
+    #[test]
+    fn missing_metadata_and_price_terms_publish_without_placeholder_tags() {
+        let mut listing = Listing {
+            id: "minimal".into(),
+            title: "Home".into(),
+            description: "## Home\n\nDescription".into(),
+            language: "nl".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            registry_fields()
+                .iter()
+                .filter(|f| f["requiredByProfile"] == true)
+                .count(),
+            5
+        );
+        assert!(issues(&listing, None, true).is_empty());
+        let signed = sign(&listing, None, &Keys::generate()).unwrap();
+        let parsed = parse(&signed).unwrap();
+        assert!(parsed.facts.is_empty());
+        assert!(parsed.price.is_none());
+        assert!(!tags(&signed)
+            .iter()
+            .any(|tag| ["vastgoed", "price"].contains(&tag[0].as_str())));
+
+        listing.price = Some(Price {
+            amount: "1200".into(),
+            currency: "EUR".into(),
+            frequency: None,
+        });
+        for transaction in [None, Some("rent"), Some("sale")] {
+            if let Some(transaction) = transaction {
+                listing
+                    .facts
+                    .insert("transaction".into(), Fact::One(transaction.into()));
             }
-            if jurisdiction.is_none() {
-                assert!(issues.contains(&"Review required: jurisdiction".into()));
+            assert!(issues(&listing, None, true).is_empty());
+            let signed = sign(&listing, None, &Keys::generate()).unwrap();
+            assert!(tags(&signed).contains(&vec!["price".into(), "1200".into(), "EUR".into()]));
+            assert!(!parse(&signed).unwrap().facts.contains_key("price_basis"));
+            assert!(!parse(&signed).unwrap().facts.contains_key("price_mode"));
+        }
+    }
+    #[test]
+    fn optional_inputs_still_reject_invalid_values_and_explicit_pricing_conflicts() {
+        let listing = Listing {
+            id: "valid".into(),
+            title: "Home".into(),
+            description: "Body".into(),
+            language: "nl".into(),
+            price: Some(Price {
+                amount: "1200".into(),
+                currency: "EUR".into(),
+                frequency: None,
+            }),
+            ..Default::default()
+        };
+        for (key, value) in [
+            ("category", "unknown"),
+            ("transaction", "unknown"),
+            ("country", ""),
+            ("jurisdiction", ""),
+            ("has_building", "unknown"),
+            ("bedrooms", "3.5"),
+            ("price_basis", "per-m2"),
+            ("price_mode", "on-request"),
+        ] {
+            let mut invalid = listing.clone();
+            invalid.facts.insert(key.into(), Fact::One(value.into()));
+            assert!(!issues(&invalid, None, true).is_empty(), "{key}");
+        }
+        for (amount, currency, frequency) in [
+            ("-1", "EUR", None),
+            ("1.0", "EUR", None),
+            ("1200", "", None),
+            ("1200", "eur", None),
+            ("1200", "EURO", None),
+            ("1200", "EUR", Some("")),
+            ("1200", "EUR", Some("sometimes")),
+        ] {
+            let mut invalid = listing.clone();
+            invalid.price = Some(Price {
+                amount: amount.into(),
+                currency: currency.into(),
+                frequency: frequency.map(str::to_owned),
+            });
+            assert!(!issues(&invalid, None, true).is_empty(), "{invalid:?}");
+        }
+        let mut invalid = listing.clone();
+        invalid
+            .facts
+            .insert("transaction".into(), Fact::One("sale".into()));
+        invalid.price.as_mut().unwrap().frequency = Some("month".into());
+        assert!(issues(&invalid, None, true)
+            .iter()
+            .any(|s| s.contains("switching to sale")));
+        for key in ["price_basis", "rate_amount", "rate_area"] {
+            let mut invalid = listing.clone();
+            invalid.price = None;
+            invalid
+                .facts
+                .insert("price_mode".into(), Fact::One("on-request".into()));
+            invalid.facts.insert(
+                key.into(),
+                Fact::One(if key == "price_basis" { "total" } else { "12" }.into()),
+            );
+            assert!(
+                issues(&invalid, None, true)
+                    .iter()
+                    .any(|s| s.contains("On-request")),
+                "{key}"
+            );
+        }
+        for field in ["id", "title", "description", "language"] {
+            let mut invalid = listing.clone();
+            match field {
+                "id" => invalid.id.clear(),
+                "title" => invalid.title.clear(),
+                "description" => invalid.description = "{\"body\":\"not Markdown\"}".into(),
+                "language" => invalid.language = "not a language".into(),
+                _ => unreachable!(),
             }
+            assert!(!issues(&invalid, None, true).is_empty(), "{field}");
         }
     }
     #[test]

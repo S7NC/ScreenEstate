@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, mount, type VueWrapper } from "@vue/test-utils";
 import App from "./App.vue";
+import PublishActivity from "./PublishActivity.vue";
 import * as api from "./api";
 import * as localAi from "./local-ai-api";
 import {
@@ -804,6 +805,123 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
+describe("demo publication feedback", () => {
+  it("shows backend demo notices before approval and waits for an authoritative demo-only result", async () => {
+    data.nip05.setup = "not-started";
+    for (const change of data.changes) change.demo = true;
+    let finish!: (response: PublishResponse) => void;
+    vi.mocked(api.publish).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    expect(wrapper.find(".publication-demo-note").text()).toContain("Nothing is signed or sent");
+    expect(wrapper.find(".publication-overview").text()).not.toContain("bring your portfolio online");
+    await check("one");
+    await check("two");
+    await review();
+    expect(wrapper.findAll(".diff-card .badge").filter((badge) => badge.text() === "Demo")).toHaveLength(2);
+    expect(wrapper.find(".batch-demo-note").text()).toContain("no images are uploaded");
+    expect(wrapper.find('[role="dialog"]').text()).not.toContain("will be signed");
+    await button("Approve & publish", wrapper.find('[role="dialog"]')).trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".publish-description").text()).toContain("only real listings are sent");
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(false);
+    const initial = wrapper.findComponent(PublishActivity).props("progress");
+    expect(initial).toMatchObject({ phase: "preparing", processed: 0, accepted: 0 });
+    expect(initial.outcomes.every(({ status, eventId }) => status === "not-attempted" && eventId === null)).toBe(true);
+    const [approved, batchId] = vi.mocked(api.publish).mock.calls[0]!;
+    const outcomes = approved.map(({ id }) => ({ id, title: data.changes.find((change) => change.id === id)!.title, status: "demo" as const, eventId: null, error: null }));
+    data.changes = [];
+    finish({ state: clone(data), summary: publishSummary(batchId, outcomes) });
+    await flushPromises();
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.find(".publish-heading h2").text()).toBe("Demo complete");
+    expect(wrapper.find(".publish-demo-count").text()).toBe("2 listings simulated.");
+    expect(wrapper.find(".publish-activity").text()).not.toContain("accepted by your relay");
+    expect(wrapper.findAll(".publish-actions button").map((item) => item.text())).toEqual(["View listings"]);
+    expect(wrapper.findComponent(PublishActivity).props("progress").outcomes).toEqual(outcomes);
+    await button("View listings").trigger("click");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find(".delivery-results").exists()).toBe(false);
+    expect(data.deliveries).toEqual([]);
+    expect(data.listings.slice(0, 2).every(({ eventId }) => eventId === null)).toBe(true);
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+  });
+
+  it("celebrates mixed publication with distinct real and demo counts", async () => {
+    data.changes[1]!.demo = true;
+    data.nip05.setup = "not-started";
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
+      const outcomes: PublishProgress["outcomes"] = data.changes.map(({ id, title, demo }) => ({
+        id, title, status: demo ? "demo" : "accepted", eventId: demo ? null : `event-${id}`, error: null,
+      }));
+      data.deliveries = [{ ...outcomes[0]!, status: "accepted", kind: "listing" }];
+      data.changes = [];
+      return { state: clone(data), summary: publishSummary(batchId, outcomes) };
+    });
+    await open();
+    await button("Publish all 2 listings").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.find(".publish-heading h2").text()).toBe("Publication complete");
+    expect(wrapper.findAll(".publish-success-count").map((count) => count.text())).toEqual([
+      "1 listing accepted by your relay.", "1 listing simulated.",
+    ]);
+    expect(wrapper.findAll(".publish-outcome-status").map((status) => status.text())).toEqual(["Published", "Demo"]);
+    expect(button("Connect your domain (optional)").exists()).toBe(true);
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(data.deliveries).toHaveLength(1);
+  });
+
+  it("keeps mixed partial demos resolved and preserves their null IDs through an explicit real-only retry", async () => {
+    data.changes[1]!.demo = true;
+    data.changes.push({ ...clone(data.changes[0]!), id: "extra", listingId: "extra", title: "Existing listing", draft: clone(data.listings[2]!) });
+    const demoOutcome = { id: "two", title: "Canal apartment", status: "demo" as const, eventId: null, error: null };
+    vi.mocked(api.publish).mockImplementation(async (_approved, batchId) => {
+      const outcomes: PublishProgress["outcomes"] = [
+        { id: "one", title: "Garden house", status: "accepted", eventId: "event-one", error: null },
+        clone(demoOutcome),
+        { id: "extra", title: "Existing listing", status: "failed", eventId: "event-extra", error: "Offline" },
+      ];
+      data.deliveries = outcomes.filter((outcome) => outcome.status !== "demo").map((outcome) => ({
+        ...outcome, status: outcome.status as "accepted" | "failed", kind: "listing",
+      }));
+      data.changes = [];
+      return { state: clone(data), summary: publishSummary(batchId, outcomes) };
+    });
+    vi.mocked(api.retry).mockImplementation(async (ids) => {
+      for (const delivery of data.deliveries) {
+        if (ids.includes(delivery.id)) { delivery.status = "accepted"; delivery.error = null; }
+      }
+      return clone(data);
+    });
+    await open();
+    await button("Publish all 3 listings").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".publish-heading h2").text()).toBe("1 published, 1 needs attention");
+    expect(wrapper.find(".publish-count-accepted dd").text()).toBe("1");
+    expect(wrapper.find(".publish-count-demo dd").text()).toBe("1");
+    expect(wrapper.find(".publish-count-failedStatus dd").text()).toBe("1");
+    expect(api.retry).not.toHaveBeenCalled();
+    // The parent also filters IDs rather than relying solely on the activity button.
+    wrapper.findComponent(PublishActivity).vm.$emit("retry", ["one", "two", "extra"]);
+    await flushPromises();
+    expect(api.retry).toHaveBeenCalledExactlyOnceWith(["extra"]);
+    expect(wrapper.findComponent(PublishActivity).props("progress")).toMatchObject({ phase: "complete", accepted: 2, processed: 3 });
+    expect(wrapper.findComponent(PublishActivity).props("progress").outcomes[1]).toEqual(demoOutcome);
+    expect(wrapper.find(".publish-activity.is-success").exists()).toBe(true);
+    expect(wrapper.findAll(".publish-success-count").map((count) => count.text())).toEqual([
+      "2 listings accepted by your relay.", "1 listing simulated.",
+    ]);
+    expect(wrapper.find(".publish-retry-note").exists()).toBe(false);
+    expect(data.deliveries.map(({ eventId }) => eventId)).toEqual(["event-one", "event-extra"]);
+    expect(api.publish).toHaveBeenCalledOnce();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+  });
+});
+
 describe("visible, selected-only listing review", () => {
   it("checking and unchecking visibly updates the card and count, without publishing", async () => {
     await open();
@@ -899,11 +1017,11 @@ describe("visible, selected-only listing review", () => {
     expect(api.retry).not.toHaveBeenCalled();
     expect(card("one").classes()).toContain("selected");
   });
-  it("keeps selection while correcting missing data and approves the new revision only", async () => {
-    data.listings[0]!.price = null;
+  it("keeps selection while correcting invalid data and approves the new revision only", async () => {
+    data.listings[0]!.price = { amount: "405000", currency: "", frequency: null };
     Object.assign(data.changes[0]!, {
       canPublish: false,
-      issues: ["Unresolved asking price"],
+      issues: ["Price requires an exact nonnegative decimal and an uppercase three-letter currency"],
     });
     vi.mocked(api.edit).mockImplementation(async (draft) => {
       data.listings[0] = clone(draft);
@@ -921,8 +1039,9 @@ describe("visible, selected-only listing review", () => {
     await button("Review details", wrapper.find('[role="dialog"]')).trigger(
       "click",
     );
-    expect(wrapper.find(".editor-issues").text()).toContain(
-      "Unresolved asking price",
+    expect(wrapper.find(".editor-issues").exists()).toBe(false);
+    expect(wrapper.find('[data-publication-field="amount"] .field-issue').text()).toContain(
+      "Price requires an exact nonnegative decimal",
     );
     expect(
       (wrapper.find('input[name="currency"]').element as HTMLInputElement)
