@@ -1422,7 +1422,7 @@ onUnmounted(() => {
     </main>
     <footer :inert="modalOpen">
       <span>{{ t("appTag") }}</span
-      ><span>SCREEN ESTATE <b>0.3.4</b></span>
+      ><span>SCREEN ESTATE <b>0.3.5</b></span>
     </footer>
 
     <div v-if="modalOpen" class="modal-backdrop" @click.self="closeModal">

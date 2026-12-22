@@ -1,6 +1,18 @@
 # Screen Estate
 
-Version 0.3.4: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
+Version 0.3.5: a minimal desktop Nostr property client and read-only website scraper, built with Vue 3, TypeScript, Tauri 2, Rust, and SQLite. This is the application, not a local-service demo. Normal publication sends real public events and images to the configured services; listings imported from the reserved demo website are simulated locally.
+
+## 0.3.5 Release
+
+- Start new identity key setup directly from **Get started**, with existing-key **Log in** beside the header language selector. Replace user-facing account wording with identity key across all four languages.
+- Preserve existing identity keys and profile drafts during back navigation, retries and resumed setup; keep key backup, consent and explicit publication approval requirements intact.
+- Introduce locally bundled Cormorant Garamond editorial headings and La Belle Aurore handwritten accents, with readable sans-serif controls and data, refined spacing and quieter panel styling. Font licenses ship with the application; no external font services are used.
+- Remove numbered workflow strips and segmented profile progress bars while retaining a discreet profile-field counter and real scan/publication activity.
+- Stop automatically focusing page titles during navigation. Keep keyboard focus indicators on controls, filter selected states, dialog focus trapping and focus restoration.
+- Expand localized desktop/mobile regression coverage for setup, existing-key login, typography, layout and keyboard navigation.
+- Builds remain ad-hoc signed on macOS, without Apple Developer ID signing or notarization. OS security warnings are still expected.
+
+The release tag is `v0.3.5`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## 0.3.4 Release
 
@@ -9,8 +21,6 @@ Version 0.3.4: a minimal desktop Nostr property client and read-only website scr
 - Keep agent contacts, related properties, calculators, hidden content and gallery controls out of property facts; preserve ambiguous areas for review and reject area rates as total prices.
 - Add cross-site regression coverage and an opt-in, robots-aware live extraction check for the demo website.
 - Builds remain ad-hoc signed on macOS, without Apple Developer ID signing or notarization. OS security warnings are still expected.
-
-The release tag is `v0.3.4`. The tag workflow creates a draft only after every platform succeeds; review and test its artifacts before publishing.
 
 ## 0.3.3 Release
 
