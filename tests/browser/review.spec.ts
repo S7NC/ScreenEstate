@@ -51,37 +51,18 @@ async function expectNoHorizontalOverflow(locator: Locator) {
   ).toBe(true);
 }
 
-async function expectWorkflow(workflow: Locator, current: number) {
-  await expect(workflow).toBeVisible();
-  await expect(workflow.locator('[aria-current="step"]')).toHaveCount(1);
-  await expect(workflow.getByRole("listitem").nth(current - 1)).toHaveAttribute(
-    "aria-current",
-    "step",
-  );
-  await expect(workflow.locator(".workflow-current")).toHaveText(
-    `Step ${current} of 4`,
-  );
-  await expectNoHorizontalOverflow(workflow);
+async function expectContext(page: Page, heading: Locator) {
+  await expect(heading).toBeVisible();
+  await expect(page.locator(".workflow-steps, .journey-progress")).toHaveCount(0);
+  await expectNoHorizontalOverflow(heading);
 }
 
-async function expectPageWorkflowAbove(workflow: Locator, card: Locator) {
-  const geometry = await workflow.evaluate((element) => {
-    const main = element.closest("main")!;
-    const parent = element.parentElement!;
-    const style = getComputedStyle(main);
-    const available = main.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-    const maximum = parseFloat(getComputedStyle(parent).maxWidth);
-    const bounds = element.getBoundingClientRect();
-    return { x: bounds.x, width: bounds.width, height: bounds.height, bottom: bounds.bottom, expected: Math.min(available, maximum) };
-  });
-  const bounds = (await card.boundingBox())!;
-  expect(Math.abs(geometry.width - geometry.expected)).toBeLessThanOrEqual(1);
-  expect(geometry.bottom).toBeLessThanOrEqual(bounds.y + 1);
-  expect(Math.abs(geometry.width - bounds.width)).toBeLessThanOrEqual(1);
-  expect(Math.abs(geometry.x - bounds.x)).toBeLessThanOrEqual(1);
-  expect(geometry.height).toBeLessThanOrEqual(128);
-  await expectNoHorizontalOverflow(workflow);
-  await expectNoHorizontalOverflow(card);
+async function expectHeadingAbove(heading: Locator, content: Locator) {
+  const title = (await heading.boundingBox())!;
+  const body = (await content.boundingBox())!;
+  expect(title.y + title.height).toBeLessThanOrEqual(body.y + 1);
+  await expectNoHorizontalOverflow(heading);
+  await expectNoHorizontalOverflow(content);
 }
 
 async function importedDrafts(page: Page, count: number) {
@@ -1142,8 +1123,7 @@ test("checkboxes visibly select, clear and publish exactly the filtered selectio
       externalRequests.push(request.url());
   });
   await page.goto("/");
-  await expectWorkflow(page.locator("main > .journey-progress > .workflow-steps"), 2);
-  await expect(page.locator(".portfolio .workflow-steps")).toHaveCount(0);
+  await expectContext(page, page.getByRole("heading", { name: "Your listings.", exact: true }));
   const garden = page.locator('[data-listing-id="one"]');
   const cover = garden.locator(".cover-photo img");
   await cover.scrollIntoViewIfNeeded();
@@ -1182,7 +1162,7 @@ test("checkboxes visibly select, clear and publish exactly the filtered selectio
     .getByRole("button", { name: "Review selected (1)", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await expectWorkflow(dialog.locator(".workflow-steps"), 3);
+  await expectContext(page, dialog.getByRole("heading", { name: "Your changes. Your decision.", exact: true }));
   await expectNoHorizontalOverflow(dialog);
   await expect(dialog).toContainText("Garden house");
   await expect(dialog).not.toContainText("Canal apartment");
@@ -1241,7 +1221,7 @@ test("selected invalid details can be corrected in place without losing the sele
     .getByRole("button", { name: "Review selected (1)", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
-  await expectWorkflow(dialog.locator(".workflow-steps"), 3);
+  await expectContext(page, dialog.getByRole("heading", { name: "Your changes. Your decision.", exact: true }));
   await expectNoHorizontalOverflow(dialog);
   await expect(
     dialog.getByRole("button", { name: "Approve & publish", exact: true }),
@@ -1255,7 +1235,8 @@ test("selected invalid details can be corrected in place without losing the sele
   await dialog
     .getByRole("button", { name: "Review details", exact: true })
     .click();
-  await expectWorkflow(dialog.locator(".workflow-steps"), 2);
+  await expectContext(page, dialog.getByRole("heading", { name: "Review listing details", exact: true }));
+  await expect(dialog.locator('input[name="title"]')).toHaveValue("Canal apartment");
   await expectNoHorizontalOverflow(dialog);
   await expect(dialog.locator('input[name="currency"]')).toHaveCSS(
     "color",
@@ -1280,7 +1261,7 @@ test("selected invalid details can be corrected in place without losing the sele
   await dialog
     .getByRole("button", { name: "Save & return", exact: true })
     .click();
-  await expectWorkflow(dialog.locator(".workflow-steps"), 3);
+  await expect(page.locator(".workflow-steps, .journey-progress")).toHaveCount(0);
   await expect(
     dialog.getByRole("heading", {
       name: "Your changes. Your decision.",
@@ -1448,7 +1429,7 @@ test("scan animation shows real event stages, counters and current URLs, then cl
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   const form = page.getByRole("dialog");
   await expect(form.getByRole("heading", { name: "Import Listing Scan", exact: true })).toBeVisible();
-  await expectWorkflow(form.locator(".workflow-steps"), 1);
+  await expect(page.locator(".workflow-steps, .journey-progress")).toHaveCount(0);
   await expectNoHorizontalOverflow(form);
   await form.getByRole("checkbox").check();
   await form
@@ -1457,7 +1438,7 @@ test("scan animation shows real event stages, counters and current URLs, then cl
   const progress = page.locator(".scan-progress");
   await expect(progress).toBeVisible();
   await expect(progress.locator(".scan-progress-heading h2")).toHaveText("Import Listing Scan");
-  await expectWorkflow(form.locator(".workflow-steps"), 1);
+  await expect(page.locator(".workflow-steps, .journey-progress")).toHaveCount(0);
   await expectNoHorizontalOverflow(form);
   await expect(progress.locator(".scan-current-stage")).toContainText(
     "Checking site rules",
@@ -1575,8 +1556,7 @@ test("first scan goes directly to review; domain setup is offered only after pub
   await expect(page.locator(".scan-progress")).toBeVisible();
   await page.evaluate(() => (window as any).__scanControl.finish());
   const setup = page.locator(".verification-card");
-  const workflow = page.locator("main > .journey-progress > .workflow-steps");
-  await expectWorkflow(workflow, 2);
+  await expectContext(page, page.getByRole("heading", { name: "Your listings.", exact: true }));
   await expect(setup).toHaveCount(0);
   await expect(page.locator(".publication-overview")).toBeVisible();
   await expect(page.locator('[data-listing-id="one"]').getByRole("checkbox")).toBeChecked();
@@ -1588,10 +1568,10 @@ test("first scan goes directly to review; domain setup is offered only after pub
   await expect(result.getByRole("heading", { name: "Your portfolio is published", exact: true })).toBeVisible();
   await result.getByRole("button", { name: "Connect your domain (optional)", exact: true }).click();
   await expect(setup).toBeVisible();
-  await expectWorkflow(workflow, 4);
+  await expectContext(page, setup.locator(".nip05-title"));
+  await expect(setup.locator(".nip05-title")).toHaveText("Link your domain to your public key");
   await expect(result).toHaveCount(0);
-  await expectPageWorkflowAbove(workflow, setup);
-  await expect(setup.locator(".workflow-steps")).toHaveCount(0);
+  await expectHeadingAbove(setup.locator(".nip05-title"), setup.locator(".nip05-field").first());
   await expect(page.locator(".topbar .wordmark")).toBeVisible();
   await expect(page.locator(".topbar .language-picker")).toBeVisible();
   await expect(setup.getByRole("textbox", { name: "NIP-05 address", exact: true })).toHaveValue("agency@agency.be");
@@ -1612,12 +1592,10 @@ test("first scan goes directly to review; domain setup is offered only after pub
   expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["save_profile", "publish_nip05"].includes(command)))).toEqual([]);
   await setup.getByRole("button", { name: "Continue to review", exact: true }).click();
   await expect(setup).toHaveCount(0);
-  await expectWorkflow(workflow, 2);
+  await expectContext(page, page.getByRole("heading", { name: "Your listings.", exact: true }));
   await expect(page.locator(".verification-badge")).toHaveText("NIP-05: Skipped / not verified");
   await expect(page.locator('[data-listing-id="one"]')).toHaveCount(1);
   await expect(page.locator('[data-listing-id="one"] .synced')).toBeVisible();
-  await expect(workflow.getByRole("listitem").nth(3)).toHaveClass(/skipped/);
-  await expect(workflow.getByRole("listitem").nth(3)).not.toHaveClass(/done/);
   expect(await page.evaluate(() => (window as any).__fixtureControl.state.changes.map(({ id }: { id: string }) => id))).toEqual(["two"]);
   expect(await page.evaluate(() => (window as any).__fixtureControl.state.listings[0].images)).toHaveLength(2);
   expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => command === "skip_nip05"))).toHaveLength(1);
@@ -1628,23 +1606,31 @@ test("first scan goes directly to review; domain setup is offered only after pub
   await page.evaluate(() => (window as any).__scanControl.finish());
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(setup).toHaveCount(0);
-  await expectWorkflow(workflow, 2);
+  await expectContext(page, page.getByRole("heading", { name: "Your listings.", exact: true }));
   expect(await page.evaluate(() => (window as any).__published)).toHaveLength(1);
 });
 
-test("the persistent header and full-page step bar stay above portfolio and optional setup at 320, 390 and desktop widths", async ({ page }) => {
+test("the persistent header and page context fit portfolio and optional setup at 320, 390 and desktop widths", async ({ page }) => {
   await page.goto("/");
-  const workflow = page.locator("main > .journey-progress > .workflow-steps");
+  const heading = page.locator(".portfolio-heading h1");
+  const setup = page.locator(".verification-card");
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
-    await expectWorkflow(workflow, 2);
-    await expectPageWorkflowAbove(workflow, page.locator(".portfolio"));
-    await expect(page.locator(".portfolio .workflow-steps")).toHaveCount(0);
+    await expectContext(page, heading);
+    await expect(heading).toHaveText("Your listings.");
+    await expect(heading).not.toHaveAttribute("tabindex");
+    await expect(heading).not.toBeFocused();
+    await expectHeadingAbove(heading, page.locator(".inventory-toolbar"));
+    await expectNoHorizontalOverflow(page.locator(".portfolio"));
     await expect(page.locator(".verification-badge")).toHaveText("NIP-05: Skipped / not verified");
     await page.locator(".verification-badge").click();
-    await expectWorkflow(workflow, 4);
-    await expect(workflow.locator("li.skipped")).toHaveCount(0);
-    await expectPageWorkflowAbove(workflow, page.locator(".verification-card"));
+    await expectContext(page, setup.locator(".nip05-title"));
+    await expect(setup.locator(".nip05-title")).toHaveText("Link your domain to your public key");
+    await expect(setup.locator(".nip05-title")).toHaveCSS("font-family", /Cormorant Garamond/);
+    await expect(setup.locator(".nip05-title")).not.toHaveAttribute("tabindex");
+    await expect(setup.locator(".nip05-title")).not.toBeFocused();
+    await expectHeadingAbove(setup.locator(".nip05-title"), setup.locator(".nip05-field").first());
+    await expectNoHorizontalOverflow(setup);
     await expect(page.locator(".topbar .wordmark")).toBeVisible();
     await expect(page.locator(".topbar .language-picker")).toBeVisible();
     await expect(page.locator(".nip05-field input")).toHaveCSS("color", "rgb(0, 0, 0)");
@@ -1652,6 +1638,8 @@ test("the persistent header and full-page step bar stay above portfolio and opti
     await expectNoHorizontalOverflow(page.locator("html"));
     await page.getByRole("button", { name: "Skip for now", exact: true }).click();
     await expect(page.locator(".verification-card")).toHaveCount(0);
+    await expectContext(page, heading);
+    await expect(heading).not.toBeFocused();
   }
   expect(await page.evaluate(() => (window as any).__published)).toEqual([]);
   expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["save_profile", "publish_nip05", "check_nip05"].includes(command)))).toEqual([]);
@@ -1737,59 +1725,161 @@ test("a refused profile upload can be stopped before approving a replacement lin
   expect(await page.evaluate(() => (window as any).__published)).toEqual([]);
 });
 
-test("the minimal stepbar stays compact in all languages at narrow and wide sizes", async ({ page }) => {
+test("editorial headings and translated inventory context fit narrow and wide sizes using local fonts", async ({ page, baseURL }) => {
+  const externalTypography: string[] = [];
+  page.on("request", (request) => {
+    if (/^https?:/.test(request.url()) && ["font", "stylesheet"].includes(request.resourceType()) && new URL(request.url()).origin !== new URL(baseURL!).origin)
+      externalTypography.push(request.url());
+  });
   await page.goto("/");
-  const workflow = page.locator("main > .journey-progress > .workflow-steps");
+  const heading = page.locator(".portfolio-heading h1");
+  await expectContext(page, heading);
+  expect(await page.evaluate(async () => {
+    const fonts = await document.fonts.load('400 32px "Cormorant Garamond"');
+    return fonts.length > 0 && fonts.every((font) => font.status === "loaded");
+  })).toBe(true);
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
-    for (const language of ["en", "nl", "fr", "de"]) {
+    for (const [language, title, labels] of [
+      ["en", "Your listings.", ["All listings", "To review"]],
+      ["nl", "Jouw advertenties.", ["Alle advertenties", "Te controleren"]],
+      ["fr", "Vos annonces.", ["Toutes les annonces", "\u00c0 v\u00e9rifier"]],
+      ["de", "Deine Angebote.", ["Alle Angebote", "Zu pr\u00fcfen"]],
+    ] as const) {
       await page.locator(".language-picker").selectOption(language);
-      await expect(workflow.locator('[aria-current="step"]')).toHaveCount(1);
-      await expect(workflow.locator("li.skipped")).toHaveCount(1);
-      const bounds = (await workflow.boundingBox())!;
-      expect(bounds.height).toBeLessThanOrEqual(width <= 720 ? 128 : 64);
-      await expect(workflow).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-      await expect(workflow.locator(".workflow-number").first()).toHaveCSS("width", "24px");
-      const ids = (await workflow.getAttribute("aria-describedby"))!.split(" ");
-      for (const id of ids) await expect(workflow.locator(`[id="${id}"]`)).toHaveCount(1);
-      await expectNoHorizontalOverflow(workflow);
+      await expect(page.locator("html")).toHaveAttribute("lang", language);
+      await expectContext(page, heading);
+      await expect(heading).toHaveText(title);
+      await expect(heading).toHaveCSS("font-family", /Cormorant Garamond/);
+      await expect(heading).not.toHaveAttribute("tabindex");
+      await expect(heading).not.toBeFocused();
+      await expect(page.locator(".portfolio-heading .eyebrow")).toHaveText("Agency");
+      await expect(page.locator(".portfolio-heading > div > p")).not.toBeEmpty();
+      await expectHeadingAbove(heading, page.locator(".inventory-toolbar"));
+      const filters = page.locator(".tabs button");
+      await expect(filters).toContainText([...labels]);
+      await expect(filters.locator("span")).toHaveText(["3", "2"]);
+      await expect(filters.nth(0)).toHaveAttribute("aria-pressed", "true");
+      await expect(filters.nth(1)).toHaveAttribute("aria-pressed", "false");
+      for (const control of await page.locator(".portfolio-heading button, .tabs button, .search input, .language-picker").all()) {
+        await expect(control).toHaveCSS("font-family", /sans-serif/);
+        await expectNoHorizontalOverflow(control);
+      }
+      await expectNoHorizontalOverflow(page.locator(".portfolio-heading"));
+      await expectNoHorizontalOverflow(page.locator(".inventory-toolbar"));
       await expectNoHorizontalOverflow(page.locator("html"));
     }
   }
+  expect(externalTypography).toEqual([]);
 });
 
-test("profile and scan forms use the full content rail at 320, 390 and desktop widths", async ({ page }, testInfo) => {
+test("inventory filters expose their active state and retain pointer and keyboard focus without focusing the title", async ({ page }) => {
   await page.goto("/");
-  const pageWorkflow = page.locator("main > .journey-progress > .workflow-steps");
+  const heading = page.locator(".portfolio-heading h1");
+  const all = page.locator(".tabs").getByRole("button", { name: /^All listings/ });
+  const review = page.locator(".tabs").getByRole("button", { name: /^To review/ });
+  await expectContext(page, heading);
+  await expect(heading).not.toHaveAttribute("tabindex");
+  await expect(heading).not.toBeFocused();
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(review).toHaveAttribute("aria-pressed", "false");
+  await review.click();
+  await expect(review).toBeFocused();
+  await expect(review).toHaveAttribute("aria-pressed", "true");
+  await expect(review).toHaveClass(/active/);
+  await expect(all).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".listing-card")).toHaveCount(2);
+  await expect(heading).not.toBeFocused();
+  await all.click();
+  await expect(all).toBeFocused();
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(review).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".listing-card")).toHaveCount(3);
+  await page.keyboard.press("Tab");
+  await expect(review).toBeFocused();
+  await expect(review).toHaveCSS("outline-style", "solid");
+  await page.keyboard.press("Enter");
+  await expect(review).toBeFocused();
+  await expect(review).toHaveAttribute("aria-pressed", "true");
+  await expect(all).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".listing-card")).toHaveCount(2);
+  await page.keyboard.press("Shift+Tab");
+  await expect(all).toBeFocused();
+  await page.keyboard.press("Space");
+  await expect(all).toBeFocused();
+  await expect(all).toHaveAttribute("aria-pressed", "true");
+  await expect(review).toHaveAttribute("aria-pressed", "false");
+  await expect(page.locator(".listing-card")).toHaveCount(3);
+  await expect(heading).not.toHaveAttribute("tabindex");
+  await expect(heading).not.toBeFocused();
+  expect(await page.evaluate(() => (window as any).__published)).toEqual([]);
+});
+
+test("scan dialogs still contain keyboard focus and restore it to the opener", async ({ page }) => {
+  await page.goto("/");
+  const opener = page.getByRole("button", { name: "Sync website", exact: true });
+  await opener.focus();
+  await page.keyboard.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await expectContext(page, dialog.getByRole("heading", { name: "Import Listing Scan", exact: true }));
+  await expect(dialog).toHaveAttribute("aria-modal", "true");
+  await expect(dialog).toHaveAttribute("aria-labelledby", "dialog-title");
+  await expect(page.locator("main")).toHaveAttribute("inert");
+  const close = dialog.getByRole("button", { name: "Close", exact: true });
+  const cancel = dialog.getByRole("button", { name: "Cancel", exact: true });
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Shift+Tab");
+  await expect(cancel).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(close).toBeFocused();
+  await page.keyboard.press("Tab");
+  await expect(dialog.getByRole("textbox", { name: "Website URL to scan", exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator("main")).not.toHaveAttribute("inert");
+  await expect(opener).toBeFocused();
+  await expect(page.locator(".portfolio-heading h1")).not.toHaveAttribute("tabindex");
+  await expect(page.locator(".portfolio-heading h1")).not.toBeFocused();
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["scan_website", "publish_changes"].includes(command)))).toEqual([]);
+});
+
+test("editorial profile and scan headings introduce their forms at 320, 390 and desktop widths", async ({ page }, testInfo) => {
+  await page.goto("/");
   for (const width of [320, 390, 1440]) {
     await page.setViewportSize({ width, height: 1000 });
     await page.getByRole("button", { name: "Settings", exact: true }).click();
     await page.getByRole("button", { name: "Brokerage profile", exact: true }).click();
     const dialog = page.getByRole("dialog");
-    await expect(dialog.getByRole("heading", { name: "Public profile", exact: true })).toBeVisible();
-    const bar = (await pageWorkflow.boundingBox())!;
-    const card = (await dialog.boundingBox())!;
-    expect(Math.abs(bar.width - card.width)).toBeLessThanOrEqual(1);
-    expect(Math.abs(bar.x - card.x)).toBeLessThanOrEqual(1);
+    const profileHeading = dialog.getByRole("heading", { name: "Public profile", exact: true });
+    await expectContext(page, profileHeading);
+    await expect(profileHeading).toHaveCSS("font-family", /Cormorant Garamond/);
+    await expectHeadingAbove(profileHeading, dialog.locator("form"));
+    await expect(dialog.locator('input[name="name"]')).toHaveValue("Broker");
+    await expect(dialog.locator('input[name="name"]')).toHaveCSS("font-family", /sans-serif/);
+    await expect(dialog.getByRole("button", { name: "Publish updated profile", exact: true })).toHaveCSS("font-family", /sans-serif/);
     await expectNoHorizontalOverflow(dialog);
     await expectNoHorizontalOverflow(dialog.locator("form"));
     if (width === 320) await page.screenshot({ path: testInfo.outputPath("minimal-profile.png") });
     await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await page.getByRole("button", { name: "Sync website", exact: true }).click();
     const scan = page.getByRole("dialog");
-    await expect(scan.getByRole("heading", { name: "Import Listing Scan", exact: true })).toBeVisible();
-    const step = (await scan.locator(".workflow-steps").boundingBox())!;
-    const form = (await scan.locator("form").boundingBox())!;
-    expect(Math.abs(step.width - form.width)).toBeLessThanOrEqual(1);
-    expect(Math.abs(step.x - form.x)).toBeLessThanOrEqual(1);
+    const scanHeading = scan.getByRole("heading", { name: "Import Listing Scan", exact: true });
+    await expectContext(page, scanHeading);
+    await expect(scanHeading).toHaveCSS("font-family", /Cormorant Garamond/);
+    await expectHeadingAbove(scanHeading, scan.locator("form"));
+    await expect(scan.getByRole("textbox", { name: "Website URL to scan", exact: true })).toHaveCSS("font-family", /sans-serif/);
+    await expect(scan.getByRole("button", { name: "Pull listings", exact: true })).toHaveCSS("font-family", /sans-serif/);
     await expectNoHorizontalOverflow(scan);
+    await expectNoHorizontalOverflow(scan.locator("form"));
     await scan.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expectNoHorizontalOverflow(page.locator("html"));
   }
+  expect(await page.evaluate(() => (window as any).__ipcCalls.filter(({ command }: { command: string }) => ["save_profile", "scan_website", "publish_changes"].includes(command)))).toEqual([]);
 });
 
-test("workflow translations and black text remain readable without mobile or modal overflow", async ({
+test("page context and black text remain readable without mobile or modal overflow", async ({
   page,
-}, testInfo) => {
+}) => {
   await page.goto("/");
   const search = page.getByRole("textbox", {
     name: "Search title, location or reference",
@@ -1826,52 +1916,11 @@ test("workflow translations and black text remain readable without mobile or mod
       "rgb(0, 0, 0)",
     );
   }
-  for (const [language, labels, current] of [
-    ["en", ["Connect", "Review", "Publish", "Domain identity"], "Step 2 of 4"],
-    ["nl", ["Koppelen", "Controleren", "Publiceren", "Domeinidentiteit"], "Stap 2 van 4"],
-    ["fr", ["Connecter", "V\u00e9rifier", "Publier", "Identit\u00e9 de domaine"], "\u00c9tape 2 sur 4"],
-    ["de", ["Verbinden", "Pr\u00fcfen", "Ver\u00f6ffentlichen", "Domain-Identit\u00e4t"], "Schritt 2 von 4"],
-  ] as const) {
-    await page.locator(".language-picker").selectOption(language);
-    const workflow = page.locator("main .workflow-steps");
-    await expect(workflow).toHaveAttribute("lang", language);
-    await expect(
-      workflow.locator(".workflow-name"),
-    ).toHaveText([...labels]);
-    await expect(workflow.locator(".workflow-current")).toHaveText(current);
-    await expect(workflow.locator('[aria-current="step"]')).toHaveCount(1);
-    await expect(workflow.getByRole("listitem").nth(1)).toHaveAttribute(
-      "aria-current",
-      "step",
-    );
-    await expect(workflow.getByRole("listitem").first()).toHaveCSS(
-      "flex-direction",
-      testInfo.project.name === "mobile" ? "column" : "row",
-    );
-    for (const selector of [
-      ".workflow-current",
-      ".workflow-help",
-      ".workflow-list li",
-    ]) {
-      await expect(workflow.locator(selector).first()).toHaveCSS(
-        "color",
-        "rgb(0, 0, 0)",
-      );
-      await expect(workflow.locator(selector).first()).toHaveCSS(
-        "font-size",
-        "12px",
-      );
-    }
-    await expect(
-      workflow.locator('[aria-current="step"] .workflow-number'),
-    ).toHaveCSS("border-top-width", "2px");
-    await expectNoHorizontalOverflow(workflow);
-    await expectNoHorizontalOverflow(page.locator("html"));
-  }
-  await page.locator(".language-picker").selectOption("en");
+  await expectContext(page, page.getByRole("heading", { name: "Your listings.", exact: true }));
+  await expectNoHorizontalOverflow(page.locator("html"));
   await page.getByRole("button", { name: "Sync website", exact: true }).click();
   const dialog = page.getByRole("dialog");
-  await expectWorkflow(dialog.locator(".workflow-steps"), 1);
+  await expectContext(page, dialog.getByRole("heading", { name: "Import Listing Scan", exact: true }));
   const website = dialog.getByRole("textbox", {
     name: "Website URL to scan",
     exact: true,

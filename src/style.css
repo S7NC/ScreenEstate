@@ -1,5 +1,23 @@
+@font-face {
+  font-family: "Cormorant Garamond";
+  src: url("./assets/fonts/CormorantGaramond[wght].ttf") format("truetype");
+  font-style: normal;
+  font-weight: 300 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "La Belle Aurore";
+  src: url("./assets/fonts/LaBelleAurore.ttf") format("truetype");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
 :root {
-  font-family: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  --font-ui: "Avenir Next", Avenir, "Segoe UI", sans-serif;
+  --font-editorial: "Cormorant Garamond", "Iowan Old Style", Palatino, Georgia, serif;
+  --font-hand: "La Belle Aurore", "Segoe Print", cursive;
+  --font-mono: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--font-ui);
   color: #000;
   color-scheme: light;
   background: #fafaf7;
@@ -10,7 +28,7 @@
   --muted: #000;
   --line: #e4e6df;
   --accent: #bb6148;
-  --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+  --serif: var(--font-editorial);
 }
 * {
   box-sizing: border-box;
@@ -64,7 +82,7 @@ p {
   margin: 0;
 }
 code {
-  font-family: "SFMono-Regular", Consolas, monospace;
+  font-family: var(--font-mono);
   font-size: max(12px, 0.85em);
   overflow-wrap: anywhere;
 }
@@ -128,9 +146,20 @@ input[type="checkbox"] {
   padding: 7px 4px;
   color: var(--ink);
   font-size: 12px;
-  letter-spacing: 1px;
-  min-height: 32px;
+  letter-spacing: 0;
+  min-height: 44px;
   cursor: pointer;
+}
+.header-login {
+  min-height: 44px;
+  white-space: nowrap;
+}
+.welcome-key-note {
+  max-width: 46ch;
+  margin: 20px 0;
+  color: #000;
+  font-size: 13px;
+  line-height: 1.65;
 }
 .icon-button {
   padding: 5px;
@@ -159,13 +188,13 @@ h1 {
   font-size: clamp(38px, 5.5vw, 68px);
   font-weight: 400;
   line-height: 1.1;
-  letter-spacing: -2px;
+  letter-spacing: -0.035em;
   white-space: pre-line;
 }
 h2 {
   font-family: var(--serif);
-  font-size: 32px;
-  letter-spacing: -0.7px;
+  font-size: 36px;
+  letter-spacing: -0.025em;
   font-weight: 400;
   line-height: 1.2;
 }
@@ -281,9 +310,9 @@ h3 {
 .welcome-screen {
   display: grid;
   grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-  gap: 45px;
+  gap: clamp(32px, 6vw, 88px);
   align-items: center;
-  padding: 80px 2% 28px;
+  padding: 88px 2% 48px;
   max-width: 1220px;
   margin: auto;
 }
@@ -311,11 +340,12 @@ h3 {
   max-width: 390px;
   width: 100%;
   color: var(--ink);
-  background: #f2f3eb;
-  border: 1px solid #e6e9db;
-  border-radius: 5px;
-  padding: 20px 24px 12px;
-  transform: rotate(2deg);
+  background: #f3f2e9;
+  border: 1px solid #e5e4d8;
+  border-radius: 2px;
+  padding: 24px 28px 16px;
+  box-shadow: 0 16px 40px #3c463709;
+  transform: rotate(1deg);
 }
 .art-label {
   font-size: 12px;
@@ -337,6 +367,14 @@ h3 {
   color: var(--ink);
   gap: 12px;
   flex-wrap: wrap;
+  align-items: baseline;
+}
+.art-signature {
+  font-family: var(--font-hand);
+  font-size: 28px;
+  font-weight: 400;
+  line-height: 1.4;
+  letter-spacing: 0;
 }
 .splash-steps {
   grid-column: 1/-1;
@@ -375,24 +413,14 @@ h3 {
   animation: welcome-enter 650ms ease-out both;
 }
 .welcome-copy h1 {
-  font-size: clamp(38px, 5.5vw, 76px);
+  font-family: var(--font-hand);
+  font-size: clamp(64px, 8.5vw, 108px);
+  font-weight: 400;
+  line-height: 1.3;
+  letter-spacing: 0;
 }
 .welcome-copy .lead {
   max-width: 430px;
-}
-.welcome-language {
-  width: 100%;
-  max-width: 320px;
-  margin: 28px 0 20px;
-  animation: welcome-enter 650ms 100ms ease-out both;
-}
-.welcome-language select {
-  display: block;
-  width: 100%;
-  margin-top: 8px;
-  background: #fff;
-  min-height: 46px;
-  font-size: 14px;
 }
 .welcome-actions {
   display: flex;
@@ -449,12 +477,6 @@ footer b {
   max-width: 1340px;
   margin: 16px auto 30px;
 }
-.journey-progress {
-  margin-bottom: 0;
-}
-.journey-progress > .workflow-steps {
-  margin-bottom: 0;
-}
 .verification-badge {
   display: inline-flex;
   align-items: center;
@@ -473,10 +495,8 @@ footer b {
 .onboarding {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
-}
-.onboarding > .workflow-steps {
-  margin-bottom: 0;
+  gap: 24px;
+  margin-top: 32px;
 }
 .setup-utilities {
   display: flex;
@@ -836,7 +856,7 @@ details > input {
 }
 .portfolio {
   max-width: 1340px;
-  margin: 16px auto 0;
+  margin: 40px auto 0;
 }
 .portfolio-heading {
   display: flex;
@@ -845,8 +865,8 @@ details > input {
   gap: 20px;
 }
 .portfolio-heading h1 {
-  font-size: 44px;
-  letter-spacing: -1.3px;
+  font-size: clamp(42px, 4.5vw, 60px);
+  letter-spacing: -0.035em;
 }
 .portfolio-heading .eyebrow {
   margin-bottom: 10px;
@@ -1273,7 +1293,7 @@ details > input {
   color: var(--ink);
   border: 0;
   background: none;
-  font-size: 21px;
+  font-size: 27px;
   text-align: left;
   padding: 7px 0 5px;
   line-height: 1.3;
@@ -1444,6 +1464,9 @@ details > input {
   overflow: auto;
   padding: 24px;
   box-shadow: 0 18px 70px #12210e30;
+}
+.login-modal {
+  max-width: 560px;
 }
 .modal-heading {
   display: flex;
@@ -1997,7 +2020,10 @@ select:disabled {
 }
 @media (max-width: 720px) {
   .topbar {
-    height: 76px;
+    height: auto;
+    min-height: 76px;
+    padding: 14px 0;
+    flex-wrap: wrap;
     margin: 0 5%;
     gap: 12px;
   }
@@ -2006,6 +2032,7 @@ select:disabled {
   }
   .header-actions {
     gap: 12px;
+    margin-left: auto;
   }
   .business-label {
     display: none;

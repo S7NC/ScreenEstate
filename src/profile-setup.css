@@ -15,37 +15,21 @@
 }
 
 .profile-setup .profile-setup-counter {
-  margin: 0;
+  margin: 0 0 24px;
   color: #636453;
   font-size: 12px;
-  font-weight: 600;
-  letter-spacing: 0.06em;
-}
-
-.profile-setup .profile-setup-progress {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 5px;
-  margin: 12px 0 30px;
-}
-
-.profile-setup-progress > span {
-  height: 3px;
-  border-radius: 3px;
-  background: #e7e5dc;
-}
-
-.profile-setup-progress > .filled {
-  background: #697751;
+  font-weight: 500;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
 }
 
 .profile-setup .profile-setup-header h2 {
   margin: 0;
   color: #242820;
-  font-family: inherit;
-  font-size: clamp(24px, 4vw, 30px);
-  font-weight: 600;
-  letter-spacing: -0.035em;
+  font-family: var(--font-editorial);
+  font-size: clamp(32px, 4vw, 40px);
+  font-weight: 400;
+  letter-spacing: -0.025em;
   line-height: 1.2;
   overflow-wrap: anywhere;
 }

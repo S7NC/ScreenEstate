@@ -137,7 +137,7 @@ function publish() {
     <header class="nip05-header">
       <div>
         <span class="nip05-optional">{{ t("optional") }}</span>
-        <h2 :id="`${id}-title`" class="nip05-title" tabindex="-1">{{ t("title") }}</h2>
+        <h2 :id="`${id}-title`" class="nip05-title">{{ t("title") }}</h2>
       </div>
       <button type="button" class="nip05-button nip05-skip" :disabled="busy" @click="emit('skip')">{{ t("skip") }}</button>
     </header>

@@ -146,10 +146,6 @@
   outline: 2px solid #000;
   outline-offset: 2px;
 }
-.nip05-title:focus {
-  outline: 2px solid #000;
-  outline-offset: 2px;
-}
 @media (max-width: 420px) {
   .nip05-setup {
     gap: 16px;

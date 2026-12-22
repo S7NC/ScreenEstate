@@ -61,7 +61,7 @@ impl Vault for Keyring {
                 .map_err(|_| fail("OS key store contains an invalid key"))?,
         );
         if keys.public_key().to_hex() != public_key {
-            return Err(fail("OS key store key does not match the account"));
+            return Err(fail("OS key store does not match the selected identity key"));
         }
         Ok(keys)
     }

@@ -143,9 +143,6 @@ async function advance(skipImage = false) {
       <p class="profile-setup-counter" role="status" aria-live="polite" aria-atomic="true">
         {{ profileSetupCopy(language, 'counter', { current: String(step + 1), total: String(screens.length) }) }}
       </p>
-      <div class="profile-setup-progress" aria-hidden="true">
-        <span v-for="(_, index) in screens" :key="index" :class="{ filled: index <= step }" />
-      </div>
       <h2 :id="`${id}-heading`">{{ copy(screen.heading) }}</h2>
       <p :id="`${id}-help`" class="profile-setup-help">{{ copy(screen.help) }}</p>
     </header>

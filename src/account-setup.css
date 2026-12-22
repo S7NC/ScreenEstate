@@ -2,8 +2,8 @@
   overflow: hidden;
   padding: 0;
   border-color: #dfe3dd;
-  border-radius: 12px;
-  box-shadow: 0 6px 24px #24312d05;
+  border-radius: 8px;
+  box-shadow: none;
 }
 .account-heading {
   display: flex;
@@ -22,11 +22,11 @@
 .import-modal .modal-heading h2,
 .scan-progress .scan-progress-heading h2 {
   color: #000;
-  font-family: inherit;
-  font-size: clamp(24px, 2.5vw, 30px);
-  font-weight: 650;
+  font-family: var(--font-editorial);
+  font-size: clamp(30px, 3vw, 38px);
+  font-weight: 400;
   line-height: 1.25;
-  letter-spacing: -0.75px;
+  letter-spacing: -0.025em;
 }
 .account-heading p {
   max-width: 70ch;
@@ -66,57 +66,6 @@
   min-width: 0;
   margin: 0;
   padding: 28px 32px;
-}
-.account-body .segmented {
-  display: inline-flex;
-  max-width: 100%;
-  margin: 0 0 24px;
-  border: 0;
-  border-bottom: 1px solid #e2e6df;
-  border-radius: 0;
-  background: none;
-  padding: 0;
-}
-.account-body .segmented button {
-  flex: none;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-  padding: 11px 16px;
-  font-size: 13px;
-  line-height: 1.5;
-}
-.account-body .segmented button.active {
-  border-bottom-color: #000;
-  background: none;
-  box-shadow: none;
-}
-.account-body .new-key-panel {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 24px;
-  padding: 24px;
-  border: 1px solid #e3e7df;
-  border-radius: 8px;
-  background: #fafbf8;
-}
-.identity-choice-copy {
-  min-width: 0;
-}
-.identity-choice-copy h3 {
-  font-size: 15px;
-  font-weight: 650;
-}
-.identity-choice-copy p {
-  max-width: 70ch;
-  margin-top: 8px;
-  color: #000;
-  font-size: 13px;
-  line-height: 1.65;
-}
-.account-body .new-key-panel > .button {
-  flex-shrink: 0;
 }
 .account-body .button,
 .profile-modal .modal-actions .button {
@@ -223,21 +172,12 @@
     grid-column: 2;
     justify-self: start;
   }
-  .account-body .new-key-panel {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 18px;
-    padding: 18px;
-  }
-  .account-body .new-key-panel > .button {
-    justify-content: space-between;
-  }
   .account-heading h2,
   .profile-modal .modal-heading h2,
   .connect-card .import-heading h2,
   .import-modal .modal-heading h2,
   .scan-progress .scan-progress-heading h2 {
-    font-size: 24px;
+    font-size: 30px;
   }
 }
 @media (max-width: 440px) {
@@ -255,13 +195,6 @@
   }
   .account-heading p {
     font-size: 13px;
-  }
-  .account-body .segmented {
-    display: flex;
-  }
-  .account-body .segmented button {
-    flex: 1;
-    padding: 10px;
   }
   .account-body .key-export {
     padding: 16px;

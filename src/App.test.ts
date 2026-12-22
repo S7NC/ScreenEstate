@@ -4,10 +4,13 @@ import App from "./App.vue";
 import PublishActivity from "./PublishActivity.vue";
 import * as api from "./api";
 import * as localAi from "./local-ai-api";
+import { translate } from "./i18n";
+import { profileSetupCopy } from "./profile-setup-copy";
 import {
   defaultSettings,
   type AppState,
   type Listing,
+  type Language,
   type PublishProgress,
   type PublishResponse,
   type ScanProgress,
@@ -15,7 +18,7 @@ import {
 
 vi.mock("./api", () => ({
   __v_isRef: false,
-  available: () => true,
+  available: vi.fn(),
   checkForUpdates: vi.fn(),
   state: vi.fn(),
   createIdentity: vi.fn(),
@@ -170,8 +173,8 @@ const button = (
   scope: VueWrapper | ReturnType<VueWrapper["find"]> = wrapper,
 ) => scope.findAll("button").find((b) => b.text() === text)!;
 const card = (id: string) => wrapper.find(`[data-listing-id="${id}"]`);
-async function open() {
-  wrapper = mount(App);
+async function open(attachTo?: HTMLElement) {
+  wrapper = mount(App, { attachTo });
   await flushPromises();
 }
 async function check(id: string, value = true) {
@@ -181,6 +184,8 @@ async function review() {
   await button(
     `Review selected (${wrapper.findAll(".listing-card.selected").length})`,
   ).trigger("click");
+  expect(wrapper.find('[role="dialog"] h2').text()).toBe("Your changes. Your decision.");
+  expect(wrapper.find(".workflow-steps").exists()).toBe(false);
 }
 async function profilePictureStep() {
   for (const name of ["name", "business", "website"]) {
@@ -193,6 +198,7 @@ async function beginScan() {
   await button("Sync website").trigger("click");
   const dialog = wrapper.find('[role="dialog"]');
   expect(dialog.find("h2").text()).toBe("Import Listing Scan");
+  expect(wrapper.find(".workflow-steps").exists()).toBe(false);
   await dialog.find('input[type="checkbox"]').setValue(true);
   await dialog.find("form").trigger("submit");
   await flushPromises();
@@ -210,7 +216,12 @@ function freshAccount() {
 beforeEach(() => {
   vi.resetAllMocks();
   data = fixture();
+  vi.mocked(api.available).mockReturnValue(true);
   vi.mocked(api.state).mockImplementation(async () => clone(data));
+  vi.mocked(api.createIdentity).mockImplementation(async () => {
+    data.identity = { publicKey: "c".repeat(64), npub: "npub-new-fixture", locked: false, keyExported: false };
+    return clone(data);
+  });
   vi.mocked(api.load).mockImplementation(async () => clone(data));
   vi.mocked(api.loadPreviews).mockImplementation(async () => clone(data));
   vi.mocked(api.onScanProgress).mockResolvedValue(() => {});
@@ -243,20 +254,30 @@ beforeEach(() => {
 
 describe("welcome and account setup", () => {
   it.each([ ["nl-BE", "nl"], ["fr-BE", "fr"], ["de-DE", "de"], ["en-GB", "en"] ])(
-    "suggests %s on first use without saving until Continue", async (locale, expected) => {
+    "suggests %s on first use without saving until Get started", async (locale, expected) => {
       freshAccount();
       data.languageChosen = false;
       data.settings.language = "nl";
       vi.spyOn(navigator, "languages", "get").mockReturnValue([locale!]);
       vi.spyOn(navigator, "language", "get").mockReturnValue(locale!);
       await open();
-      expect((wrapper.find(".welcome-language select").element as HTMLSelectElement).value).toBe(expected);
+      expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
+      expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe(expected);
+      expect(wrapper.findAll("select")).toHaveLength(1);
+      expect(wrapper.findAll(".language-picker option").map((option) => option.text()))
+        .toEqual(["English", "Nederlands", "Français", "Deutsch"]);
+      expect(wrapper.find(".welcome-language").exists()).toBe(false);
+      expect(wrapper.find(".welcome-actions button").text()).toBe(translate(expected as Language, "getStarted"));
       expect(document.documentElement.lang).toBe(expected);
       expect(api.saveSettings).not.toHaveBeenCalled();
+      expect(api.createIdentity).not.toHaveBeenCalled();
       await wrapper.find(".welcome-actions button").trigger("click");
       await flushPromises();
       expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith({ ...data.settings, language: expected });
       expect(data.languageChosen).toBe(true);
+      expect(api.createIdentity).toHaveBeenCalledOnce();
+      expect(vi.mocked(api.saveSettings).mock.invocationCallOrder[0])
+        .toBeLessThan(vi.mocked(api.createIdentity).mock.invocationCallOrder[0]!);
     },
   );
   it("keeps saved Dutch even when device preferences suggest French", async () => {
@@ -266,7 +287,7 @@ describe("welcome and account setup", () => {
     vi.spyOn(navigator, "languages", "get").mockReturnValue(["fr-BE"]);
     await open();
     expect(wrapper.find(".welcome-screen h1").text()).toBe("Welkom!");
-    expect((wrapper.find(".welcome-language select").element as HTMLSelectElement).value).toBe("nl");
+    expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe("nl");
     expect(api.saveSettings).not.toHaveBeenCalled();
   });
   it("allows a suggested language to be overridden and keeps that choice after a save failure", async () => {
@@ -275,41 +296,60 @@ describe("welcome and account setup", () => {
     vi.spyOn(navigator, "languages", "get").mockReturnValue(["fr-BE"]);
     vi.mocked(api.saveSettings).mockRejectedValueOnce(new Error("Offline"));
     await open();
-    await wrapper.find(".welcome-language select").setValue("de");
+    await wrapper.find(".language-picker").setValue("de");
     await wrapper.find(".welcome-actions button").trigger("click");
     await flushPromises();
-    expect((wrapper.find(".welcome-language select").element as HTMLSelectElement).value).toBe("de");
+    expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe("de");
     expect(data.languageChosen).toBe(false);
+    expect(api.createIdentity).not.toHaveBeenCalled();
     await wrapper.find(".welcome-actions button").trigger("click");
     await flushPromises();
     expect(data.settings.language).toBe("de");
     expect(data.languageChosen).toBe(true);
   });
-  it("persists the selected language before showing the full-page identity step", async () => {
+  it("persists the selected language before creating an identity and opening profile setup", async () => {
     freshAccount();
     let finish!: (state: AppState) => void;
     vi.mocked(api.saveSettings).mockReturnValue(new Promise((resolve) => { finish = resolve; }));
     await open();
     expect(wrapper.find(".welcome-screen h1").text()).toBe("Welcome!");
-    expect(wrapper.find(".topbar .language-picker").exists()).toBe(false);
+    expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
     expect(wrapper.find(".workflow-steps").exists()).toBe(false);
-    expect(wrapper.findAll(".welcome-language option").map((option) => option.text()))
+    expect(wrapper.find(".welcome-language").exists()).toBe(false);
+    expect(wrapper.findAll("select")).toHaveLength(1);
+    expect(wrapper.findAll(".language-picker option").map((option) => option.text()))
       .toEqual(["English", "Nederlands", "Français", "Deutsch"]);
-    await wrapper.find(".welcome-language select").setValue("fr");
+    await wrapper.find(".language-picker").setValue("fr");
     expect(wrapper.find(".welcome-screen h1").text()).toBe("Bienvenue !");
     await wrapper.find(".welcome-actions button").trigger("click");
     expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith({ ...data.settings, language: "fr" });
     expect(wrapper.find(".welcome-screen").exists()).toBe(true);
-    expect(wrapper.find(".welcome-language select").attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
+    expect(wrapper.find(".language-picker").attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".welcome-actions button").attributes("disabled")).toBeDefined();
+    expect(wrapper.find("button.header-login").attributes("disabled")).toBeDefined();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await wrapper.find("button.header-login").trigger("click");
+    expect(api.saveSettings).toHaveBeenCalledOnce();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
     data.settings.language = "fr";
+    data.languageChosen = true;
     finish(clone(data));
     await flushPromises();
     expect(wrapper.find(".welcome-screen").exists()).toBe(false);
-    expect(wrapper.find("main > .journey-progress > .workflow-setup").exists()).toBe(true);
-    expect(wrapper.find(".workflow-current").text()).toBe("Étape 1 sur 3");
-    expect(wrapper.find(".wizard-card .workflow-steps").exists()).toBe(false);
-    expect(wrapper.findAll(".workflow-list li")).toHaveLength(3);
-    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(wrapper.find(".profile-setup h2").text()).toBe(profileSetupCopy("fr", "nameHeading"));
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".profile-setup").exists()).toBe(true);
+    expect(api.createIdentity).toHaveBeenCalledOnce();
+    expect(vi.mocked(api.saveSettings).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.createIdentity).mock.invocationCallOrder[0]!);
+    expect(data.identity).toMatchObject({ publicKey: "c".repeat(64), keyExported: false });
+    expect(data.termsAccepted).toBe(false);
+    expect(data.onboarded).toBe(false);
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
     expect(api.saveProfile).not.toHaveBeenCalled();
   });
 
@@ -317,27 +357,31 @@ describe("welcome and account setup", () => {
     freshAccount();
     vi.mocked(api.saveSettings).mockRejectedValueOnce(new Error("Settings could not be saved"));
     await open();
-    await wrapper.find(".welcome-language select").setValue("de");
+    await wrapper.find(".language-picker").setValue("de");
     await wrapper.find(".welcome-actions button").trigger("click");
     await flushPromises();
     expect(wrapper.find('[role="alert"]').text()).toContain("Settings could not be saved");
     expect(wrapper.find(".welcome-screen h1").text()).toBe("Willkommen!");
-    expect((wrapper.find(".welcome-language select").element as HTMLSelectElement).value).toBe("de");
+    expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe("de");
     expect(wrapper.find(".wizard-card").exists()).toBe(false);
+    expect(data.identity.publicKey).toBeNull();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+    expect(wrapper.find(".welcome-actions button").attributes("disabled")).toBeUndefined();
     await wrapper.find(".welcome-actions button").trigger("click");
     await flushPromises();
     expect(api.saveSettings).toHaveBeenCalledTimes(2);
     expect(data.settings.language).toBe("de");
-    expect(wrapper.find(".workflow-current").text()).toBe("Schritt 1 von 3");
+    expect(wrapper.find(".profile-setup h2").text()).toBe(profileSetupCopy("de", "nameHeading"));
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect(api.createIdentity).toHaveBeenCalledOnce();
+    expect(vi.mocked(api.saveSettings).mock.invocationCallOrder[1])
+      .toBeLessThan(vi.mocked(api.createIdentity).mock.invocationCallOrder[0]!);
     expect(api.publish).not.toHaveBeenCalled();
   });
 
-  it("keeps account choices local and requires profile review, key backup and every consent before approval", async () => {
+  it("creates locally from Get started and requires profile review, key backup and every consent before approval", async () => {
     freshAccount();
-    vi.mocked(api.createIdentity).mockImplementation(async () => {
-      data.identity = { publicKey: "a".repeat(64), npub: "npub-fixture", locked: false, keyExported: false };
-      return clone(data);
-    });
     vi.mocked(api.exportKey).mockImplementation(async () => {
       data.identity.keyExported = true;
       return true;
@@ -352,30 +396,23 @@ describe("welcome and account setup", () => {
     expect(api.saveSettings).not.toHaveBeenCalled();
     expect(api.createIdentity).not.toHaveBeenCalled();
     expect(api.login).not.toHaveBeenCalled();
-    await button("Continue").trigger("click");
+    expect(wrapper.find(".welcome-actions button").text()).toBe("Get started");
+    await wrapper.find(".welcome-actions button").trigger("click");
     await flushPromises();
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 1 of 3");
-    expect(wrapper.findAll(".workflow-name").map((item) => item.text()))
-      .toEqual(["Account", "Public profile", "Review & publish"]);
-    expect(wrapper.find(".account-heading h2").text()).toBe("Create your account");
-    expect(wrapper.findAll(".segmented button").map((item) => item.text()))
-      .toEqual(["New account", "Use an existing key"]);
-    expect(button("New account").attributes("aria-pressed")).toBe("true");
-    await button("Use an existing key").trigger("click");
-    expect(button("Use an existing key").attributes("aria-pressed")).toBe("true");
-    expect(wrapper.find('textarea[name="secret"]').attributes("required")).toBeDefined();
-    expect(button("Log in").exists()).toBe(true);
-    await button("New account").trigger("click");
+    expect(wrapper.find(".profile-setup-counter").text()).toBe("Profile 1 of 4");
+    expect(wrapper.find(".profile-setup-progress").exists()).toBe(false);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".segmented").exists()).toBe(false);
+    expect(wrapper.find(".new-key-panel").exists()).toBe(false);
     expect(wrapper.find('textarea[name="secret"]').exists()).toBe(false);
-    expect(wrapper.find(".new-key-panel button").text()).toBe("Create account");
-    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(wrapper.find("button.header-login").exists()).toBe(false);
     expect(api.login).not.toHaveBeenCalled();
     expect(api.saveProfile).not.toHaveBeenCalled();
     expect(api.saveSettings).toHaveBeenCalledOnce();
-    await wrapper.find(".new-key-panel button").trigger("click");
-    await flushPromises();
     expect(api.createIdentity).toHaveBeenCalledOnce();
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 3");
+    expect(data.termsAccepted).toBe(false);
+    expect(data.identity.keyExported).toBe(false);
+    expect(api.exportKey).not.toHaveBeenCalled();
     expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
     for (const name of ["name", "business"]) {
       const input = wrapper.find(`input[name="${name}"]`);
@@ -396,7 +433,8 @@ describe("welcome and account setup", () => {
     expect(api.saveProfile).not.toHaveBeenCalled();
     await button("Skip image").trigger("click");
     expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
+    expect(wrapper.find(".profile-setup").exists()).toBe(false);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.findAll('.terms input[type="checkbox"]')).toHaveLength(3);
     const approve = button("Publish brokerage profile");
     expect(approve.attributes("disabled")).toBeDefined();
@@ -428,26 +466,343 @@ describe("welcome and account setup", () => {
     expect(api.publish).not.toHaveBeenCalled();
   });
 
-  it("logs in with an existing key only on submission and clears the secret fields", async () => {
+  it("keeps creation failures on welcome and creates a single identity on explicit retry", async () => {
     freshAccount();
+    vi.mocked(api.createIdentity).mockRejectedValueOnce(new Error("Identity could not be created"));
+    await open();
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    expect(api.saveSettings).toHaveBeenCalledOnce();
+    expect(api.createIdentity).toHaveBeenCalledOnce();
+    expect(data.identity.publicKey).toBeNull();
+    expect(wrapper.find(".welcome-screen").exists()).toBe(true);
+    expect(wrapper.find('[role="alert"]').text()).toContain("Identity could not be created");
+    expect(wrapper.find(".profile-setup").exists()).toBe(false);
+    expect(wrapper.find(".welcome-actions button").text()).toBe("Get started");
+    expect(wrapper.find(".welcome-actions button").attributes("disabled")).toBeUndefined();
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    expect(api.saveSettings).toHaveBeenCalledTimes(2);
+    expect(api.createIdentity).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(api.saveSettings).mock.invocationCallOrder[1])
+      .toBeLessThan(vi.mocked(api.createIdentity).mock.invocationCallOrder[1]!);
+    expect(wrapper.find(".profile-setup").exists()).toBe(true);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(data.identity.keyExported).toBe(false);
+    expect(data.termsAccepted).toBe(false);
+    expect(api.login).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("retries failed initialization before starting, preserving an existing key: %s", async (existing) => {
+    if (!existing) freshAccount();
+    else data.onboarded = false;
+    data.settings.language = "nl";
+    data.settings.profileRelayUrl = "wss://profiles.example.org";
+    const savedSettings = clone(data.settings);
+    vi.mocked(api.state).mockRejectedValueOnce(new Error("State unavailable"))
+      .mockRejectedValueOnce(new Error("State still unavailable"));
+    await open();
+    expect(api.state).toHaveBeenCalledTimes(2);
+    expect(wrapper.find('[role="alert"]').text()).toContain("State unavailable");
+    expect(wrapper.find(".welcome-actions button").attributes("disabled")).toBeUndefined();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    expect(api.state).toHaveBeenCalledTimes(3);
+    expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith(savedSettings);
+    expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe("nl");
+    expect(wrapper.find(".profile-setup").exists()).toBe(true);
+    expect(api.createIdentity).toHaveBeenCalledTimes(existing ? 0 : 1);
+    if (existing) expect((wrapper.find('input[name="name"]').element as HTMLInputElement).value).toBe("Broker");
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("preserves an explicit language choice while retrying initialization", async () => {
+    freshAccount();
+    data.settings.language = "nl";
+    vi.mocked(api.state).mockRejectedValueOnce(new Error("State unavailable"))
+      .mockRejectedValueOnce(new Error("State still unavailable"));
+    await open();
+    await wrapper.find(".language-picker").setValue("fr");
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith({ ...data.settings, language: "fr" });
+    expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe("fr");
+    expect(api.createIdentity).toHaveBeenCalledOnce();
+  });
+
+  it("returns from the first profile field to welcome and repeatedly resumes the same draft and identity", async () => {
+    freshAccount();
+    await open();
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    const identity = clone(data.identity);
+    const fields = [["name", "Draft broker"], ["business", "Draft agency"], ["website", "https://draft.agency.be"]];
+    for (const [name, value] of fields) {
+      await wrapper.find(`.profile-setup input[name="${name}"]`).setValue(value);
+      await wrapper.find(".profile-setup").trigger("submit");
+    }
+    for (let i = 0; i < 4; i++) await wrapper.find(".profile-setup-back").trigger("click");
+    expect(wrapper.find(".welcome-screen").exists()).toBe(true);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
+    expect(wrapper.find("button.header-login").exists()).toBe(false);
+    expect(wrapper.find(".welcome-actions button").text()).toBe("Continue");
+    expect(data.identity).toEqual(identity);
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    for (const [name, value] of fields) {
+      expect((wrapper.find(`.profile-setup input[name="${name}"]`).element as HTMLInputElement).value).toBe(value);
+      await wrapper.find(".profile-setup").trigger("submit");
+    }
+    for (let i = 0; i < 4; i++) await wrapper.find(".profile-setup-back").trigger("click");
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    expect((wrapper.find('.profile-setup input[name="name"]').element as HTMLInputElement).value).toBe("Draft broker");
+    expect(api.saveSettings).toHaveBeenCalledTimes(3);
+    expect(api.createIdentity).toHaveBeenCalledOnce();
+    expect(data.identity).toEqual(identity);
+    expect(api.login).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(data.termsAccepted).toBe(false);
+  });
+
+  it("keeps the header language selector visible and login disabled while initial state loads", async () => {
+    freshAccount();
+    let finish!: (state: AppState) => void;
+    vi.mocked(api.state).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
+    await open();
+    expect(wrapper.find(".welcome-screen").exists()).toBe(true);
+    expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
+    expect(wrapper.findAll("select")).toHaveLength(1);
+    expect(wrapper.find(".welcome-language").exists()).toBe(false);
+    expect(wrapper.find("button.header-login").attributes("disabled")).toBeDefined();
+    await wrapper.find("button.header-login").trigger("click");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    finish(clone(data));
+    await flushPromises();
+    expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
+    expect(wrapper.find("button.header-login").attributes("disabled")).toBeUndefined();
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it("disables login and Get started when the native API is unavailable", async () => {
+    freshAccount();
+    vi.mocked(api.available).mockReturnValue(false);
+    await open();
+    expect(wrapper.find(".topbar .language-picker").isVisible()).toBe(true);
+    expect(wrapper.find("button.header-login").text()).toBe("Log in");
+    expect(wrapper.find("button.header-login").attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".welcome-actions button").attributes("disabled")).toBeDefined();
+    await wrapper.find("button.header-login").trigger("click");
+    await wrapper.find(".welcome-actions button").trigger("click");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it.each(["en", "nl", "fr", "de"] as const)("opens login from the localized %s header without saving or creating anything", async (language) => {
+    freshAccount();
+    await open();
+    await wrapper.find(".language-picker").setValue(language);
+    const before = clone(data);
+    expect(wrapper.find("button.header-login").text()).toBe(translate(language, "login"));
+    expect(wrapper.find(".welcome-actions button").text()).toBe(translate(language, "getStarted"));
+    await wrapper.find("button.header-login").trigger("click");
+    const dialog = wrapper.find('[role="dialog"]');
+    expect(dialog.exists()).toBe(true);
+    if (language === "en") expect(dialog.find("h2").text()).toBe("Use an existing identity key");
+    expect(dialog.find('textarea[name="secret"]').attributes("required")).toBeDefined();
+    expect(dialog.find('input[name="passphrase"]').attributes("type")).toBe("password");
+    expect(dialog.find('input[name="passphrase"]').attributes("required")).toBeUndefined();
+    expect(button(translate(language, "login"), dialog).exists()).toBe(true);
+    expect(wrapper.find(".welcome-screen").exists()).toBe(true);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".segmented").exists()).toBe(false);
+    expect(wrapper.find(".new-key-panel").exists()).toBe(false);
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(data).toEqual(before);
+  });
+
+  it.each(["Close", "Cancel", "Escape"])("clears both login fields on %s without effects", async (dismiss) => {
+    freshAccount();
+    await open();
+    await wrapper.find("button.header-login").trigger("click");
+    const dialog = wrapper.find('[role="dialog"]');
+    await dialog.find('textarea[name="secret"]').setValue("fixture-secret-not-a-real-key");
+    await dialog.find('input[name="passphrase"]').setValue("fixture-passphrase");
+    if (dismiss === "Escape") document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    else if (dismiss === "Close") await dialog.find('button[aria-label="Close"]').trigger("click");
+    else await button("Cancel", dialog).trigger("click");
+    await flushPromises();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    await wrapper.find("button.header-login").trigger("click");
+    expect((wrapper.find('textarea[name="secret"]').element as HTMLTextAreaElement).value).toBe("");
+    expect((wrapper.find('input[name="passphrase"]').element as HTMLInputElement).value).toBe("");
+    expect(api.saveSettings).not.toHaveBeenCalled();
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it("clears submitted login fields and persists the selected language before calling login", async () => {
+    freshAccount();
+    let finish!: (state: AppState) => void;
+    vi.mocked(api.saveSettings).mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     vi.mocked(api.login).mockImplementation(async () => {
       data.identity = { publicKey: "b".repeat(64), npub: "npub-existing-fixture", locked: false, keyExported: true };
       return clone(data);
     });
     await open();
-    await button("Continue").trigger("click");
-    await flushPromises();
-    await button("Use an existing key").trigger("click");
+    await wrapper.find(".language-picker").setValue("fr");
+    await wrapper.find("button.header-login").trigger("click");
     await wrapper.find('textarea[name="secret"]').setValue("fixture-secret-not-a-real-key");
     await wrapper.find('input[name="passphrase"]').setValue("fixture-passphrase");
     expect(api.login).not.toHaveBeenCalled();
-    await wrapper.find(".wizard-card form").trigger("submit");
-    await flushPromises();
-    expect(api.login).toHaveBeenCalledExactlyOnceWith("fixture-secret-not-a-real-key", "fixture-passphrase");
-    expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
-    await button("Back").trigger("click");
+    await wrapper.find('[role="dialog"] form').trigger("submit");
+    expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith({ ...data.settings, language: "fr" });
+    expect(api.login).not.toHaveBeenCalled();
     expect((wrapper.find('textarea[name="secret"]').element as HTMLTextAreaElement).value).toBe("");
     expect((wrapper.find('input[name="passphrase"]').element as HTMLInputElement).value).toBe("");
+    expect(button(translate("fr", "login"), wrapper.find('[role="dialog"]')).attributes("disabled")).toBeDefined();
+    data.settings.language = "fr";
+    data.languageChosen = true;
+    finish(clone(data));
+    await flushPromises();
+    expect(api.login).toHaveBeenCalledExactlyOnceWith("fixture-secret-not-a-real-key", "fixture-passphrase");
+    expect(vi.mocked(api.saveSettings).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.login).mock.invocationCallOrder[0]!);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find(".welcome-screen").exists()).toBe(false);
+    expect(wrapper.find(".profile-setup").exists()).toBe(true);
+    expect(wrapper.find(".profile-setup h2").text()).toBe(profileSetupCopy("fr", "nameHeading"));
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect((wrapper.find(".language-picker").element as HTMLSelectElement).value).toBe("fr");
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it.each(["settings", "login"] as const)("keeps %s failures inline in login, clears secrets and permits an explicit retry", async (failure) => {
+    freshAccount();
+    vi.mocked(api.login).mockImplementation(async () => {
+      data.identity = { publicKey: "b".repeat(64), npub: "npub-existing-fixture", locked: false, keyExported: true };
+      return clone(data);
+    });
+    if (failure === "settings") vi.mocked(api.saveSettings).mockRejectedValueOnce(new Error("Settings unavailable"));
+    else vi.mocked(api.login).mockRejectedValueOnce(new Error("Identity login failed"));
+    await open();
+    await wrapper.find("button.header-login").trigger("click");
+    const dialog = wrapper.find('[role="dialog"]');
+    await dialog.find('textarea[name="secret"]').setValue("fixture-secret-not-a-real-key");
+    await dialog.find('input[name="passphrase"]').setValue("fixture-passphrase");
+    await dialog.find("form").trigger("submit");
+    await flushPromises();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(true);
+    expect(dialog.find('[role="alert"]').text()).toContain(failure === "settings" ? "Settings unavailable" : "Identity login failed");
+    expect((dialog.find('textarea[name="secret"]').element as HTMLTextAreaElement).value).toBe("");
+    expect((dialog.find('input[name="passphrase"]').element as HTMLInputElement).value).toBe("");
+    expect(button("Log in", dialog).attributes("disabled")).toBeUndefined();
+    if (failure === "settings") expect(api.login).not.toHaveBeenCalled();
+    else expect(api.login).toHaveBeenCalledExactlyOnceWith("fixture-secret-not-a-real-key", "fixture-passphrase");
+    expect(data.identity.publicKey).toBeNull();
+    await dialog.find('textarea[name="secret"]').setValue("fixture-retry-secret");
+    await dialog.find("form").trigger("submit");
+    await flushPromises();
+    expect(api.saveSettings).toHaveBeenCalledTimes(2);
+    expect(api.login).toHaveBeenCalledTimes(failure === "settings" ? 1 : 2);
+    expect(api.login).toHaveBeenLastCalledWith("fixture-retry-secret", "");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false);
+    expect(wrapper.find(".profile-setup").exists()).toBe(true);
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "completed account", onboarded: true, termsAccepted: true, pending: false, target: "listings" },
+    { label: "unfinished profile", onboarded: false, termsAccepted: false, pending: false, target: "profile" },
+    { label: "missing terms", onboarded: true, termsAccepted: false, pending: false, target: "profile" },
+    { label: "accepted terms without pending delivery", onboarded: false, termsAccepted: true, pending: false, target: "profile" },
+    { label: "pending profile delivery", onboarded: false, termsAccepted: true, pending: true, target: "review" },
+    { label: "pending delivery without terms", onboarded: false, termsAccepted: false, pending: true, target: "profile" },
+  ])("routes a submitted login for $label to $target without automatic publication", async ({ onboarded, termsAccepted, pending, target }) => {
+    const account = fixture();
+    account.identity = { publicKey: "b".repeat(64), npub: "npub-existing-fixture", locked: false, keyExported: true };
+    account.onboarded = onboarded;
+    account.termsAccepted = termsAccepted;
+    if (pending) account.deliveries = [{ id: "pending-profile", kind: "profile", title: "Broker profile", status: "pending-images", eventId: "pending-profile", error: "Image upload pending" }];
+    freshAccount();
+    vi.mocked(api.login).mockImplementation(async () => { data = clone(account); return clone(data); });
+    await open();
+    await wrapper.find("button.header-login").trigger("click");
+    await wrapper.find('textarea[name="secret"]').setValue("fixture-secret-not-a-real-key");
+    await wrapper.find('[role="dialog"] form').trigger("submit");
+    await flushPromises();
+    expect(api.saveSettings).toHaveBeenCalledExactlyOnceWith(account.settings);
+    expect(api.login).toHaveBeenCalledExactlyOnceWith("fixture-secret-not-a-real-key", "");
+    expect(vi.mocked(api.saveSettings).mock.invocationCallOrder[0])
+      .toBeLessThan(vi.mocked(api.login).mock.invocationCallOrder[0]!);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find("button.header-login").exists()).toBe(false);
+    expect(wrapper.find(".welcome-screen").exists()).toBe(false);
+    expect(wrapper.find(".portfolio").exists()).toBe(target === "listings");
+    expect(wrapper.find(".profile-setup").exists()).toBe(target === "profile");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    if (target === "listings") expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    else {
+      expect(wrapper.find(target === "review" ? ".account-heading h2" : ".profile-setup h2").text())
+        .toBe(target === "review" ? "Review & publish" : "Start with your name.");
+      if (target === "profile") expect((wrapper.find('input[name="name"]').element as HTMLInputElement).value).toBe("Broker");
+      else expect(wrapper.find(".inline-warning").text()).toContain("Image upload pending");
+    }
+    expect(api.createIdentity).not.toHaveBeenCalled();
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.exportKey).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.retry).not.toHaveBeenCalled();
+    expect(api.scan).not.toHaveBeenCalled();
+    expect(data.termsAccepted).toBe(termsAccepted);
+  });
+
+  it.each([false, true])("reconciles an activated identity after login response failure, completed: %s", async (completed) => {
+    const identity = fixture();
+    identity.onboarded = completed;
+    identity.termsAccepted = completed;
+    freshAccount();
+    vi.mocked(api.login).mockImplementation(async () => {
+      data = clone(identity);
+      throw new Error("Login response unavailable");
+    });
+    await open();
+    await wrapper.find("button.header-login").trigger("click");
+    await wrapper.find('textarea[name="secret"]').setValue("fixture-secret-not-a-real-key");
+    await wrapper.find('[role="dialog"] form').trigger("submit");
+    await flushPromises();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find("button.header-login").exists()).toBe(false);
+    expect(wrapper.find('[role="alert"]').text()).toContain("Login response unavailable");
+    expect(wrapper.find(".portfolio").exists()).toBe(completed);
+    if (!completed) expect((wrapper.find('input[name="name"]').element as HTMLInputElement).value).toBe("Broker");
+    expect(api.login).toHaveBeenCalledOnce();
     expect(api.createIdentity).not.toHaveBeenCalled();
     expect(api.saveProfile).not.toHaveBeenCalled();
     expect(api.publish).not.toHaveBeenCalled();
@@ -459,10 +814,10 @@ describe("welcome and account setup", () => {
     expect(wrapper.find(".topbar .wordmark").exists()).toBe(true);
     expect(wrapper.find(".topbar .business-label").text()).toBe("Agency");
     expect(wrapper.find(".topbar .language-picker").exists()).toBe(true);
-    expect(wrapper.find("main > .journey-progress > .workflow-steps .workflow-current").text()).toBe("Step 2 of 4");
-    expect(wrapper.find(".portfolio .workflow-steps").exists()).toBe(false);
+    expect(wrapper.find("button.header-login").exists()).toBe(false);
+    expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".verification-badge").text()).toBe("NIP-05: Skipped / not verified");
-    expect(wrapper.findAll(".workflow-list li")[3]!.classes()).toContain("skipped");
     expect(api.saveSettings).not.toHaveBeenCalled();
   });
 
@@ -470,10 +825,145 @@ describe("welcome and account setup", () => {
     data.onboarded = false;
     await open();
     expect(wrapper.find(".welcome-screen").exists()).toBe(false);
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 3");
+    expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect((wrapper.find('input[name="name"]').element as HTMLInputElement).value).toBe("Broker");
     expect(api.createIdentity).not.toHaveBeenCalled();
     expect(api.saveSettings).not.toHaveBeenCalled();
+  });
+});
+
+describe("page heading and focus contracts", () => {
+  let host: HTMLElement;
+  beforeEach(() => {
+    host = document.createElement("div");
+    document.body.append(host);
+  });
+  afterEach(() => {
+    if (wrapper?.exists()) wrapper.unmount();
+    host.remove();
+  });
+
+  function expectPageHeading(selector: string, text: string) {
+    expect(wrapper.find(selector).text()).toBe(text);
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".profile-setup-progress").exists()).toBe(false);
+    const headings = wrapper.findAll("main h1, main h2, main h3, main h4, main h5, main h6");
+    expect(headings.length).toBeGreaterThan(0);
+    for (const heading of headings) {
+      expect(heading.attributes("tabindex")).toBeUndefined();
+      expect(heading.attributes("autofocus")).toBeUndefined();
+      expect(document.activeElement).not.toBe(heading.element);
+    }
+  }
+
+  it("never focuses or makes welcome and onboarding headings focusable, while keeping field autofocus and text counters", async () => {
+    freshAccount();
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    await open(host);
+    expectPageHeading(".welcome-screen h1", "Welcome!");
+    await wrapper.find(".welcome-actions button").trigger("click");
+    await flushPromises();
+    const fields = [
+      ["name", "Fixture broker", "Start with your name."],
+      ["business", "Fixture agency", "Your business, by name."],
+      ["website", "agency.be", "A place to find you."],
+    ] as const;
+    for (const [index, [name, value, heading]] of fields.entries()) {
+      expectPageHeading(".profile-setup h2", heading);
+      expect(wrapper.find(".profile-setup-counter").text()).toBe(`Profile ${index + 1} of 4`);
+      const input = wrapper.find(`.profile-setup input[name="${name}"]`);
+      expect(document.activeElement).toBe(input.element);
+      await input.setValue(value);
+      await wrapper.find(".profile-setup").trigger("submit");
+      await flushPromises();
+    }
+    expectPageHeading(".profile-setup h2", "Give it a familiar face.");
+    const counter = wrapper.find(".profile-setup-counter");
+    expect(counter.text()).toBe("Profile 4 of 4");
+    expect(counter.attributes()).toMatchObject({ role: "status", "aria-live": "polite", "aria-atomic": "true" });
+    expect(document.activeElement).toBe(wrapper.find(".profile-fields .picture-actions button:not(:disabled)").element);
+    await button("Skip image").trigger("click");
+    await flushPromises();
+    expectPageHeading(".account-heading h2", "Review & publish");
+    await button("Back").trigger("click");
+    await flushPromises();
+    expectPageHeading(".profile-setup h2", "Start with your name.");
+    expect(document.activeElement).toBe(wrapper.find('.profile-setup input[name="name"]').element);
+    await wrapper.find(".profile-setup-back").trigger("click");
+    await flushPromises();
+    expectPageHeading(".welcome-screen h1", "Welcome!");
+    expect(focus.mock.contexts.some((element) => element instanceof HTMLHeadingElement)).toBe(false);
+    expect(api.saveProfile).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("never focuses or makes listings and domain headings focusable when entering or leaving optional verification", async () => {
+    const focus = vi.spyOn(HTMLElement.prototype, "focus");
+    await open(host);
+    expectPageHeading(".portfolio-heading h1", "Your listings.");
+    await wrapper.find(".verification-badge").trigger("click");
+    await flushPromises();
+    expectPageHeading(".verification-card h2", "Link your domain to your public key");
+    await button("Skip for now").trigger("click");
+    await flushPromises();
+    expectPageHeading(".portfolio-heading h1", "Your listings.");
+    expect(wrapper.find(".verification-badge").text()).toBe("NIP-05: Skipped / not verified");
+    expect(focus.mock.contexts.some((element) => element instanceof HTMLHeadingElement)).toBe(false);
+    expect(api.checkNip05).not.toHaveBeenCalled();
+    expect(api.publishNip05).not.toHaveBeenCalled();
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("keeps focus on listing filters and exposes their selected state through aria-pressed", async () => {
+    await open(host);
+    const filters = wrapper.findAll(".tabs button");
+    expect(filters.map((filter) => filter.attributes("aria-pressed"))).toEqual(["true", "false"]);
+    for (const index of [1, 0, 1]) {
+      const filter = filters[index]!;
+      (filter.element as HTMLButtonElement).focus();
+      await filter.trigger("click");
+      await flushPromises();
+      expect(document.activeElement).toBe(filter.element);
+      expect(filters.map((item) => item.attributes("aria-pressed")))
+        .toEqual(filters.map((_, position) => String(position === index)));
+      expect(wrapper.findAll(".listing-card")).toHaveLength(index === 0 ? 3 : 2);
+      expectPageHeading(".portfolio-heading h1", "Your listings.");
+    }
+    expect(api.publish).not.toHaveBeenCalled();
+  });
+
+  it("preserves login form autofocus, the dialog focus trap and focus restoration", async () => {
+    freshAccount();
+    await open(host);
+    const opener = wrapper.find("button.header-login");
+    (opener.element as HTMLButtonElement).focus();
+    await opener.trigger("click");
+    await flushPromises();
+    const dialog = wrapper.find('[role="dialog"]');
+    expect(dialog.find("h2").text()).toBe("Use an existing identity key");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
+    const secret = dialog.find('textarea[name="secret"]');
+    expect(secret.attributes("autofocus")).toBeDefined();
+    expect(document.activeElement).toBe(secret.element);
+    const controls = dialog.findAll("button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), summary");
+    // jsdom has no layout; make the dialog controls visible to the focus trap.
+    for (const control of controls) {
+      vi.spyOn(control.element, "getClientRects").mockReturnValue({ length: 1 } as DOMRectList);
+    }
+    const first = controls[0]!.element as HTMLElement;
+    const last = controls.at(-1)!.element as HTMLElement;
+    last.focus();
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", cancelable: true }));
+    expect(document.activeElement).toBe(first);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, cancelable: true }));
+    expect(document.activeElement).toBe(last);
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(document.activeElement).toBe(opener.element);
+    expectPageHeading(".welcome-screen h1", "Welcome!");
   });
 });
 
@@ -490,11 +980,13 @@ describe("optional domain identity after first publishing", () => {
     await beginScan();
     expect(wrapper.find(".verification-card").exists()).toBe(false);
     expect(wrapper.find(".portfolio").exists()).toBe(true);
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(api.publish).not.toHaveBeenCalled();
     await check("extra");
     await review();
-    expect(wrapper.find('.modal .workflow-current').text()).toBe("Step 3 of 4");
+    expect(wrapper.find('[role="dialog"] h2').text()).toBe("Your changes. Your decision.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     await button("Approve & publish", wrapper.find('[role="dialog"]')).trigger("click");
     await flushPromises();
     expect(button("Connect your domain (optional)").exists()).toBe(true);
@@ -504,8 +996,9 @@ describe("optional domain identity after first publishing", () => {
     await button("Brokerage profile").trigger("click");
     await wrapper.find(".modal .verification-badge").trigger("click");
     expect(wrapper.find(".verification-card").exists()).toBe(true);
-    expect(wrapper.find("main > .journey-progress .workflow-current").text()).toBe("Step 4 of 4");
-    expect(wrapper.find(".verification-card .workflow-steps").exists()).toBe(false);
+    expect(wrapper.find(".verification-card h2").text()).toBe("Link your domain to your public key");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(api.publish).toHaveBeenCalledExactlyOnceWith([{ id: "extra-update", revision: "extra-revision" }], expect.any(String));
     expect(api.saveProfile).not.toHaveBeenCalled();
     expect(api.publishNip05).not.toHaveBeenCalled();
@@ -549,7 +1042,8 @@ describe("optional domain identity after first publishing", () => {
     await flushPromises();
     expect(api.skipNip05).toHaveBeenCalledOnce();
     expect(wrapper.find(".verification-badge").text()).toContain("Skipped / not verified");
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(card("one").classes()).toContain("selected");
     expect(data.changes.map(({ id }) => id)).toEqual(["one", "two"]);
     expect(data.listings[0]!.images).toHaveLength(2);
@@ -1601,13 +2095,14 @@ describe("Publish all integration", () => {
     },
   );
 
-  it("offers optional domain setup only after a successful explicit publication and enters workflow step 4", async () => {
+  it("offers the domain identity screen only after a successful explicit publication", async () => {
     data.nip05.setup = "not-started";
     vi.mocked(api.scan).mockImplementation(async () => clone(data));
     await open();
     await beginScan();
     expect(wrapper.find(".verification-card").exists()).toBe(false);
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(api.publish).not.toHaveBeenCalled();
     expect(api.onPublishProgress).not.toHaveBeenCalled();
     await button("Publish all 2 listings").trigger("click");
@@ -1617,7 +2112,9 @@ describe("Publish all integration", () => {
     await button("Connect your domain (optional)").trigger("click");
     expect(wrapper.find(".publish-activity").exists()).toBe(false);
     expect(wrapper.find(".verification-card").exists()).toBe(true);
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 4 of 4");
+    expect(wrapper.find(".verification-card h2").text()).toBe("Link your domain to your public key");
+    expect(wrapper.find('[role="dialog"]').exists()).toBe(false);
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(api.checkNip05).not.toHaveBeenCalled();
     expect(api.publishNip05).not.toHaveBeenCalled();
     expect(api.skipNip05).not.toHaveBeenCalled();
@@ -1642,7 +2139,8 @@ describe("Publish all integration", () => {
     await flushPromises();
     expect(api.load).toHaveBeenCalledOnce();
     expect(wrapper.find(".portfolio").exists()).toBe(true);
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".verification-card").exists()).toBe(false);
     expect(api.scan).not.toHaveBeenCalled();
     expect(api.publish).not.toHaveBeenCalled();
@@ -1663,7 +2161,8 @@ describe("Publish all integration", () => {
     await beginScan();
     expect(wrapper.find(".portfolio").exists()).toBe(true);
     expect(wrapper.find(".verification-card").exists()).toBe(false);
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 2 of 4");
+    expect(wrapper.find(".portfolio-heading h1").text()).toBe("Your listings.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".publication-readiness").text()).toContain("2 ready to publish");
     expect(wrapper.find(".publication-scan-warning").text()).toContain("scan is incomplete");
     expect(button("Publish all 2 listings").attributes("disabled")).toBeUndefined();
@@ -2241,7 +2740,8 @@ describe("profile image approval", () => {
     await profilePictureStep();
     await choosePicture();
     await wrapper.find(".profile-setup").trigger("submit");
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
+    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(api.saveProfile).not.toHaveBeenCalled();
     await button("Back").trigger("click");
     await profilePictureStep();
@@ -2284,7 +2784,8 @@ describe("profile image approval", () => {
     await choosePicture();
     await button("Skip image").trigger("click");
     expect(api.saveProfile).not.toHaveBeenCalled();
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
+    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     await button("Back").trigger("click");
     await profilePictureStep();
     expect(wrapper.find(".picture-preview").exists()).toBe(false);
@@ -2356,7 +2857,8 @@ describe("profile image approval", () => {
     data.termsAccepted = true;
     data.deliveries = [{ id: "pending-avatar", kind: "profile", title: "Broker profile", status: "pending-images", error: "Image server refused the upload", eventId: "pending-avatar" }];
     await open();
-    expect(wrapper.find(".workflow-current").text()).toBe("Step 3 of 3");
+    expect(wrapper.find(".account-heading h2").text()).toBe("Review & publish");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".inline-warning").text()).toContain("Image server refused");
     expect(button("Retry approved profile").exists()).toBe(true);
     expect(wrapper.find(".portfolio").exists()).toBe(false);
@@ -2415,7 +2917,8 @@ describe("truthful profile delivery results", () => {
     data.onboarded = false;
     data.termsAccepted = false;
     await open();
-    expect(wrapper.find('.workflow-setup [aria-current="step"]').text()).toContain("Public profile");
+    expect(wrapper.find(".profile-setup h2").text()).toBe("Start with your name.");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     await profilePictureStep();
     await button("Skip image").trigger("click");
     for (const input of wrapper.findAll('.terms input[type="checkbox"]'))
@@ -2443,7 +2946,8 @@ describe("truthful profile delivery results", () => {
     await flushPromises();
     expect(api.retry).toHaveBeenCalledExactlyOnceWith(["profile-event"]);
     expect(api.saveProfile).toHaveBeenCalledOnce();
-    expect(wrapper.find('.workflow-steps [aria-current="step"]').text()).toContain("Connect");
+    expect(wrapper.find(".connect-card h2").text()).toBe("Import Listing Scan");
+    expect(wrapper.find(".workflow-steps").exists()).toBe(false);
     expect(wrapper.find(".connect-card").exists()).toBe(true);
   });
   it("shows a rejected signup reason without automatically retrying or claiming success", async () => {

@@ -79,7 +79,7 @@ describe("optional NIP-05 setup", () => {
     state.profile!.businessName = "L'Étude & Co";
     const wrapper = open(state);
     expect(wrapper.get("input").element.value).toBe("l-etude-co@agency.be");
-    expect(wrapper.get("h2").attributes("tabindex")).toBe("-1");
+    expect(wrapper.get("h2").attributes("tabindex")).toBeUndefined();
     expect(wrapper.attributes("aria-labelledby")).toBe(wrapper.get("h2").attributes("id"));
     expect(wrapper.get(".nip05-optional").text()).toBe("Optional");
     expect(wrapper.text()).toContain("not personal, business or legal verification");

@@ -7,7 +7,6 @@ import ProfileSetup from "./ProfileSetup.vue";
 import PublishActivity from "./PublishActivity.vue";
 import ListingEditor from "./ListingEditor.vue";
 import ScanActivity from "./ScanProgress.vue";
-import WorkflowSteps from "./WorkflowSteps.vue";
 import CoverPhoto from "./CoverPhoto.vue";
 import Nip05Setup from "./Nip05Setup.vue";
 import UpdateCheck from "./UpdateCheck.vue";
@@ -41,7 +40,6 @@ const screen = ref<"splash" | "onboarding" | "connect" | "verification" | "listi
 const language = ref<Language>(suggestLanguage());
 const languageEdited = ref(false);
 const step = ref(1);
-const loginMode = ref(false);
 const secret = ref("");
 const passphrase = ref("");
 const profile = ref<Profile>({
@@ -73,7 +71,7 @@ const notice = ref("");
 const filter = ref<"all" | "review">("all");
 const query = ref("");
 const selected = ref<string[]>([]);
-const modal = ref<"scan" | "batch" | "settings" | "profile" | null>(null);
+const modal = ref<"login" | "scan" | "batch" | "settings" | "profile" | null>(null);
 const editing = ref<Listing | null>(null);
 const coverRequests = ref(new Map<string, string>());
 const coversLoading = ref<string[]>([]);
@@ -94,7 +92,6 @@ const aiEvidence = (listing: Listing) => listing.warnings.filter((warning) => wa
 const aiAssistedCount = computed(() => state.value?.changes.filter((change) => aiEvidence(change.draft).length).length ?? 0);
 const clock = ref(Date.now() / 1000);
 let clockTimer: ReturnType<typeof setInterval> | undefined;
-const verificationSkipped = computed(() => state.value?.nip05.setup === "skipped");
 const verificationStatus = computed(() => state.value
   ? verificationLabel(state.value, language.value, clock.value)
   : "");
@@ -275,35 +272,53 @@ async function action(
   }
 }
 async function start() {
-  if (
-    await action(t("working"), () =>
-      api.saveSettings({ ...settings.value, language: language.value }),
-    )
-  ) {
-    settings.value = { ...state.value!.settings };
-    screen.value = state.value?.onboarded ? "listings" : "onboarding";
-    step.value = state.value?.identity.publicKey
-      ? state.value.termsAccepted && pendingProfiles.value.length ? 3 : 2
-      : 1;
+  if (!desktop || busy.value) return;
+  const initialState = state.value;
+  if (!initialState) {
+    await action(t("working"), api.state);
+    if (!state.value) return;
+    if (!languageEdited.value) {
+      language.value = state.value.languageChosen ? state.value.settings.language : suggestLanguage();
+    }
+    settings.value = { ...state.value.settings };
+    if (state.value.profile) profile.value = { ...state.value.profile };
   }
+  if (!await action(t("working"), () =>
+    api.saveSettings({ ...settings.value, language: language.value }),
+  )) return;
+  if (!state.value) return;
+  settings.value = { ...state.value.settings };
+  if (!state.value.identity.publicKey && !await action(t("working"), api.createIdentity)) return;
+  resumeIdentity();
 }
-async function create() {
-  if (await action(t("working"), api.createIdentity)) step.value = 2;
+function resumeIdentity() {
+  screen.value = state.value?.onboarded && state.value.termsAccepted ? "listings" : "onboarding";
+  step.value = state.value?.termsAccepted && pendingProfiles.value.length ? 2 : 1;
+}
+function openLogin() {
+  if (!desktop || !state.value || busy.value || state.value.identity.publicKey) return;
+  secret.value = "";
+  passphrase.value = "";
+  error.value = "";
+  notice.value = "";
+  modal.value = "login";
 }
 async function login() {
+  if (!desktop || busy.value || modal.value !== "login" || !state.value || state.value.identity.publicKey) return;
   const enteredSecret = secret.value,
     enteredPassphrase = passphrase.value;
   secret.value = "";
   passphrase.value = "";
-  if (
-    await action(t("working"), () =>
-      api.login(enteredSecret, enteredPassphrase),
-    )
-  ) {
+  const success = await action(t("working"), async () => {
+    await api.saveSettings({ ...settings.value, language: language.value });
+    return api.login(enteredSecret, enteredPassphrase);
+  });
+  // Activation may have succeeded even if the command's final state read failed.
+  if (success || state.value?.identity.publicKey) {
+    modal.value = null;
+    settings.value = { ...state.value!.settings };
     if (state.value?.profile) profile.value = { ...state.value.profile };
-    if (state.value?.onboarded && state.value.termsAccepted)
-      screen.value = "listings";
-    else step.value = state.value?.termsAccepted && pendingProfiles.value.length ? 3 : 2;
+    resumeIdentity();
   }
 }
 async function exportKey() {
@@ -685,6 +700,11 @@ async function logout() {
 }
 function closeModal() {
   if (!busy.value && !scanRunning.value) {
+    if (modal.value === "login") {
+      secret.value = "";
+      passphrase.value = "";
+      error.value = "";
+    }
     if (publishProgress.value) closePublication();
     else if (editing.value) editing.value = null;
     else modal.value = null;
@@ -723,7 +743,7 @@ watch(modalOpen, async (open) => {
   await nextTick();
   if (open) {
     const dialog = document.querySelector<HTMLElement>('[role="dialog"]');
-    (dialog?.querySelector<HTMLElement>("input,button") ?? dialog)?.focus();
+    (dialog?.querySelector<HTMLElement>("[autofocus]") ?? dialog?.querySelector<HTMLElement>("input,textarea,button") ?? dialog)?.focus();
   } else previousFocus?.focus();
 });
 watch(editing, async () => {
@@ -762,14 +782,6 @@ function keyboard(event: KeyboardEvent) {
 watch(language, (value) => {
   document.documentElement.lang = value;
 }, { immediate: true });
-watch([screen, step], async () => {
-  await nextTick();
-  if (modalOpen.value) return;
-  if (screen.value === "onboarding" && step.value === 2) return;
-  const heading = document.querySelector<HTMLElement>("main h1, main h2");
-  heading?.setAttribute("tabindex", "-1");
-  heading?.focus({ preventScroll: true });
-});
 onMounted(async () => {
   document.addEventListener("keydown", keyboard);
   clockTimer = setInterval(() => { clock.value = Date.now() / 1000; }, 30000);
@@ -783,10 +795,7 @@ onMounted(async () => {
   if (state.value.profile) profile.value = { ...state.value.profile };
   sourceUrl.value = state.value.profile?.website ?? "";
   if (state.value.onboarded) screen.value = "listings";
-  else if (state.value.identity.publicKey) {
-    screen.value = "onboarding";
-    step.value = state.value.termsAccepted && pendingProfiles.value.length ? 3 : 2;
-  }
+  else if (state.value.identity.publicKey) resumeIdentity();
 });
 onUnmounted(() => {
   disposed = true;
@@ -817,16 +826,22 @@ onUnmounted(() => {
           class="business-label"
           >{{ state.profile.businessName }}</span
         ><select
-          v-if="screen !== 'splash'"
           v-model="language"
+          :disabled="!!busy"
           @change="languageEdited = true"
           :aria-label="t('language')"
           class="language-picker"
         >
-          <option value="en">EN</option>
-          <option value="nl">NL</option>
-          <option value="fr">FR</option>
-          <option value="de">DE</option></select
+          <option value="en">English</option>
+          <option value="nl">Nederlands</option>
+          <option value="fr">Français</option>
+          <option value="de">Deutsch</option></select
+        ><button
+          v-if="!state?.identity.publicKey"
+          class="text-button header-login"
+          :disabled="!desktop || !state || !!busy"
+          @click="openLogin"
+        >{{ t("login") }}</button
         ><button
           v-if="screen === 'listings'"
           class="icon-button"
@@ -842,7 +857,7 @@ onUnmounted(() => {
         <Icon name="lock" :size="17" />
         <p>{{ t("browserNotice") }}</p>
       </div>
-      <div v-if="error" class="notice error-notice" role="alert">
+      <div v-if="error && modal !== 'login'" class="notice error-notice" role="alert">
         <Icon name="warning" :size="18" />
         <p>{{ error }}</p>
         <button
@@ -865,35 +880,18 @@ onUnmounted(() => {
         </button>
       </div>
 
-      <div v-if="screen !== 'splash'" class="journey-page journey-progress">
-        <WorkflowSteps
-          :language="language"
-          :setup="screen === 'onboarding'"
-          :current="screen === 'onboarding' ? step : screen === 'connect' ? 1 : screen === 'verification' ? 4 : 2"
-          :verification-skipped="verificationSkipped"
-        />
-      </div>
-
       <section v-if="screen === 'splash'" class="welcome-screen">
         <div class="welcome-copy">
           <div class="eyebrow">SCREEN ESTATE</div>
           <h1>{{ j("welcomeTitle") }}</h1>
           <p class="lead">{{ j("welcomeBody") }}</p>
-          <label class="welcome-language">
-            {{ j("chooseLanguage") }}
-            <select v-model="language" :disabled="!!busy" :aria-label="t('language')" @change="languageEdited = true">
-              <option value="en">English</option>
-              <option value="nl">Nederlands</option>
-              <option value="fr">Français</option>
-              <option value="de">Deutsch</option>
-            </select>
-          </label>
+          <p v-if="!state?.identity.publicKey" class="welcome-key-note">{{ t("createIdentityHelp") }}</p>
           <div class="welcome-actions"><button
             class="button primary large"
             :disabled="!desktop || !!busy"
             @click="start"
           >
-            {{ t("continue") }}<Icon name="arrow" :size="18" />
+            {{ t(state?.identity.publicKey ? "continue" : "getStarted") }}<Icon name="arrow" :size="18" />
           </button>
           <div class="privacy-line">
             <Icon name="lock" :size="14" />{{ t("privateByDesign") }}
@@ -928,7 +926,7 @@ onUnmounted(() => {
             <path d="m288 276 10 10 20-23" stroke="#c96545" stroke-width="2" />
           </svg>
           <div class="art-bottom">
-            <span>30402</span><span>SIGNED BY YOU</span>
+            <span>30402</span><span class="art-signature">{{ j("signature") }}</span>
           </div>
         </div>
       </section>
@@ -940,7 +938,7 @@ onUnmounted(() => {
             {{ t("settings") }}
           </button>
         </div>
-        <div class="wizard-card account-card" :class="{ 'guided-account-card': step === 2 }">
+        <div class="wizard-card account-card" :class="{ 'guided-account-card': step === 1 }">
           <div
             v-if="state?.identity.locked && state.identity.publicKey"
             class="unlock-line"
@@ -955,72 +953,9 @@ onUnmounted(() => {
             </button>
           </div>
           <template v-if="step === 1">
-            <header class="account-heading">
-              <span class="account-heading-icon"><Icon name="lock" :size="22" /></span>
-              <div><h2>{{ t("identityTitle") }}</h2><p>{{ t("identityBody") }}</p></div>
-            </header>
-            <div class="account-body">
-            <div class="segmented" role="group" :aria-label="t('identity')">
-              <button
-                :class="{ active: !loginMode }"
-                :aria-pressed="!loginMode"
-                @click="loginMode = false"
-              >
-                {{ t("accountNew") }}</button
-              ><button :class="{ active: loginMode }" :aria-pressed="loginMode" @click="loginMode = true">
-                {{ t("accountExisting") }}
-              </button>
-            </div>
-            <form v-if="loginMode" @submit.prevent="login">
-              <label
-                >{{ t("secretLabel")
-                }}<textarea
-                  v-model="secret"
-                  name="secret"
-                  rows="3"
-                  autocomplete="off"
-                  autocapitalize="off"
-                  spellcheck="false"
-                  required
-                />
-              </label>
-              <details>
-                <summary>{{ t("passphrase") }}</summary>
-                <input
-                  v-model="passphrase"
-                  name="passphrase"
-                  type="password"
-                  autocomplete="off"
-                  :aria-label="t('passphrase')"
-                />
-              </details>
-              <p class="form-help">{{ t("secretHelp") }}</p>
-              <button
-                class="button primary full"
-                :disabled="!desktop || !!busy"
-              >
-                {{ t("login") }}<Icon name="arrow" :size="17" />
-              </button>
-            </form>
-            <div v-else class="new-key-panel">
-              <div class="identity-choice-copy">
-                <h3>{{ t("identityChoiceTitle") }}</h3>
-                <p>{{ t("identityChoiceHelp") }}</p>
-              </div>
-              <button
-                class="button primary"
-                :disabled="!desktop || !!busy"
-                @click="create"
-              >
-                {{ t("createAccount") }}<Icon name="arrow" :size="17" />
-              </button>
-            </div>
-            </div>
-          </template>
-          <template v-else-if="step === 2">
             <ProfileSetup v-model="profile" v-model:attachment="pictureAttachment"
               :language="language" :disabled="!!busy" :upload-destination="state?.settings.blossomUrl"
-              @selecting="selectingPicture" @back="step = 1" @complete="step = 3" />
+              @selecting="selectingPicture" @back="screen = 'splash'" @complete="step = 2" />
           </template>
           <template v-else>
             <header class="account-heading">
@@ -1099,7 +1034,7 @@ onUnmounted(() => {
               </button>
             </div>
             <div class="wizard-actions">
-              <button class="text-button" :disabled="!!busy" @click="step = 2">
+              <button class="text-button" :disabled="!!busy" @click="step = 1">
                 {{ t("back") }}</button
               ><button
                 class="button primary"
@@ -1226,12 +1161,14 @@ onUnmounted(() => {
           <div class="tabs">
             <button
               :class="{ active: filter === 'all' }"
+              :aria-pressed="filter === 'all'"
               @click="filter = 'all'"
             >
               {{ t("allListings")
               }}<span>{{ state?.listings.length ?? 0 }}</span></button
             ><button
               :class="{ active: filter === 'review' }"
+              :aria-pressed="filter === 'review'"
               @click="filter = 'review'"
             >
               {{ t("toReview") }}<span>{{ state?.changes.length ?? 0 }}</span>
@@ -1496,6 +1433,7 @@ onUnmounted(() => {
           'batch-modal': modal === 'batch',
           'scan-modal': scanRunning,
           'profile-modal': modal === 'profile',
+          'login-modal': modal === 'login',
           'import-modal': modal === 'scan' || scanRunning,
           'publish-modal': !!publishProgress,
         }"
@@ -1504,12 +1442,6 @@ onUnmounted(() => {
         aria-labelledby="dialog-title"
         tabindex="-1"
       >
-        <WorkflowSteps
-          v-if="!publishProgress && (editing || modal === 'batch' || modal === 'scan' || scanRunning)"
-          :language="language"
-          :current="editing ? 2 : modal === 'batch' ? 3 : 1"
-          :verification-skipped="verificationSkipped"
-        />
         <PublishActivity v-if="publishProgress" :language="language" :progress="publishProgress"
           :running="publishing" :busy="!!busy" :includes-demo="publicationHasDemo"
           :offer-verification="state?.nip05.setup === 'not-started'"
@@ -1556,6 +1488,30 @@ onUnmounted(() => {
             @source="openExternal"
             @discard="discardDraft"
           />
+          <template v-else-if="modal === 'login'">
+            <div class="modal-heading">
+              <h2 id="dialog-title">{{ t("identityTitle") }}</h2>
+              <button class="close-button" :aria-label="t('close')" :disabled="!!busy" @click="closeModal">&times;</button>
+            </div>
+            <p class="section-description">{{ t("identityBody") }}</p>
+            <p v-if="error" class="inline-warning" role="alert">{{ error }}</p>
+            <form @submit.prevent="login">
+              <label>{{ t("secretLabel") }}<textarea
+                v-model="secret" name="secret" rows="3" autocomplete="off" autocapitalize="off"
+                :spellcheck="false" :disabled="!!busy" required autofocus
+              /></label>
+              <details>
+                <summary>{{ t("passphrase") }}</summary>
+                <input v-model="passphrase" name="passphrase" type="password" autocomplete="off"
+                  :aria-label="t('passphrase')" :disabled="!!busy" />
+              </details>
+              <p class="form-help">{{ t("secretHelp") }}</p>
+              <div class="modal-actions">
+                <button type="button" class="button secondary" :disabled="!!busy" @click="closeModal">{{ t("cancel") }}</button>
+                <button class="button primary" :disabled="!desktop || !!busy">{{ t("login") }}<Icon name="arrow" :size="17" /></button>
+              </div>
+            </form>
+          </template>
           <template v-else-if="modal === 'scan'"
             ><div class="modal-heading">
               <h2 id="dialog-title">{{ t("scanTitle") }}</h2>
